@@ -721,6 +721,50 @@ proof 只能用在签发时确认的那一批账号上。逐目标沿用 `canMan
 
 > 本增量已随 `c65564832` 提交，已并入下面 `git diff 6ef123cd5..HEAD` 的统计。
 
+### 十五、兑换码精确筛选（`feat/redemption-code-filter`）
+
+**上游行为**：`GET /api/redemption/search` 只有 `keyword` 与 `status` 两个筛选参数。
+`keyword` 在 `model.SearchRedemptions` 里走 `id = ?`（输入能转整数时）或 `name LIKE 'xxx%'`
+（外加 `id = ?` 的 OR），**完全不碰 `redemptions.key`**。运营手里拿着一张完整兑换码时，
+无法在发券列表里定位到那一行；把码填进 `keyword` 只会得到空页（除非某个 `name` 恰好以
+这串字符开头）。
+
+**需求**：运营发券页增加独立的「兑换码」输入框，输入完整码精确定位一张券，且能与名称模糊、
+状态筛选叠加（不是二选一）。
+
+**做法**：`controller/redemption.go` 读 `code`，作为第三个参数传进
+`model.SearchRedemptions(keyword, status, code, startIdx, num)`；model 在 `keyword` 与
+`status` 之间插一条 `query.Where("key = ?", code)`：
+
+- **只做 `=`、不做 LIKE**：`key` 是 32 位小写十六进制随机串且有唯一索引，前缀模糊会把相似码
+  一起捞回来，那不是精确搜索；
+- **服务端归一**：`strings.ToLower(strings.TrimSpace(code))` 去首尾空格、转小写，脚本直连
+  `/api` 时复制粘贴带空格、手写带大写也能命中；Web 侧 `normalizeRedemptionCode` 同口径；
+- **三个条件取交集**：`code` 不与 `keyword` / `status` 互斥，同时给时结果必须都满足；
+  `total` 与 `items` 共用同一条带 WHERE 的 query，分页不会把 total 算成全集。
+
+**为什么必须一路改到 model**：上游对不认识的查询参数是**静默忽略**的（不报 400、不报错）。
+只在 controller 读 `c.Query("code")` 却没进 WHERE，前端会拿到 HTTP 200 + 完整一页，
+表现成「筛了没筛」。这类静默失效 BFF 察觉不到，只能靠上游 WHERE 与端到端用例锁住。
+
+**改动**：`controller/redemption.go`（读参数、改调用签名）、`model/redemption.go`
+（`WHERE key = ?` + 归一 + 签名）、`model/redemption_test.go`（7 例：完整码命中、
+大小写/空格归一、前缀不模糊、未知码空页、与 `status` / `keyword` 的交集）；新增
+`controller/redemption_code_fork_test.go`（用 `httptest.NewServer` 起真实本地 HTTP 服务、
+`http.Get` 发真请求，断言 `total=1` 且返回行的 `key` / `id` 与输入一致，7 例）。
+
+**验证**：
+
+```bash
+GOPROXY=https://goproxy.cn,direct go test ./model -run '^TestSearchRedemptionsFiltersAndPaginates$' -count=1 -v
+GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedemptionsByExactCodeHTTP$' -count=1 -v
+```
+
+**部署**：不建表、不改 AutoMigrate，**但必须重新构建并替换网关镜像**。旧镜像不认识
+`code`，前端照样 200 + 整页；`token-master/DEVELOPMENT.md` §9 的「跑官方镜像时的表现」
+已登记这一条。镜像起来后的人工冒烟：在运营发券页输入列表里的一张完整码应只出一行，
+输入任意未知完整码应出空列表。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
@@ -760,6 +804,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 故新增数比本分支初版少 1。）
 （「十四」增量触及 root `main.go`、`middleware/distributor.go`、`service/channel_select.go`、
 后端 `i18n/`、`router/relay_router_test.go`，并新增两个 `_fork` 文件；已随 `c65564832` 提交，已计入本统计。）
+（「十五」增量另改 `controller/redemption.go`、`model/redemption.go` 与对应测试，并新增
+`controller/redemption_code_fork_test.go`；它不在上面这份基线统计口径内。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，
@@ -773,6 +819,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `main.go` | `[FORK]` 启动预热目录快照、`SyncTopicModels` 回调重建快照；预热失败标记未加载以触发首个 tick 重试（见「十四」） | 低，纯新增调用 |
 | `i18n/keys.go`、`i18n/locales/{en,zh-CN,zh-TW}.yaml` | 新增 `distributor.model_not_listed` 文案键（见「十四」） | 低 |
 | `model/user.go` | 不变量辅助函数、`UpdateWithTx`/`delete` 的守卫、`LastCalledAt` / `DepartmentId` / `Phone` 字段、三条扣费写入路径、`SearchUsers` 的筛选条件 | **最高**，前四组定制都改它 |
+| `controller/redemption.go` | `SearchRedemptions` 读 `code` 并改调用签名（见「十五」） | 低 |
+| `model/redemption.go` | `SearchRedemptions` 加 `key = ?` 精确条件与入参归一（见「十五」） | 低 |
 | `controller/user.go` | `CreateUser` 允许 root 建 root、接受部门与手机号；`ManageUser` 删两处硬拒、新增两个 action、扩写 demote 分支；`SearchUsers` 加筛选 | **高** |
 | `model/channel_cache.go` | 新增 `priorityLookupCache` 的构建与发布、`GetRandomSatisfiedChannel` 的优先级改读 `abilities.priority`（5 处 `[FORK]`） | **高**，逐请求热路径 |
 | `router/api-router.go` | 五处插路由：`/api/department/`、`PUT /api/user/:id/department`、`GET /api/data/departments`、`POST /api/user/batch/reset_password`、`GET /api/models/tags` | 中，定制都插在同一文件 |
@@ -1065,6 +1113,9 @@ docker build \
 > **tag 是构建时的快照，不代表源码基线是上游某个版本。** 上线前必须跑完整回归。
 > 本 fork 的基线提交是 `6ef123cd5`。
 
+> **新增查询参数必须重建镜像**：`code` 这类筛选只存在于上游二进制里，只改前端而不重建镜像
+> 不会报错，而是「筛了没筛」返回整页（见「定制清单 · 十五」）。
+
 ## 新增接口能力
 
 - `POST /api/user/manage` 的 `action` 多了 `grant_root`、`revoke_root`。请求体形如
@@ -1113,6 +1164,9 @@ docker build \
 - 日志行（`GET /api/log/`、`/api/log/export`）多了快照字段 `display_name`、`department`、
   `channel_name`、`channel_tag`、`token_owner`。**筛选参数没变**：`LogFilter` 没有按显示名/渠道名
   筛选的能力，这些列只用于展示。
+- `GET /api/redemption/search` 多了 `code` 参数：按 `redemptions.key` **精确**匹配
+  （去首尾空格、转小写），与 `keyword`（`id` / `name` 前缀）和 `status` 取交集。
+  不是模糊匹配，传前缀、子串或带空格的半截码都查不到；见「定制清单 · 十五」。
 
 调用约定：`grant_root` 只有 root 能调，`revoke_root` 受「至少留一个启用 root」约束；两者都要求
 目标用户存在且状态合法。部门的写操作与改归属都受 `canManageTargetRole` 约束（同级或更高角色的

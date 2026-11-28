@@ -19,7 +19,8 @@ func TestSearchRedemptionsFiltersAndPaginates(t *testing.T) {
 
 	now := common.GetTimestamp()
 	redemptions := []Redemption{
-		{Id: 1, Name: "alpha-active", Key: "00000000000000000000000000000001", Status: common.RedemptionCodeStatusEnabled, ExpiredTime: 0},
+		// 含字母：大小写归一的用例需要一个真能体现 ToLower 的码（全数字串转大写不变）
+		{Id: 1, Name: "alpha-active", Key: "a0000000000000000000000000000001", Status: common.RedemptionCodeStatusEnabled, ExpiredTime: 0},
 		{Id: 2, Name: "alpha-future", Key: "00000000000000000000000000000002", Status: common.RedemptionCodeStatusEnabled, ExpiredTime: now + 3600},
 		{Id: 3, Name: "alpha-expired", Key: "00000000000000000000000000000003", Status: common.RedemptionCodeStatusEnabled, ExpiredTime: now - 10},
 		{Id: 4, Name: "beta-disabled", Key: "00000000000000000000000000000004", Status: common.RedemptionCodeStatusDisabled, ExpiredTime: 0},
@@ -31,6 +32,7 @@ func TestSearchRedemptionsFiltersAndPaginates(t *testing.T) {
 		name      string
 		keyword   string
 		status    string
+		code      string
 		startIdx  int
 		num       int
 		wantTotal int64
@@ -84,11 +86,64 @@ func TestSearchRedemptionsFiltersAndPaginates(t *testing.T) {
 			wantTotal: 5,
 			wantIds:   []int{4, 3},
 		},
+		// ---- [FORK] 兑换码精确筛选：输入完整码只定位这一张 ----
+		{
+			name:      "code matches exactly one row",
+			code:      "00000000000000000000000000000002",
+			num:       10,
+			wantTotal: 1,
+			wantIds:   []int{2},
+		},
+		{
+			name:      "code normalizes surrounding spaces and uppercase",
+			code:      "  A0000000000000000000000000000001  ",
+			num:       10,
+			wantTotal: 1,
+			wantIds:   []int{1},
+		},
+		{
+			name:      "code prefix is not a fuzzy match",
+			code:      "0000000000000000000000000000000",
+			num:       10,
+			wantTotal: 0,
+			wantIds:   []int{},
+		},
+		{
+			name:      "unknown code returns an empty page",
+			code:      "ffffffffffffffffffffffffffffffff",
+			num:       10,
+			wantTotal: 0,
+			wantIds:   []int{},
+		},
+		{
+			name:      "code intersects with status (enabled row vs used filter)",
+			code:      "00000000000000000000000000000002",
+			status:    "3",
+			num:       10,
+			wantTotal: 0,
+			wantIds:   []int{},
+		},
+		{
+			name:      "code intersects with keyword",
+			code:      "00000000000000000000000000000002",
+			keyword:   "alpha",
+			num:       10,
+			wantTotal: 1,
+			wantIds:   []int{2},
+		},
+		{
+			name:      "code with mismatching keyword returns empty",
+			code:      "00000000000000000000000000000002",
+			keyword:   "beta",
+			num:       10,
+			wantTotal: 0,
+			wantIds:   []int{},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rows, total, err := SearchRedemptions(tt.keyword, tt.status, tt.startIdx, tt.num)
+			rows, total, err := SearchRedemptions(tt.keyword, tt.status, tt.code, tt.startIdx, tt.num)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantTotal, total)
 			gotIds := make([]int, 0, len(rows))
