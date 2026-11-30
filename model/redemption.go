@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -65,7 +66,10 @@ func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total 
 	return redemptions, total, nil
 }
 
-func SearchRedemptions(keyword string, status string, startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
+// SearchRedemptions 的 code 是 [FORK] 兑换码精确筛选，见下方 WHERE 的注释。
+// 三个筛选条件（keyword / status / code）之间是 AND：运营同时选了状态和码时，
+// 结果必须同时满足，不能因为给了 code 就把另外两个丢掉。
+func SearchRedemptions(keyword string, status string, code string, startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return nil, 0, tx.Error
@@ -84,6 +88,16 @@ func SearchRedemptions(keyword string, status string, startIdx int, num int) (re
 		} else {
 			query = query.Where("name LIKE ?", keyword+"%")
 		}
+	}
+
+	// [FORK] 兑换码精确匹配：上游原生 keyword 只按 id / name 前缀查，运营拿不到
+	// 「输入一张完整码定位这一行」的能力。key 是 32 位小写十六进制随机串且有唯一索引，
+	// 所以这里只做 `=`、不做 LIKE —— 前缀模糊会把相似码一起捞回来，那不是精确搜索。
+	// 归一（去首尾空格 + 转小写）放在服务端：前端同样归一，但脚本直连 /api 时
+	// 复制粘贴常带空格、手写常带大写，两边都要能查到。与 Web 侧
+	// normalizeRedemptionCode 同口径。
+	if code = strings.ToLower(strings.TrimSpace(code)); code != "" {
+		query = query.Where(commonKeyCol+" = ?", code)
 	}
 
 	if status != "" {

@@ -29,8 +29,11 @@ func GetAllRedemptions(c *gin.Context) {
 func SearchRedemptions(c *gin.Context) {
 	keyword := c.Query("keyword")
 	status := c.Query("status")
+	// [FORK] 兑换码精确筛选。注意上游对不认识的查询参数是**静默忽略**的，
+	// 所以这个参数必须一路传到 model 的 WHERE，否则前端会「筛了没筛」却返回 200。
+	code := c.Query("code")
 	pageInfo := common.GetPageQuery(c)
-	redemptions, total, err := model.SearchRedemptions(keyword, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	redemptions, total, err := model.SearchRedemptions(keyword, status, code, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
