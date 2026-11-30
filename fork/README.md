@@ -748,10 +748,12 @@ proof 只能用在签发时确认的那一批账号上。逐目标沿用 `canMan
 表现成「筛了没筛」。这类静默失效 BFF 察觉不到，只能靠上游 WHERE 与端到端用例锁住。
 
 **改动**：`controller/redemption.go`（读参数、改调用签名）、`model/redemption.go`
-（`WHERE key = ?` + 归一 + 签名）、`model/redemption_test.go`（7 例：完整码命中、
+（`WHERE <commonKeyCol> = ?` + 归一 + 签名）、`model/redemption_test.go`（7 例：完整码命中、
 大小写/空格归一、前缀不模糊、未知码空页、与 `status` / `keyword` 的交集）；新增
 `controller/redemption_code_fork_test.go`（用 `httptest.NewServer` 起真实本地 HTTP 服务、
-`http.Get` 发真请求，断言 `total=1` 且返回行的 `key` / `id` 与输入一致，7 例）。
+`http.Get` 发真请求，断言 `total=1` 且返回行的 `key` / `name` 与输入一致，7 例）。
+用例走 `model.InitDB()` 而不是直接替换 `model.DB`：`key` 是保留字列，WHERE 用
+`commonKeyCol`（`initCol()` 在 `InitDB` 里赋值），绕过去会拼出空列名。
 
 **验证**：
 

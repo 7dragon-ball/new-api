@@ -97,7 +97,7 @@ func SearchRedemptions(keyword string, status string, code string, startIdx int,
 	// 复制粘贴常带空格、手写常带大写，两边都要能查到。与 Web 侧
 	// normalizeRedemptionCode 同口径。
 	if code = strings.ToLower(strings.TrimSpace(code)); code != "" {
-		query = query.Where("key = ?", code)
+		query = query.Where(commonKeyCol+" = ?", code)
 	}
 
 	if status != "" {

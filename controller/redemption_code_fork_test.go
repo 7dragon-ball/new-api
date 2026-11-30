@@ -1,21 +1,19 @@
 package controller
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 // TestSearchRedemptionsByExactCodeHTTP 是 [FORK] 兑换码精确筛选的 HTTP 层回归。
@@ -26,26 +24,30 @@ import (
 // handler 链路：c.Query → model.SearchRedemptions → SQL → JSON 响应。
 //
 // 不挂 AdminAuth：权限由 router 层负责，与筛选语义无关；本用例只验证查询参数。
+//
+// 走 model.InitDB() 而不是直接替换 model.DB：WHERE 用的是 commonKeyCol（保留字列 dialect 引号），
+// 它由 initCol() 在 InitDB 里赋值，绕过去会拼出空列名。
 func TestSearchRedemptionsByExactCodeHTTP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-
 	previousDB, previousLogDB := model.DB, model.LOG_DB
-	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
-	previousRedis := common.RedisEnabled
-	model.DB, model.LOG_DB = db, db
-	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	common.RedisEnabled = false
+	previousType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	previousMaster, previousCache, previousRedis, previousSQLite := common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled, common.SQLitePath
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
-		common.SetDatabaseTypes(previousMain, previousLog)
-		common.RedisEnabled = previousRedis
+		common.SetDatabaseTypes(previousType, previousLogType)
+		common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled = previousMaster, previousCache, previousRedis
+		common.SQLitePath = previousSQLite
 	})
+	t.Setenv("SQL_DSN", "")
+	t.Setenv("LOG_SQL_DSN", "")
+	common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled = false, false, false
+	common.SQLitePath = filepath.Join(t.TempDir(), "redemption.db")
+	require.NoError(t, model.InitDB())
+	db := model.DB
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	model.LOG_DB = db
 	require.NoError(t, db.AutoMigrate(&model.Redemption{}))
 
 	const (
@@ -77,10 +79,10 @@ func TestSearchRedemptionsByExactCodeHTTP(t *testing.T) {
 			Message string `json:"message"`
 			Data    struct {
 				Total float64 `json:"total"`
-				Items []any  `json:"items"`
+				Items []any   `json:"items"`
 			} `json:"data"`
 		}
-		require.NoError(t, json.Unmarshal(raw, &body), "body=%s", raw)
+		require.NoError(t, common.Unmarshal(raw, &body), "body=%s", raw)
 		require.True(t, body.Success, "message=%s", body.Message)
 		return resp.StatusCode, body.Data.Items, body.Data.Total
 	}
