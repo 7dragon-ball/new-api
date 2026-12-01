@@ -781,6 +781,45 @@ GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedempti
 已登记这一条。镜像起来后的人工冒烟：在运营发券页输入列表里的一张完整码应只出一行，
 输入任意未知完整码应出空列表。
 
+### 十六、渠道亲和的会话保持：gjson_hash 与 scope_source（`feat/affinity-prefix-hash`）
+
+**上游行为**：渠道亲和（`service/channel_affinity.go`）的 `key_sources` 只有四种取值方式
+（`context_int` / `context_string` / `request_header` / `gjson`），建键段 `buildChannelAffinityCacheKeySuffix`
+只拼「规则名:模型:分组:取值」四段，**键里没有用户维度**。
+
+**问题**（两个独立缺口）：
+
+1. **命中率**：多数 agent 客户端（openCode、gemini-cli、国产 IDE 等）不向我们发任何会话头，
+   `gjson` 又只能取原文，没有可取、又稳定、又短的会话标识 → 这些客户端全部落空，亲和不起作用。
+2. **跨用户串**：`gjson_hash` 只看内容，两个用户发完全相同的 body 会派生同一个键 → 绑到同一条渠道；
+   而 `usingGroup` 是套餐组，同组共享，起不到隔离作用。
+
+**做法**（代码只提供能力，规则由 `token-master/migrations/gateway/*_channel_affinity_rules.sql` 写库）：
+
+- **`gjson_hash` 取值方式**（`service/channel_affinity_hash_fork.go`）：从请求体 `messages` 取「首条
+  system + 首条 user」的稳定签名，`SHA1(system + "\x00" + user)` 前 16 hex。追加历史不变、同一 agent
+  的不同对话不同、多模态图片 URL 变化不漂移（part 只入 `[type]` 占位）。**不取 `user` /
+  `metadata.user_id`**：那是用户级粒度，会把该用户的并行对话钉到同一条渠道。
+- **`scope_source` 作用域段**（`ChannelAffinityRule` 新字段 + 建键多一段）：把服务端认证得出的一个维度
+  拼在 `affinityValue` 之前。用 `context_int` + `"id"`（= `user_id`）；**不用 `token_id`**——密钥只能删建
+  不能改（重建即换 id、亲和全断），且 playground 的临时 Token 没有 `Id`（恒 0 → `context_int` 返回空串）。
+  `scope_source` 为空时整段省略，键与旧版**逐字节一致**，老绑定不失效。
+  **只有按内容派生键的规则才需要它**（当前只有 `prefix hash fallback`）；codex / claude / known agents
+  的键本含客户端/用户维度，不加 scope（`claude` 的 `metadata.user_id` 已是用户级，再加用户级 scope 冗余）。
+
+**为什么不把规则写进 `channelAffinitySetting.Rules` 代码默认值**：规则是运营配置，会随新接入的 agent 变，
+不该跟发版绑定；且 `rules` 在库里是整体替换语义，一旦写过库代码默认值就永久失效，两套来源只会打架。
+规则一律走 goose 迁移（`migrations/gateway/`，随 `migrate-gateway` 部署、热生效、`goose down` 可回滚）。
+
+**改动**：`service/channel_affinity.go`（`gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、
+建键加 `scopeValue` 参、`GetPreferredChannelByAffinity` 取 scope，4 处 `[FORK]`）、
+`setting/operation_setting/channel_affinity_setting.go`（`Type` 注释补 `gjson_hash`、`ChannelAffinityRule`
+加 `ScopeSource`，2 处 `[FORK]`）；新增 `service/channel_affinity_hash_fork.go`（取值实现）与
+`service/channel_affinity_hash_fork_test.go`（`gjson_hash` + `scope_source` 取值语义）。
+
+**部署顺序**：必须「先换含 `gjson_hash` 的镜像 → 再跑 `migrate-gateway`」。旧镜像把 `gjson_hash` /
+`scope_source` 当未知类型/字段静默跳过，规则不报错但不生效。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
@@ -814,7 +853,7 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 
 ## 改了哪些文件
 
-共 127 个文件（74 个上游文件被改、53 个新增；不含 `fork/` 目录与 `.github/`）。
+共 130 个文件（76 个上游文件被改、54 个新增；不含 `fork/` 目录与 `.github/`）。
 后端 `.go` / `.sql` 部分 +11189/−379，`web/` 部分 +145/−0（都是 i18n 与类型联合）。
 （定稿修复把分支新增的 `service/relay_error_fallback.go` 并回 `service/relay_error.go` 并删除，
 故新增数比本分支初版少 1。）
@@ -885,6 +924,9 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `controller/token_test.go`、`controller/admin_user_verification_test.go`、`relay/responses_websocket_test.go`、`service/task_billing_test.go` | 对应测试：owner 用例、批量重置的 proof 前置断言、白名单断言、指纹断言 | 低 |
 | `web/src/i18n/locales/{en,zh,zh-TW,ja,ru,vi,fr}.json`、`web/src/i18n/static-keys.ts` | 新增错误文案的翻译键（部门、手机号、批量重置、单条优先级、令牌使用方等），`static-keys.ts` 同步白名单 | 低 |
 | `web/src/features/auth/secure-verification/types.ts` | `SecurityProofScope` / `VerificationOperation` 联合类型加 `admin.user.management` 及 context | 低 |
+| `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加 `scopeValue` 作用域段、`GetPreferredChannelByAffinity` 取 scope（5 处 `[FORK]`，见「十六」） | 中，逐请求选路热路径 |
+| `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十六」） | 低 |
+| `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十六」） | 低 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
@@ -931,6 +973,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `model/model_meta_fork_test.go` | `IsModelListed` 目录优先级（exact 优先、disabled、同名多行 tie-break 稳定）与无库时不报错（见「十二」） |
 | `model/model_listing_cache_fork.go` | 目录内存快照：`listed`/`retired` 映射、`InitModelListingCache`、`IsModelRetiredCached` / `IsModelListedCached`（见「十四」） |
 | `model/model_listing_cache_fork_test.go` | 快照重建、与库查询优先级一致、未就绪回退库查询（见「十四」） |
+| `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十六」） |
+| `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/部分消息/无消息/图片 URL 变化/超大盘）与 `scope_source`（跨用户隔离/空值保旧键/playground 不用 token_id）（见「十六」） |
 
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
@@ -946,7 +990,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-当前共 221 处、72 个文件（含本分支新增，见「十二」「十三」「十四」；口径见文末 `grep`）：
+当前共 240 处、77 个文件（含本分支新增，见「十二」「十三」「十四」「十六」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -987,6 +1031,9 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `model/channel_priority_fork_test.go` | 2 |
 | `model/department_fork_test.go` | 2 |
 | `model/user_auth_cache.go` | 2 |
+| `service/channel_affinity.go` | 5 |
+| `service/channel_affinity_template_test.go` | 3 |
+| `service/channel_affinity_hash_fork.go` | 2 |
 | `service/channel.go` | 2 |
 | `controller/channel.go` | 2 |
 | `service/channel_select.go` | 3 |
@@ -994,7 +1041,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `service/security_verification_fork.go` | 2 |
 | `main.go` | 2 |
 | `model/model_listing_cache_fork.go` | 1 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`controller/user_management_fork.go`、`controller/user_unified_update_fork_test.go`、`migrations/embed.go`、`model/goose_fork.go`、`model/main.go`、`model/model_tag_fork.go`、`model/redemption.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/channel_key_fingerprint_fork.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/violation_fee.go` | 各 1 |
+| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`controller/user_management_fork.go`、`controller/user_unified_update_fork_test.go`、`migrations/embed.go`、`model/goose_fork.go`、`model/main.go`、`model/model_tag_fork.go`、`model/redemption.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/channel_key_fingerprint_fork.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/violation_fee.go`、`service/channel_affinity_hash_fork_test.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .

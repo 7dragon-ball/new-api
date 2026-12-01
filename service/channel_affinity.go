@@ -324,8 +324,9 @@ func extractChannelAffinityValue(c *gin.Context, src operation_setting.ChannelAf
 	}
 }
 
-func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRule, modelName string, usingGroup string, affinityValue string) string {
-	parts := make([]string, 0, 4)
+// [FORK] 第 5 参 scopeValue 是本 fork 新增的作用域段（跨用户隔离），上游只有前四参。
+func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRule, modelName string, usingGroup string, affinityValue string, scopeValue string) string {
+	parts := make([]string, 0, 5)
 	if rule.IncludeRuleName && rule.Name != "" {
 		parts = append(parts, rule.Name)
 	}
@@ -334,6 +335,10 @@ func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRu
 	}
 	if rule.IncludeUsingGroup && usingGroup != "" {
 		parts = append(parts, usingGroup)
+	}
+	// [FORK] scope 在 affinityValue 之前：空值时整段省略，保证旧键逐字节不变。
+	if scopeValue != "" {
+		parts = append(parts, scopeValue)
 	}
 	parts = append(parts, affinityValue)
 	return strings.Join(parts, ":")
@@ -580,7 +585,13 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		if ttlSeconds <= 0 {
 			ttlSeconds = setting.DefaultTTLSeconds
 		}
-		cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue)
+		// [FORK] 作用域段：从服务端认证上下文取一个维度（如 user_id）拼进 key，防跨用户命中同渠道。
+		// 写入侧（RecordChannelAffinity）复用这里的 meta.CacheKey，不在别处重算，避免两处漂移。
+		scopeValue := ""
+		if rule.ScopeSource != nil {
+			scopeValue = extractChannelAffinityValue(c, *rule.ScopeSource)
+		}
+		cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue, scopeValue)
 		cacheKeyFull := channelAffinityCacheNamespace + ":" + cacheKeySuffix
 		state.SessionMode, state.SessionModeSource = EffectiveSessionMode(setting, rule)
 		state.RuleName = rule.Name

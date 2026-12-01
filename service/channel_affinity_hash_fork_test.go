@@ -106,3 +106,48 @@ func TestExtractChannelAffinityValue_GjsonUnchanged(t *testing.T) {
 			operation_setting.ChannelAffinityKeySource{Type: "gjson", Path: tc.path}), tc.path)
 	}
 }
+
+func scopeSrc(key string) operation_setting.ChannelAffinityKeySource {
+	return operation_setting.ChannelAffinityKeySource{Type: "context_int", Key: key}
+}
+
+// 两个不同用户、完全相同的 body → 键必须不同。
+func TestScopeSource_SeparatesUsers(t *testing.T) {
+	// 注意：这里模拟的是**鉴权中间件写入的上下文**（"id" 来自 token.UserId、""token_id" 来自 token.Id），
+	// 不是客户端传参——真实链路上客户端只能提供 Authorization 里的密钥，两个值由服务端查表得出（调研 §9.2.1）。
+	mk := func(userID, tokenID int) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("id", userID)
+		c.Set("token_id", tokenID)
+		return c
+	}
+	rule := operation_setting.ChannelAffinityRule{Name: "r", IncludeRuleName: true}
+	a := buildChannelAffinityCacheKeySuffix(rule, "m", "g", "same-value", extractChannelAffinityValue(mk(7, 1), scopeSrc("id")))
+	b := buildChannelAffinityCacheKeySuffix(rule, "m", "g", "same-value", extractChannelAffinityValue(mk(8, 2), scopeSrc("id")))
+	require.NotEqual(t, a, b, "不同用户必须落不同键")
+}
+
+// scope 为空时键必须与旧实现逐字节一致（老绑定不失效）。
+// 注意：三个 Include* 必须显式写 true，零值 false 时这四段一个都不会拼进去（只有 affinityValue 自己）。
+func TestScopeSource_EmptyKeepsLegacyKey(t *testing.T) {
+	rule := operation_setting.ChannelAffinityRule{
+		Name: "r", IncludeRuleName: true, IncludeModelName: true, IncludeUsingGroup: true,
+	}
+	require.Equal(t, "r:m:g:v", buildChannelAffinityCacheKeySuffix(rule, "m", "g", "v", ""))
+	// scope 非空时必须插在 affinityValue 之前
+	require.Equal(t, "r:m:g:7:v", buildChannelAffinityCacheKeySuffix(rule, "m", "g", "v", "7"))
+	// 只开 IncludeRuleName 时，旧实现与新增 scope 的差异仅限于 scope 那一段
+	onlyRule := operation_setting.ChannelAffinityRule{Name: "r", IncludeRuleName: true}
+	require.Equal(t, "r:v", buildChannelAffinityCacheKeySuffix(onlyRule, "m", "g", "v", ""))
+	require.Equal(t, "r:7:v", buildChannelAffinityCacheKeySuffix(onlyRule, "m", "g", "v", "7"))
+}
+
+// playground：UserAuth 写 "id"，tempToken 的 Id 是 0 → 必须靠 "id" 拿到 scope。
+func TestScopeSource_PlaygroundStillScoped(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("id", 7)
+	c.Set("token_id", 0) // controller/playground.go:52 的 tempToken 没有 Id
+	require.Equal(t, "7", extractChannelAffinityValue(c, scopeSrc("id")))
+	require.Equal(t, "", extractChannelAffinityValue(c, scopeSrc("token_id")),
+		"钉住它为什么不能用：playground 上 token_id 恒 0 → context_int 返回空串")
+}

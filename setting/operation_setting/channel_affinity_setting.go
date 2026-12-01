@@ -16,6 +16,12 @@ type ChannelAffinityRule struct {
 	UserAgentInclude []string                   `json:"user_agent_include,omitempty"`
 	KeySources       []ChannelAffinityKeySource `json:"key_sources"`
 
+	// ScopeSource 作用域来源：非空时把一个认证维度拼进 cache key，防止跨用户命中同一条渠道。
+	// 必须是服务端认证得出、客户端不可伪造的值（当前只用 context_int + "id"，即 user_id）。
+	// 取不到时退化为无作用域（与引入前一致）。不得用 token_id：密钥重建即换 id（model/token.go:324 白名单无 key），
+	// 且 playground 的临时 Token 没有 Id（controller/playground.go:52）。
+	ScopeSource *ChannelAffinityKeySource `json:"scope_source,omitempty"`
+
 	ValueRegex string `json:"value_regex"`
 	TTLSeconds int    `json:"ttl_seconds"`
 
