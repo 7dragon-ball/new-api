@@ -3,7 +3,8 @@ package operation_setting
 import "github.com/QuantumNous/new-api/setting/config"
 
 type ChannelAffinityKeySource struct {
-	Type string `json:"type"` // context_int, context_string, request_header, gjson
+	// [FORK] gjson_hash 是本 fork 新增的取值方式（对话前缀哈希），上游只有前四种。
+	Type string `json:"type"` // context_int, context_string, request_header, gjson, gjson_hash
 	Key  string `json:"key,omitempty"`
 	Path string `json:"path,omitempty"`
 }

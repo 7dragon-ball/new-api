@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -310,27 +309,16 @@ func extractChannelAffinityValue(c *gin.Context, src operation_setting.ChannelAf
 		}
 		return strings.TrimSpace(c.Request.Header.Get(src.Key))
 	case "gjson":
-		if src.Path == "" {
+		// [FORK] 取值口径抽到 readAffinityJSONValue（channel_affinity_hash_fork.go），
+		// 与 gjson_hash 共用同一份，避免两处展示字符串语义漂移。
+		value, ok := readAffinityJSONValue(c, src.Path)
+		if !ok {
 			return ""
 		}
-		storage, err := common.GetBodyStorage(c)
-		if err != nil {
-			return ""
-		}
-		values, err := common.ReadBodyJSONFields(storage, src.Path)
-		if err != nil {
-			return ""
-		}
-		res := values[0]
-		if !res.Exists() {
-			return ""
-		}
-		switch res.Type {
-		case ojson.String, ojson.Number, ojson.True, ojson.False:
-			return strings.TrimSpace(res.String())
-		default:
-			return strings.TrimSpace(res.Raw)
-		}
+		return value
+	case "gjson_hash":
+		// [FORK] 对话前缀哈希：没有会话头的客户端也能派生稳定会话键，见 channel_affinity_hash_fork.go。
+		return deriveAffinityKey(c)
 	default:
 		return ""
 	}
