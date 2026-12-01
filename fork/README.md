@@ -781,6 +781,49 @@ GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedempti
 已登记这一条。镜像起来后的人工冒烟：在运营发券页输入列表里的一张完整码应只出一行，
 输入任意未知完整码应出空列表。
 
+### 十六、依赖与基础镜像安全修复（CVE）
+
+交付方 token-master 在 `quay.io/levydotvip/new-api` 交付前做 SBOM/漏洞扫描（trivy，基于 debian 12 /
+bookworm），扫出 CRITICAL / HIGH，分 Go 依赖与 Debian 系统包两类。目标：可修项清零。
+
+**A. Go 依赖（root 模块 `go.mod` / `go.sum`）**——`go get` 后 `go mod tidy && go build ./...` 通过。
+
+| 模块 | 修复前 | 修复后 | 对应 CVE（OSV 修复版本） |
+|---|---|---|---|
+| `golang.org/x/net` | v0.55.0 | v0.62.0 | CVE-2026-39821（0.57.0）、46600（0.56.0）、78669（0.60.0）、78661 / 97045（0.62.0）等 |
+| `golang.org/x/crypto` | v0.52.0 | v0.58.0 | CVE-2026-56854（0.55.0）、56855 / 78662（0.56.0） |
+| `golang.org/x/text` | v0.37.0 | v0.43.0 | CVE-2026-56852（0.39.0）、56851（0.41.0） |
+| `golang.org/x/image` | v0.41.0 | v0.45.0 | CVE-2026-46603（0.45.0） |
+
+另连带抬升 `golang.org/x/sync` v0.20.0→v0.24.0、`golang.org/x/sys` v0.45.0→v0.49.0（MVS 自动）。
+
+> **与请求的差异（已核对 OSV / govulncheck）**：请求给的 `golang.org/x/crypto@v0.55.0` 与
+> `golang.org/x/text@v0.41.0` 无法一命令落地——`golang.org/x/net@v0.62.0` 的 go.mod 要求
+> `x/crypto ≥ v0.58.0`、`x/text ≥ v0.43.0`，故按 MVS 取上界（三者互不冲突，且均 ≥ 各 CVE 修复版本）。
+> `relaykit` 的 `x/text v0.35.0` 不抬升：root 模块 MVS 后二进制实际编入 v0.43.0，镜像内二进制已覆盖。
+
+**B. Debian 基础镜像 deb 包**——`Dockerfile` 基础镜像层加 `apt-get -y upgrade`（`# [FORK]` 注释），
+从 bookworm 仓库拉安全补丁；本地 `docker build` + `dpkg-query` 已确认到达目标版本：
+
+libgnutls30 `3.7.9-2+deb12u7`、perl-base `5.36.0-7+deb12u4`、libpcre2-8-0 `10.42-1+deb12u2`、
+libpam* `1.5.2-6+deb12u3`、apt / libapt-pkg6.0 `2.6.2`、libcap2 `1:2.66-4+deb12u3+b1`、
+libzstd1 `1.5.4+dfsg2-5+deb12u1`。
+
+**未修（Debian 尚无补丁，交付方按 not_affected 评估，非阻塞）**：util-linux 系列、gzip、libacl1、
+ncurses / tinfo、libsystemd0 / libudev1、wget、libtcl——`apt-get upgrade` 后版本不变，已核对。
+
+**C. 连带修复（govulncheck 另发现的 3 个「可达」漏洞，经确认后一并修）**：
+`github.com/andybalholm/brotli` v1.2.0→v1.2.7（GO-2026-6888）、
+`github.com/klauspost/compress` v1.18.7→v1.20.2（GO-2026-6865）、
+`github.com/gorilla/websocket` v1.5.3→v1.5.4-0.20240701034025-d67f41855da4（GO-2026-6278，该模块无修复 tag，只能用伪版本）。
+
+**残余（govulncheck：非可达，未处理）**：`go.opentelemetry.io/otel` v1.41.0（CVE-2026-128085 / 128086 / 41178，
+修复 v1.47.0，仅「require / import 但未调用」级别，不在本次 A/B 范围）；
+`golang.org/x/crypto/openpgp` GO-2026-5932（非 CVE，仅弃用告警，无别名，扫描器不计 CVE）。
+
+改动：`go.mod` / `go.sum`（依赖，已在上表登记）、`Dockerfile`（基础镜像层，`# [FORK]` 1 处；
+该标记是 `#` 注释，不计入「标记约定」的 `--include="*.go"` 口径）。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
@@ -814,7 +857,7 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 
 ## 改了哪些文件
 
-共 127 个文件（74 个上游文件被改、53 个新增；不含 `fork/` 目录与 `.github/`）。
+共 128 个文件（75 个上游文件被改、53 个新增；不含 `fork/` 目录与 `.github/`）。
 后端 `.go` / `.sql` 部分 +11189/−379，`web/` 部分 +145/−0（都是 i18n 与类型联合）。
 （定稿修复把分支新增的 `service/relay_error_fallback.go` 并回 `service/relay_error.go` 并删除，
 故新增数比本分支初版少 1。）
@@ -822,11 +865,13 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 后端 `i18n/`、`router/relay_router_test.go`，并新增两个 `_fork` 文件；已随 `c65564832` 提交，已计入本统计。）
 （「十五」增量另改 `controller/redemption.go`、`model/redemption.go` 与对应测试，并新增
 `controller/redemption_code_fork_test.go`；它不在上面这份基线统计口径内。）
+（「十六」增量另改 `go.mod` / `go.sum` / `Dockerfile`；`go.mod` / `go.sum` 本就在统计内，
+`Dockerfile` 为本次新增的被改文件，已计入本统计。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，
-> 那不是定制，不计入上面的文件数。74 个被改文件里有 9 个是 `web/`、4 个不是功能
-> 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`（依赖）。
+> 那不是定制，不计入上面的文件数。75 个被改文件里有 9 个是 `web/`、5 个不是功能
+> 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`（依赖）、`Dockerfile`（基础镜像安全升级，见「十六」）。
 
 **上游文件（merge 时唯一可能冲突的地方）**
 
@@ -885,6 +930,7 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `controller/token_test.go`、`controller/admin_user_verification_test.go`、`relay/responses_websocket_test.go`、`service/task_billing_test.go` | 对应测试：owner 用例、批量重置的 proof 前置断言、白名单断言、指纹断言 | 低 |
 | `web/src/i18n/locales/{en,zh,zh-TW,ja,ru,vi,fr}.json`、`web/src/i18n/static-keys.ts` | 新增错误文案的翻译键（部门、手机号、批量重置、单条优先级、令牌使用方等），`static-keys.ts` 同步白名单 | 低 |
 | `web/src/features/auth/secure-verification/types.ts` | `SecurityProofScope` / `VerificationOperation` 联合类型加 `admin.user.management` 及 context | 低 |
+| `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十六」） | 低，仅基础镜像层 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
