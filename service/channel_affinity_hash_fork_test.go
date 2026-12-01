@@ -46,12 +46,84 @@ func TestDeriveAffinityKey_StableAndDistinct(t *testing.T) {
 }
 
 func TestDeriveAffinityKey_DifferentConversationsSameSystem(t *testing.T) {
-	// Review Focus 第 5 条：同一 system、不同首条 user 必须派生出不同键
+	// 同一 system、不同首条 user 必须派生出不同键
 	base := `{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"%s"}]}`
 	a := extractChannelAffinityValue(affinityCtx(t, strings.Replace(base, "%s", "task one", 1)), hashSrc())
 	b := extractChannelAffinityValue(affinityCtx(t, strings.Replace(base, "%s", "task two", 1)), hashSrc())
 	require.NotEqual(t, a, b)
 	require.Len(t, a, 16)
+}
+
+func TestDeriveAffinityKey_DifferentSystemSameUser(t *testing.T) {
+	// 同一首条 user、不同 system 必须派生出不同键：只取 user 会让「换了 system 的同一句话」撞键
+	base := `{"messages":[{"role":"system","content":"%s"},{"role":"user","content":"hi"}]}`
+	a := extractChannelAffinityValue(affinityCtx(t, strings.Replace(base, "%s", "sys one", 1)), hashSrc())
+	b := extractChannelAffinityValue(affinityCtx(t, strings.Replace(base, "%s", "sys two", 1)), hashSrc())
+	require.NotEqual(t, a, b)
+}
+
+func TestDeriveAffinityKey_CustomPath(t *testing.T) {
+	// key_sources[].path 生效：Responses 风格的 input 数组与 messages 走同一套语义
+	inputSrc := operation_setting.ChannelAffinityKeySource{Type: "gjson_hash", Path: "input"}
+	onlyInput := `{"input":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`
+	mixed := `{"input":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],` +
+		`"messages":[{"role":"system","content":"other sys"},{"role":"user","content":"other"}]}`
+
+	want := extractChannelAffinityValue(affinityCtx(t, onlyInput), inputSrc)
+	require.Len(t, want, 16)
+	require.Equal(t, want, extractChannelAffinityValue(affinityCtx(t, mixed), inputSrc),
+		"path=input 必须取 input 数组")
+	require.NotEqual(t, want, extractChannelAffinityValue(affinityCtx(t, mixed), hashSrc()),
+		"默认 path 仍是 messages，不得被 input 顶掉")
+}
+
+// 消息数组里出现畸形元素（缺 role、null、非对象）时，gjson 投影会跳过它们、结果数组变短，
+// 按投影索引去取 content 会取错消息。这里固化为旧实现（整段解码）的结果。
+func TestDeriveAffinityKey_MalformedElements(t *testing.T) {
+	// SHA1("\x00u") 前 16 hex：无 system、首条 user 为 "u" 时的值（与旧实现一致）
+	const noSystemUserU = "a6875b5b5f29d4d1"
+
+	require.Equal(t, noSystemUserU,
+		extractChannelAffinityValue(affinityCtx(t, `{"messages":[{"content":"x"},{"role":"user","content":"u"}]}`), hashSrc()),
+		"缺 role 的元素必须按原索引跳过，不得取它的 content")
+	require.Equal(t, noSystemUserU,
+		extractChannelAffinityValue(affinityCtx(t, `{"messages":[null,{"role":"user","content":"u"}]}`), hashSrc()))
+	// 元素是字符串时整段解码失败，与旧实现一样不派生键
+	require.Empty(t, extractChannelAffinityValue(affinityCtx(t, `{"messages":["oops",{"role":"user","content":"u"}]}`), hashSrc()))
+}
+
+func TestDeriveAffinityKey_ProbeLimit(t *testing.T) {
+	// 探测次数有上限：一串空 content 后跟着真正的首条内容时，超过上限就放弃派生（退回无亲和），
+	// 不得为了找签名无限次扫 body。
+	body := func(empties int) string {
+		var b strings.Builder
+		b.WriteString(`{"messages":[`)
+		for i := 0; i < empties; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString(`{"role":"user","content":""}`)
+		}
+		if empties > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"role":"user","content":"real"}]}`)
+		return b.String()
+	}
+
+	withinLimit := extractChannelAffinityValue(affinityCtx(t, body(3)), hashSrc())
+	require.Len(t, withinLimit, 16)
+
+	require.Empty(t, extractChannelAffinityValue(affinityCtx(t, body(affinitySignatureMaxProbe)), hashSrc()))
+}
+
+func TestDeriveAffinityKey_EmptyContentFallsThrough(t *testing.T) {
+	// 首条 system/user 的 content 为空时必须继续往后找，不能把空签名当成会话键
+	body := `{"messages":[{"role":"system","content":null},{"role":"system","content":"real sys"},` +
+		`{"role":"user","content":""},{"role":"user","content":"real user"}]}`
+	skipped := extractChannelAffinityValue(affinityCtx(t, body), hashSrc())
+	plain := extractChannelAffinityValue(affinityCtx(t, `{"messages":[{"role":"system","content":"real sys"},{"role":"user","content":"real user"}]}`), hashSrc())
+	require.Equal(t, plain, skipped)
 }
 
 func TestDeriveAffinityKey_PartialMessages(t *testing.T) {
@@ -127,19 +199,23 @@ func TestScopeSource_SeparatesUsers(t *testing.T) {
 	require.NotEqual(t, a, b, "不同用户必须落不同键")
 }
 
-// scope 为空时键必须与旧实现逐字节一致（老绑定不失效）。
+// scope 非空时键里带长度前缀（`<len>:<value>`），与 affinityValue 段不会因 ":" 混淆。
 // 注意：三个 Include* 必须显式写 true，零值 false 时这四段一个都不会拼进去（只有 affinityValue 自己）。
 func TestScopeSource_EmptyKeepsLegacyKey(t *testing.T) {
 	rule := operation_setting.ChannelAffinityRule{
 		Name: "r", IncludeRuleName: true, IncludeModelName: true, IncludeUsingGroup: true,
 	}
 	require.Equal(t, "r:m:g:v", buildChannelAffinityCacheKeySuffix(rule, "m", "g", "v", ""))
-	// scope 非空时必须插在 affinityValue 之前
-	require.Equal(t, "r:m:g:7:v", buildChannelAffinityCacheKeySuffix(rule, "m", "g", "v", "7"))
+	// scope 非空时必须插在 affinityValue 之前，且带长度前缀
+	require.Equal(t, "r:m:g:1:7:v", buildChannelAffinityCacheKeySuffix(rule, "m", "g", "v", "7"))
 	// 只开 IncludeRuleName 时，旧实现与新增 scope 的差异仅限于 scope 那一段
 	onlyRule := operation_setting.ChannelAffinityRule{Name: "r", IncludeRuleName: true}
 	require.Equal(t, "r:v", buildChannelAffinityCacheKeySuffix(onlyRule, "m", "g", "v", ""))
-	require.Equal(t, "r:7:v", buildChannelAffinityCacheKeySuffix(onlyRule, "m", "g", "v", "7"))
+	require.Equal(t, "r:1:7:v", buildChannelAffinityCacheKeySuffix(onlyRule, "m", "g", "v", "7"))
+	// scope 含 ":" 时不同 (scope, value) 对不得拼出同一个后缀
+	require.NotEqual(t,
+		buildChannelAffinityCacheKeySuffix(onlyRule, "m", "g", "c", "a:b"),
+		buildChannelAffinityCacheKeySuffix(onlyRule, "m", "g", "b:c", "a"))
 }
 
 // playground：UserAuth 写 "id"，tempToken 的 Id 是 0 → 必须靠 "id" 拿到 scope。

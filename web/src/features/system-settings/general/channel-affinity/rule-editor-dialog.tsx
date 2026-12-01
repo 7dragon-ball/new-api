@@ -58,7 +58,13 @@ const KEY_SOURCE_TYPES = [
   'context_string',
   'request_header',
   'gjson',
+  'gjson_hash',
 ] as const
+
+const KEY_SOURCE_PLACEHOLDERS: Partial<Record<KeySource['type'], string>> = {
+  gjson: 'metadata.conversation_id',
+  gjson_hash: 'messages',
+}
 
 const CONTEXT_KEY_PRESETS = [
   'id',
@@ -98,8 +104,22 @@ function normalizeStringList(text: string): string[] {
 
 function normalizeKeySource(src: Partial<KeySource>): KeySource {
   const type = (src?.type || 'gjson') as KeySource['type']
-  if (type === 'gjson') return { ...src, type, key: '', path: src?.path || '' }
+  if (keySourceUsesPath(type)) {
+    return { ...src, type, key: '', path: src?.path || '' }
+  }
   return { ...src, type, key: src?.key || '', path: '' }
+}
+
+// gjson / gjson_hash 编辑 JSON 路径，其余编辑上下文键名。
+function keySourceUsesPath(type: KeySource['type']): boolean {
+  return type === 'gjson' || type === 'gjson_hash'
+}
+
+// gjson_hash 的 path 可省略（后端默认 messages），其余按 path/key 是否填了判断。
+function isKeySourceValid(source: KeySource): boolean {
+  if (source.type === 'gjson_hash') return true
+  if (source.type === 'gjson') return Boolean(source.path)
+  return Boolean(source.key)
 }
 
 interface Props {
@@ -207,7 +227,7 @@ export function RuleEditorDialog(props: Props) {
 
     const validKeySources = keySources
       .map(({ rowId: _, ...source }) => normalizeKeySource(source))
-      .filter((s) => s.type && (s.type === 'gjson' ? s.path : s.key))
+      .filter(isKeySourceValid)
     if (validKeySources.length === 0) {
       toast.error(t('At least one valid key source is required'))
       return
@@ -401,19 +421,15 @@ export function RuleEditorDialog(props: Props) {
                 </Select>
                 <Input
                   className='min-w-0 flex-1'
-                  placeholder={
-                    src.type === 'gjson'
-                      ? 'metadata.conversation_id'
-                      : 'user_id'
+                  placeholder={KEY_SOURCE_PLACEHOLDERS[src.type] ?? 'user_id'}
+                  value={
+                    keySourceUsesPath(src.type) ? src.path || '' : src.key || ''
                   }
-                  value={src.type === 'gjson' ? src.path || '' : src.key || ''}
                   onChange={(e) => {
                     const next = [...keySources]
-                    if (src.type === 'gjson') {
-                      next[idx] = { ...src, path: e.target.value }
-                    } else {
-                      next[idx] = { ...src, key: e.target.value }
-                    }
+                    next[idx] = keySourceUsesPath(src.type)
+                      ? { ...src, path: e.target.value }
+                      : { ...src, key: e.target.value }
                     setKeySources(next)
                   }}
                 />

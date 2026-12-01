@@ -800,25 +800,47 @@ GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedempti
   system + 首条 user」的稳定签名，`SHA1(system + "\x00" + user)` 前 16 hex。追加历史不变、同一 agent
   的不同对话不同、多模态图片 URL 变化不漂移（part 只入 `[type]` 占位）。**不取 `user` /
   `metadata.user_id`**：那是用户级粒度，会把该用户的并行对话钉到同一条渠道。
+  `key_sources[].path` 指消息数组路径，留空即 `messages`；Responses 风格可配 `input`（元素同为
+  `{role, content}`）。Claude `/v1/messages` 的顶层 `system` 不在 messages 里，不参与签名。
+  内存上只投影 `role` 列再按索引取命中的那条 content，不把整个 messages 数组解成结构体；
+  数组里出现畸形元素（缺 `role` / `null` / 非对象）时投影会缩短、索引对不上，这种请求退回整段
+  解码，派生结果与旧实现一致。探测次数封顶 `affinitySignatureMaxProbe`（64）：每次探测都要扫一遍
+  body，前面一串空 content 时不做上限会退化成 O(N²)，超限就放弃派（退回无亲和）。
 - **`scope_source` 作用域段**（`ChannelAffinityRule` 新字段 + 建键多一段）：把服务端认证得出的一个维度
   拼在 `affinityValue` 之前。用 `context_int` + `"id"`（= `user_id`）；**不用 `token_id`**——密钥只能删建
   不能改（重建即换 id、亲和全断），且 playground 的临时 Token 没有 `Id`（恒 0 → `context_int` 返回空串）。
-  `scope_source` 为空时整段省略，键与旧版**逐字节一致**，老绑定不失效。
+  `scope_source` 为空时整段省略，键与旧版**逐字节一致**，老绑定不失效；非空时写成 `<len>:<value>`
+  （长度前缀），避免 scope 自身含 `:` 时与取值段拼出同一个键。
+  **只接受 `context_int` / `context_string`**：作用域必须是客户端不可伪造的，配成 `request_header` /
+  `gjson` 这类可伪造来源、或运行时取不到值（如某条链路没有认证上下文），**整条规则被跳过**而不是
+  退回无作用域——那等于把该规则要防的跨用户串放回来。跳过会记进 request_policy 事件
+  （`scope_source_not_server_side` / `scope_value_missing`），不刷全局日志。
   **只有按内容派生键的规则才需要它**（当前只有 `prefix hash fallback`）；codex / claude / known agents
   的键本含客户端/用户维度，不加 scope（`claude` 的 `metadata.user_id` 已是用户级，再加用户级 scope 冗余）。
+  后台可视化编辑器可编辑 `gjson_hash`（含 path），`scope_source` 目前只做类型透传、不在表单里露出。
 
 **为什么不把规则写进 `channelAffinitySetting.Rules` 代码默认值**：规则是运营配置，会随新接入的 agent 变，
 不该跟发版绑定；且 `rules` 在库里是整体替换语义，一旦写过库代码默认值就永久失效，两套来源只会打架。
 规则一律走 goose 迁移（`migrations/gateway/`，随 `migrate-gateway` 部署、热生效、`goose down` 可回滚）。
 
 **改动**：`service/channel_affinity.go`（`gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、
-建键加 `scopeValue` 参、`GetPreferredChannelByAffinity` 取 scope，4 处 `[FORK]`）、
+建键加 `scopeValue` 参与长度前缀、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则，
+5 处 `[FORK]`）、
 `setting/operation_setting/channel_affinity_setting.go`（`Type` 注释补 `gjson_hash`、`ChannelAffinityRule`
 加 `ScopeSource`，2 处 `[FORK]`）；新增 `service/channel_affinity_hash_fork.go`（取值实现）与
-`service/channel_affinity_hash_fork_test.go`（`gjson_hash` + `scope_source` 取值语义）。
+`service/channel_affinity_hash_fork_test.go`（`gjson_hash` + `scope_source` 语义、自定义 path）；
+`service/channel_affinity_template_test.go` 补 scope 端到端用例（不同 user 不命中同渠道、取不到
+作用域时不退回无作用域键）；前端 `web/src/features/system-settings/general/channel-affinity/`
+（`KeySource.type` 联合与编辑器选项补 `gjson_hash`，`AffinityRule.scope_source` 类型透传）。
 
 **部署顺序**：必须「先换含 `gjson_hash` 的镜像 → 再跑 `migrate-gateway`」。旧镜像把 `gjson_hash` /
 `scope_source` 当未知类型/字段静默跳过，规则不报错但不生效。
+
+**两个行为变化**（都不涉及历史数据；仅影响“规则是否生效”与“本轮是否命中缓存”）：
+
+- `scope_source.type` 只接受 `context_int` / `context_string`；配错或运行时取不到值，整条规则跳过
+  （记 `scope_source_not_server_side` / `scope_value_missing` 事件），不退回无作用域。
+- 带 scope 的键多了长度前缀 `<len>:<scope>`，旧键自然过期，不影响正确性；不带 scope 的键不变。
 
 ## 数据库
 
@@ -924,7 +946,7 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `controller/token_test.go`、`controller/admin_user_verification_test.go`、`relay/responses_websocket_test.go`、`service/task_billing_test.go` | 对应测试：owner 用例、批量重置的 proof 前置断言、白名单断言、指纹断言 | 低 |
 | `web/src/i18n/locales/{en,zh,zh-TW,ja,ru,vi,fr}.json`、`web/src/i18n/static-keys.ts` | 新增错误文案的翻译键（部门、手机号、批量重置、单条优先级、令牌使用方等），`static-keys.ts` 同步白名单 | 低 |
 | `web/src/features/auth/secure-verification/types.ts` | `SecurityProofScope` / `VerificationOperation` 联合类型加 `admin.user.management` 及 context | 低 |
-| `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加 `scopeValue` 作用域段、`GetPreferredChannelByAffinity` 取 scope（5 处 `[FORK]`，见「十六」） | 中，逐请求选路热路径 |
+| `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十六」） | 中，逐请求选路热路径 |
 | `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十六」） | 低 |
 | `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十六」） | 低 |
 
@@ -973,8 +995,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `model/model_meta_fork_test.go` | `IsModelListed` 目录优先级（exact 优先、disabled、同名多行 tie-break 稳定）与无库时不报错（见「十二」） |
 | `model/model_listing_cache_fork.go` | 目录内存快照：`listed`/`retired` 映射、`InitModelListingCache`、`IsModelRetiredCached` / `IsModelListedCached`（见「十四」） |
 | `model/model_listing_cache_fork_test.go` | 快照重建、与库查询优先级一致、未就绪回退库查询（见「十四」） |
-| `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十六」） |
-| `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/部分消息/无消息/图片 URL 变化/超大盘）与 `scope_source`（跨用户隔离/空值保旧键/playground 不用 token_id）（见「十六」） |
+| `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十六」） |
+| `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十六」） |
 
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
@@ -990,7 +1012,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-当前共 240 处、77 个文件（含本分支新增，见「十二」「十三」「十四」「十六」；口径见文末 `grep`）：
+当前共 240 处、80 个文件（含本分支新增，见「十二」「十三」「十四」「十六」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|

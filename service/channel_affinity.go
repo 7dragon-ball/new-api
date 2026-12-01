@@ -318,7 +318,8 @@ func extractChannelAffinityValue(c *gin.Context, src operation_setting.ChannelAf
 		return value
 	case "gjson_hash":
 		// [FORK] 对话前缀哈希：没有会话头的客户端也能派生稳定会话键，见 channel_affinity_hash_fork.go。
-		return deriveAffinityKey(c)
+		// Path 指消息数组的路径，留空走 messages。
+		return deriveAffinityKey(c, src.Path)
 	default:
 		return ""
 	}
@@ -337,8 +338,9 @@ func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRu
 		parts = append(parts, usingGroup)
 	}
 	// [FORK] scope 在 affinityValue 之前：空值时整段省略，保证旧键逐字节不变。
+	// 非空时带长度前缀，避免 scope 自身含 ":" 时与 affinityValue 段拼出同一字符串。
 	if scopeValue != "" {
-		parts = append(parts, scopeValue)
+		parts = append(parts, strconv.Itoa(len(scopeValue))+":"+scopeValue)
 	}
 	parts = append(parts, affinityValue)
 	return strings.Join(parts, ":")
@@ -587,9 +589,19 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		}
 		// [FORK] 作用域段：从服务端认证上下文取一个维度（如 user_id）拼进 key，防跨用户命中同渠道。
 		// 写入侧（RecordChannelAffinity）复用这里的 meta.CacheKey，不在别处重算，避免两处漂移。
+		// 取不到作用域时跳过整条规则，而不是退回无作用域：那等于把这条规则要防的跨用户串放回来。
 		scopeValue := ""
 		if rule.ScopeSource != nil {
+			scopeKind := strings.TrimSpace(rule.ScopeSource.Type)
+			if scopeKind != "context_int" && scopeKind != "context_string" {
+				state.AddEvent(PolicyEvent{Rule: rule.Name, Decision: PolicyDecision{Action: "skip", Reason: "scope_source_not_server_side", Source: "session_rule"}})
+				continue
+			}
 			scopeValue = extractChannelAffinityValue(c, *rule.ScopeSource)
+			if scopeValue == "" {
+				state.AddEvent(PolicyEvent{Rule: rule.Name, Decision: PolicyDecision{Action: "skip", Reason: "scope_value_missing", Source: "session_rule"}})
+				continue
+			}
 		}
 		cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue, scopeValue)
 		cacheKeyFull := channelAffinityCacheNamespace + ":" + cacheKeySuffix

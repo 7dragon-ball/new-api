@@ -17,8 +17,10 @@ type ChannelAffinityRule struct {
 	KeySources       []ChannelAffinityKeySource `json:"key_sources"`
 
 	// ScopeSource 作用域来源：非空时把一个认证维度拼进 cache key，防止跨用户命中同一条渠道。
-	// 必须是服务端认证得出、客户端不可伪造的值（当前只用 context_int + "id"，即 user_id）。
-	// 取不到时退化为无作用域（与引入前一致）。不得用 token_id：密钥重建即换 id（model/token.go:324 白名单无 key），
+	// 必须是服务端认证得出、客户端不可伪造的值，所以只接受 context_int / context_string
+	// （当前只用 context_int + "id"，即 user_id）；配成 request_header / gjson 等客户端可伪造的来源，
+	// 或运行时取不到值，整条规则会被跳过（不退回无作用域，那等于放回跨用户串）。
+	// 不得用 token_id：密钥重建即换 id（model/token.go:324 白名单无 key），
 	// 且 playground 的临时 Token 没有 Id（controller/playground.go:52）。
 	ScopeSource *ChannelAffinityKeySource `json:"scope_source,omitempty"`
 

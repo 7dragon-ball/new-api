@@ -9,7 +9,7 @@ package service
 // 全部为新增，改上游已有的部分只在 channel_affinity.go 以 // [FORK] 标记。
 
 import (
-	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -17,16 +17,27 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// affinityHashHexLen 取 SHA1 前 16 个 hex（64 bit）。保证 Redis key 长度恒定，
-// 不像 gjson 那样把原文拼进 key。
-const affinityHashHexLen = 16
+const (
+	// affinityHashHexLen 取 SHA1 前 16 个 hex（64 bit）。保证 Redis key 长度恒定，
+	// 不像 gjson 那样把原文拼进 key。
+	affinityHashHexLen = 16
 
-// affinitySignatureMaxBytes 是参与签名的单个文本上限，防超长 prompt 拖慢哈希。
-// 只用于哈希、不用于展示，所以按字节截断即可，无需 UTF-8 对齐。
-const affinitySignatureMaxBytes = 4096
+	// affinitySignatureMaxBytes 是参与签名的单个文本上限，防超长 prompt 拖慢哈希。
+	// 只用于哈希、不用于展示，所以按字节截断即可，无需 UTF-8 对齐。
+	affinitySignatureMaxBytes = 4096
 
-// readAffinityJSONValue 取 JSON 路径的「展示字符串」：标量去引号，对象/数组返回原始 JSON。
-// gjson 与 gjson_hash 共用——差异只在「要不要哈希」，取值口径必须同一份。
+	// affinitySignatureMaxProbe 限定「签名仍为空时继续往后找」的次数。每次探测都要扫一遍 body，
+	// 消息多且前面全是空 content（工具调用场景常见）时不做上限会退化成 O(N²)。
+	// 超过上限就放弃派生（退回无亲和），而不是继续扫。
+	affinitySignatureMaxProbe = 64
+
+	// affinityDefaultMessagesPath 是 gjson_hash 默认取值的消息数组路径。
+	// 规则可用 key_sources[].path 指向别的数组（Responses 的 input 同样是 [{role, content}]）。
+	affinityDefaultMessagesPath = "messages"
+)
+
+// readAffinityJSONValue 取 `gjson` 路径的「展示字符串」：标量去引号，对象/数组返回原始 JSON。
+// 与 `gjson_hash` 放同一文件，便于对照两种取值的口径（一个进 key 原文、一个进哈希）。
 func readAffinityJSONValue(c *gin.Context, path string) (string, bool) {
 	if c == nil || path == "" {
 		return "", false
@@ -61,21 +72,80 @@ func readAffinityJSONValue(c *gin.Context, path string) (string, bool) {
 //
 // 不取 user / metadata.user_id 作键：那是用户级粒度，会把该用户的并行对话钉到同一条渠道
 // （与 token_id 兜底同一个错误）。
-func deriveAffinityKey(c *gin.Context) string {
+//
+// 内存：先只投影 role 列（`<path>.#.role`，结果仅含 role 字符串），命中的消息再按索引单独取
+// content。长历史（尤其多模态 base64）不进内存，也不再需要把整个 messages 数组解成结构体。
+func deriveAffinityKey(c *gin.Context, path string) string {
+	if c == nil {
+		return ""
+	}
+	if path == "" {
+		path = affinityDefaultMessagesPath
+	}
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
 		return ""
 	}
-	// 只取 messages 一个顶层字段，避免把整个长 body 解成 map（多 MB 的多模态请求会放大内存）。
-	values, err := common.ReadBodyJSONFields(storage, "messages")
+	roles, err := common.ReadBodyJSONFields(storage, path+".#.role")
+	if err != nil || len(roles) == 0 || !roles[0].Exists() || !roles[0].IsArray() {
+		return ""
+	}
+	var roleList []string
+	if err := common.UnmarshalJsonStr(roles[0].Raw, &roleList); err != nil {
+		return ""
+	}
+	// 投影会跳过缺 role 的元素（结果数组变短），按投影索引去取 content 就取错消息了。
+	// 正常请求每条都带 role；一旦长度对不上（畸形元素），退回整段解码，语义与旧实现一致。
+	counts, err := common.ReadBodyJSONFields(storage, path+".#")
+	if err != nil || len(counts) == 0 || !counts[0].Exists() {
+		return ""
+	}
+	var messagesLen int
+	if common.UnmarshalJsonStr(counts[0].Raw, &messagesLen) != nil || messagesLen != len(roleList) {
+		return deriveAffinityKeyByDecoding(storage, path)
+	}
+	var system, firstUser string
+	probes := 0
+	for i, role := range roleList {
+		switch role {
+		case "system", "developer":
+			if system == "" {
+				probes++
+				system = contentSignatureAt(storage, path, i)
+			}
+		case "user":
+			if firstUser == "" {
+				probes++
+				firstUser = contentSignatureAt(storage, path, i)
+			}
+		}
+		if probes >= affinitySignatureMaxProbe {
+			break
+		}
+		if system != "" && firstUser != "" {
+			break
+		}
+	}
+	if system == "" && firstUser == "" {
+		return ""
+	}
+	digest := common.Sha1([]byte(system + "\x00" + firstUser))
+	return digest[:affinityHashHexLen]
+}
+
+// deriveAffinityKeyByDecoding 是派生键的可行版本：把整个消息数组解成结构体再逐条签名。
+// 只在数组里出现畸形元素（缺 role、null、非对象）时走：那时投影会压缩数组、索引无法对齐。
+// 这段与改用投影前的实现等价，不要单独“优化”。
+func deriveAffinityKeyByDecoding(storage common.BodyStorage, path string) string {
+	values, err := common.ReadBodyJSONFields(storage, path)
 	if err != nil || len(values) == 0 || !values[0].Exists() || !values[0].IsArray() {
 		return ""
 	}
 	var msgs []struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role    string            `json:"role"`
+		Content common.RawMessage `json:"content"`
 	}
-	if err := json.Unmarshal([]byte(values[0].Raw), &msgs); err != nil {
+	if err := common.UnmarshalJsonStr(values[0].Raw, &msgs); err != nil {
 		return ""
 	}
 	var system, firstUser string
@@ -83,11 +153,11 @@ func deriveAffinityKey(c *gin.Context) string {
 		switch m.Role {
 		case "system", "developer":
 			if system == "" {
-				system = contentSignature(m.Content)
+				system = contentSignature(string(m.Content))
 			}
 		case "user":
 			if firstUser == "" {
-				firstUser = contentSignature(m.Content)
+				firstUser = contentSignature(string(m.Content))
 			}
 		}
 		if system != "" && firstUser != "" {
@@ -101,19 +171,29 @@ func deriveAffinityKey(c *gin.Context) string {
 	return digest[:affinityHashHexLen]
 }
 
+// contentSignatureAt 按索引取单条消息的 content 再签名。
+// 每次查询会扫描一遍 body，但只拷回这一条 content；调用次数等于「签名仍为空时继续找」的次数。
+func contentSignatureAt(storage common.BodyStorage, path string, idx int) string {
+	values, err := common.ReadBodyJSONFields(storage, path+"."+strconv.Itoa(idx)+".content")
+	if err != nil || len(values) == 0 || !values[0].Exists() {
+		return ""
+	}
+	return contentSignature(values[0].Raw)
+}
+
 // contentSignature 取单条消息 content 的会话级稳定签名。
 //
 // 多模态 part 只入 "[type]" 占位、不进内容摘要：同一张图的 URL 逐轮可能变化
 // （签名 URL / 重新编码的 base64），内容入键会让键随轮漂移、粘性名存实亡。
 // 占位仍能区分「有无图片 / 图片数量」。
-func contentSignature(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
+func contentSignature(raw string) string {
+	s := strings.TrimSpace(raw)
 	if s == "" || s == "null" {
 		return ""
 	}
 	if s[0] == '"' {
 		var str string
-		if json.Unmarshal(raw, &str) != nil {
+		if common.UnmarshalJsonStr(s, &str) != nil {
 			return ""
 		}
 		return truncateSignature(str)
@@ -125,7 +205,7 @@ func contentSignature(raw json.RawMessage) string {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	if json.Unmarshal(raw, &parts) != nil {
+	if common.UnmarshalJsonStr(s, &parts) != nil {
 		return ""
 	}
 	var b strings.Builder
