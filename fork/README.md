@@ -824,6 +824,19 @@ ncurses / tinfo、libsystemd0 / libudev1、wget、libtcl——`apt-get upgrade` 
 改动：`go.mod` / `go.sum`（依赖，已在上表登记）、`Dockerfile`（基础镜像层，`# [FORK]` 1 处；
 该标记是 `#` 注释，不计入「标记约定」的 `--include="*.go"` 口径）。
 
+**验证（CR 复核补充）**
+
+- 依赖图自洽：`go mod tidy -diff` 无输出，即 `go.mod` / `go.sum` 与 tidy 结果完全一致。
+- 构建：root 与 `relaykit` / `tokenkit` 各自 `GOWORK=off go build ./...` 均通过，`relaykit` 独立性未破坏。
+- 测试：`make test`（root 60 个包 `ok` + `relaykit` + `tokenkit`）全绿，`FAIL=0`。
+- A 节判断印证：实测 `golang.org/x/net@v0.62.0` 的 go.mod 要求 `x/crypto ≥ v0.58.0`、`x/sys ≥ v0.49.0`、`x/term v0.47.0`、`x/text ≥ v0.43.0`，故无法按请求钉到 `v0.55.0` / `v0.41.0`。
+- OSV 抽查属实：`GO-2026-6888`（brotli，修 v1.2.7）、`GO-2026-6865`（compress，修 v1.20.2）、`GO-2026-6278`（websocket，修于提交 `d67f4185`）、`CVE-2026-39821`（x/net idna，别名 GO-2026-5026）。
+- `go.sum` 除目标模块外新增的若干 `h1:` 条目（docker / moby / containerd / elastic / ory 等）是 `go mod tidy` 为 goose 依赖图补齐的既有传递哈希，**不含版本变更**，不影响实际编入代码。
+
+**已知取舍**：`Dockerfile` 基础镜像本以 digest 固定（可复现）；B 节的 `apt-get -y upgrade` 在构建当天拉 bookworm 最新补丁包，同一 digest 于不同日期构建出的镜像内容将不再一致——这是「补丁时效优先于构建可复现」的有意选择。若日后需恢复可复现性，直接切换到较新的 `debian:bookworm-slim` digest 亦可清零同类 CVE。B 节列出的目标版本为构建时快照，会随时间漂移。
+
+**勿回退提醒**：`gorilla/websocket` 的伪版本 `v1.5.4-0.20240701034025-d67f41855da4` 形状本身即说明 `v1.5.3` 早于修复提交；OSV 页面把修复版本标为 `v1.5.3` 与实际不符，不可据此回落至 `v1.5.3`。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
