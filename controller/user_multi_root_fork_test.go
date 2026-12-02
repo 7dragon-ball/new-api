@@ -187,6 +187,60 @@ func TestManageUserGrantRootRequiresProof(t *testing.T) {
 	assert.Equal(t, common.RoleCommonUser, after.Role)
 }
 
+// [FORK] 四档角色：超级管理员(100)与系统管理员(1000)功能同权，但 100 管不了 100/1000。
+// 给普通用户 grant_root 时 canManageTargetRole(100,1)=true 会放行到 case，随后被
+// canManageTargetRole(100,100)=false 拦下；对 1000 目标的任何 manage/delete 则在更早
+// 的统一越级检查处被拒。这是「数值大管数值小、同级互不可操作」的边界回归。
+func TestManageUserSuperAdminCannotGrantRootNorOperateSystemAdmin(t *testing.T) {
+	db, _ := setupMultiRootManageTest(t)
+
+	superAdmin := model.User{
+		Username: "legacy-root", Password: "legacy-root-hash", Role: common.RoleRootUser,
+		Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "legacy-root-aff",
+	}
+	require.NoError(t, db.Create(&superAdmin).Error)
+	require.NoError(t, model.PublishUserAuthCache(superAdmin.Id))
+	bundle, err := service.CreateLoginSession(superAdmin.Id, "password", "127.0.0.1", "multi-root-test")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+
+	manageAs := func(tt *testing.T, targetID int, action string) securityEnrollmentResponse {
+		tt.Helper()
+		context := fmt.Sprintf(`{"user_id":%d,"action":%q}`, targetID, action)
+		proof := issueSecurityEnrollmentProof(tt, identity,
+			service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(context)},
+			service.VerificationMethodPassword)
+		recorder := performVerifiedManageUserRequestAs(tt,
+			fmt.Sprintf(`{"id":%d,"action":%q}`, targetID, action), identity, proof, common.RoleRootUser)
+		var result securityEnrollmentResponse
+		require.NoError(tt, common.Unmarshal(recorder.Body.Bytes(), &result))
+		return result
+	}
+
+	// 1) 100 不能把普通用户提成超级管理员(100)。
+	managed := createManagedCommonUser(t, db, "managed-by-super-admin")
+	result := manageAs(t, managed.Id, "grant_root")
+	assert.False(t, result.Success)
+	assert.Contains(t, result.Message, "Regular administrators cannot grant super administrator")
+	var managedAfter model.User
+	require.NoError(t, db.First(&managedAfter, managed.Id).Error)
+	assert.Equal(t, common.RoleCommonUser, managedAfter.Role)
+
+	// 2) 100 不能对系统管理员(1000)做任何管理动作。
+	var systemAdmin model.User
+	require.NoError(t, db.Where("role = ?", common.RoleSystemUser).First(&systemAdmin).Error)
+	for _, action := range []string{"disable", "demote", "revoke_root"} {
+		blocked := manageAs(t, systemAdmin.Id, action)
+		assert.False(t, blocked.Success, "action=%s", action)
+		assert.Contains(t, blocked.Message, "No permission to update users of same or higher permission level", "action=%s", action)
+	}
+	var systemAdminAfter model.User
+	require.NoError(t, db.First(&systemAdminAfter, systemAdmin.Id).Error)
+	assert.Equal(t, common.RoleSystemUser, systemAdminAfter.Role)
+	assert.Equal(t, common.UserStatusEnabled, systemAdminAfter.Status)
+}
+
 // performVerifiedManageUserRequestAs 与上游 performVerifiedManageUserRequest 相同，
 // 只把 context 里的 role 参数化——那条把 role 写死成 RoleRootUser，测不了
 // 「非 root 调用 grant_root」。

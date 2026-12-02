@@ -1,6 +1,7 @@
 package model
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -62,6 +63,36 @@ func TestMigrateLegacyRootRoleNoopOnEmptyDB(t *testing.T) {
 	var count int64
 	require.NoError(t, DB.Model(&User{}).Count(&count).Error)
 	assert.EqualValues(t, 0, count)
+}
+
+// [FORK] 主节点 + 全新库（users 表都还没建）→ InitDB 必须成功。
+// 角色迁移排在 migrateDB() 的 AutoMigrate 之前，这里回归的是它不能在没有
+// users 表时报 "no such table" 并让进程退出。其它 InitDB 用例都先置
+// common.IsMasterNode=false，从没跑到这条主节点路径。
+func TestInitDBMasterNodeOnFreshDatabase(t *testing.T) {
+	previousIsMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = previousIsMaster })
+
+	previousPath := common.SQLitePath
+	common.SQLitePath = filepath.Join(t.TempDir(), "fresh-init.db")
+	t.Cleanup(func() { common.SQLitePath = previousPath })
+
+	t.Setenv("SQL_DSN", "")
+	t.Setenv("LOG_SQL_DSN", "")
+
+	previousDB := DB
+	previousLogDB := LOG_DB
+	t.Cleanup(func() {
+		if sqlDB, err := DB.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+		DB = previousDB
+		LOG_DB = previousLogDB
+	})
+
+	require.NoError(t, InitDB())
+	require.True(t, DB.Migrator().HasTable(&User{}))
 }
 
 // [FORK] 无 username='root' 时退化为取 id 最小的账号。

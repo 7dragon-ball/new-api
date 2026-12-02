@@ -26,7 +26,8 @@ import { useAuthStore } from '@/stores/auth-store'
 export const Route = createFileRoute('/_authenticated/task-plugins/')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) throw redirect({ to: '/403' })
+    // [FORK] role=1000(内置系统管理员)是超管之上的档位，改判 < 以同时放行 100/1000。
+    if ((auth.user?.role ?? 0) < ROLE.SUPER_ADMIN) throw redirect({ to: '/403' })
   },
   validateSearch: taskPluginsSearchSchema,
   component: TaskPlugins,

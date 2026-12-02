@@ -32,7 +32,8 @@ export function resolveLogsViewAccess(
   viewScope: LogsViewScope
 ): LogsViewAccess {
   if (viewScope !== 'all' || role < ROLE.ADMIN) return 'self'
-  return role === ROLE.SUPER_ADMIN ? 'root' : 'admin'
+  // [FORK] role=1000(内置系统管理员)是超管之上的档位。
+  return role >= ROLE.SUPER_ADMIN ? 'root' : 'admin'
 }
 
 interface UsageLogsContextValue {

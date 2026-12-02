@@ -81,7 +81,8 @@ export function hasPermission(
   action: string
 ): boolean {
   if (!user) return false
-  if (user.role === ROLE.SUPER_ADMIN) return true
+  // [FORK] role=1000(内置系统管理员)是超管之上的档位，用 >= 让 100/1000 都放行。
+  if (user.role >= ROLE.SUPER_ADMIN) return true
   return user.permissions?.admin_permissions?.[resource]?.[action] === true
 }
 

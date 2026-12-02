@@ -33,6 +33,8 @@ const AUDIT_ROLE_NAMES: Record<number, string> = {
   [ROLE.USER]: 'user',
   [ROLE.ADMIN]: 'admin',
   [ROLE.SUPER_ADMIN]: 'root',
+  // [FORK] 内置系统管理员(role=1000)是独立于 root(100) 的更高一档，审计里单列 system。
+  [ROLE.SYSTEM_ADMIN]: 'system',
 }
 
 const TOKEN_AUDIT_OPERATIONS: Record<
@@ -431,7 +433,8 @@ export function buildAuditDetails(
   }
   if (
     typeof summaryParams.role === 'number' &&
-    [0, 1, 10, 100].includes(summaryParams.role)
+    // [FORK] 允许 1000(内置系统管理员)也参与角色名映射。
+    [0, 1, 10, 100, 1000].includes(summaryParams.role)
   ) {
     summaryParams.role = AUDIT_ROLE_NAMES[summaryParams.role]
   }
@@ -470,7 +473,8 @@ export function buildAuditDetails(
     actor = actorName ? `${actorName} (ID: ${actorId})` : `ID: ${actorId}`
   }
   let actorRole = ''
-  if ([1, 10, 100].includes(entry.actor_role)) {
+  // [FORK] 允许 1000(内置系统管理员)也参与角色名映射。
+  if ([1, 10, 100, 1000].includes(entry.actor_role)) {
     actorRole = AUDIT_ROLE_NAMES[entry.actor_role]
   }
   const authMethod =
@@ -522,7 +526,8 @@ export function buildAuditDetails(
   }
   if (
     typeof params.role === 'number' &&
-    [0, 1, 10, 100].includes(params.role)
+    // [FORK] 允许 1000(内置系统管理员)也参与角色名映射。
+    [0, 1, 10, 100, 1000].includes(params.role)
   ) {
     params.role = AUDIT_ROLE_NAMES[params.role]
   }

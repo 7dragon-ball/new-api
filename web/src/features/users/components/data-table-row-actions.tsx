@@ -186,7 +186,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   const isDisabled = user.status === USER_STATUS.DISABLED
   const isAdmin = user.role >= USER_ROLE.ADMIN
-  const isRoot = user.role === USER_ROLE.ROOT
+  // [FORK] role=1000(内置系统管理员)也属 root 档，不应出现禁用/降级等操作。
+  const isRoot = user.role >= USER_ROLE.ROOT
 
   if (isUserDeleted(user)) {
     return null

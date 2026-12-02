@@ -123,7 +123,10 @@ export async function previewModelPricing(request: {
 }
 
 export function useCanEditModelPricing() {
-  return useAuthStore((state) => state.auth.user?.role === ROLE.SUPER_ADMIN)
+  // [FORK] role=1000(内置系统管理员)是超管之上的档位。
+  return useAuthStore(
+    (state) => (state.auth.user?.role ?? 0) >= ROLE.SUPER_ADMIN
+  )
 }
 
 export async function getModelPricing(
