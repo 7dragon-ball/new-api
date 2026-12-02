@@ -864,7 +864,9 @@ bookworm），扫出 CRITICAL / HIGH，分 Go 依赖与 Debian 系统包两类�
 > **与请求的差异（已核对 OSV / govulncheck）**：请求给的 `golang.org/x/crypto@v0.55.0` 与
 > `golang.org/x/text@v0.41.0` 无法一命令落地——`golang.org/x/net@v0.62.0` 的 go.mod 要求
 > `x/crypto ≥ v0.58.0`、`x/text ≥ v0.43.0`，故按 MVS 取上界（三者互不冲突，且均 ≥ 各 CVE 修复版本）。
-> `relaykit` 的 `x/text v0.35.0` 不抬升：root 模块 MVS 后二进制实际编入 v0.43.0，镜像内二进制已覆盖。
+> `relaykit` 的 `x/text` 同样已从 v0.35.0 抬到 v0.41.0——这是该模块 `go 1.25.1` 下可用的最高修复版
+> （v0.42.0 起自身要求 `go 1.26.0`，抬它会把 relaykit 的最低 Go 版本一并抬上去）。root 模块 MVS 后
+> 二进制里的 x/text 为 v0.43.0；relaykit 作为独立模块解析依赖图时不再落到 v0.35.0。
 
 **B. Debian 基础镜像 deb 包**——`Dockerfile` 基础镜像层加 `apt-get -y upgrade`（`# [FORK]` 注释），
 从 bookworm 仓库拉安全补丁；本地 `docker build` + `dpkg-query` 已确认到达目标版本：
@@ -885,12 +887,13 @@ ncurses / tinfo、libsystemd0 / libudev1、wget、libtcl——`apt-get upgrade` 
 修复 v1.47.0，仅「require / import 但未调用」级别，不在本次 A/B 范围）；
 `golang.org/x/crypto/openpgp` GO-2026-5932（非 CVE，仅弃用告警，无别名，扫描器不计 CVE）。
 
-改动：`go.mod` / `go.sum`（依赖，已在上表登记）、`Dockerfile`（基础镜像层，`# [FORK]` 1 处；
+改动：`go.mod` / `go.sum`（依赖，已在上表登记）、`relaykit/go.mod` / `relaykit/go.sum`
+（`x/text` 抬到 v0.41.0，见 A 节注）、`Dockerfile`（基础镜像层，`# [FORK]` 1 处；
 该标记是 `#` 注释，不计入「标记约定」的 `--include="*.go"` 口径）。
 
 **验证（CR 复核补充）**
 
-- 依赖图自洽：`go mod tidy -diff` 无输出，即 `go.mod` / `go.sum` 与 tidy 结果完全一致。
+- 依赖图自洽：root 与 `relaykit` 各自 `GOWORK=off go mod tidy -diff` 均无输出，即 `go.mod` / `go.sum` 与 tidy 结果完全一致。
 - 构建：root 与 `relaykit` / `tokenkit` 各自 `GOWORK=off go build ./...` 均通过，`relaykit` 独立性未破坏。
 - 测试：`make test`（root 60 个包 `ok` + `relaykit` + `tokenkit`）全绿，`FAIL=0`。
 - A 节判断印证：实测 `golang.org/x/net@v0.62.0` 的 go.mod 要求 `x/crypto ≥ v0.58.0`、`x/sys ≥ v0.49.0`、`x/term v0.47.0`、`x/text ≥ v0.43.0`，故无法按请求钉到 `v0.55.0` / `v0.41.0`。
