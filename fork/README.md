@@ -831,9 +831,10 @@ ncurses / tinfo、libsystemd0 / libudev1、wget、libtcl——`apt-get upgrade` 
 - 测试：`make test`（root 60 个包 `ok` + `relaykit` + `tokenkit`）全绿，`FAIL=0`。
 - A 节判断印证：实测 `golang.org/x/net@v0.62.0` 的 go.mod 要求 `x/crypto ≥ v0.58.0`、`x/sys ≥ v0.49.0`、`x/term v0.47.0`、`x/text ≥ v0.43.0`，故无法按请求钉到 `v0.55.0` / `v0.41.0`。
 - OSV 抽查属实：`GO-2026-6888`（brotli，修 v1.2.7）、`GO-2026-6865`（compress，修 v1.20.2）、`GO-2026-6278`（websocket，修于提交 `d67f4185`）、`CVE-2026-39821`（x/net idna，别名 GO-2026-5026）。
+- C 节跨版本复核（已读 changelog）：`brotli` v1.2.0→v1.2.7 为补丁级；`compress` v1.18.7→v1.20.2 跨两个 minor，仓库内仅 `middleware/gzip.go` 用到 `klauspost/compress/zstd` 的稳定解码 API（`zstd.NewReader` + `WithDecoder*`），无破坏性变更；`websocket` 伪版本能被 `go build` 解析成功即证明该提交存在。
 - `go.sum` 除目标模块外新增的若干 `h1:` 条目（docker / moby / containerd / elastic / ory 等）是 `go mod tidy` 为 goose 依赖图补齐的既有传递哈希，**不含版本变更**，不影响实际编入代码。
 
-**已知取舍**：`Dockerfile` 基础镜像本以 digest 固定（可复现）；B 节的 `apt-get -y upgrade` 在构建当天拉 bookworm 最新补丁包，同一 digest 于不同日期构建出的镜像内容将不再一致——这是「补丁时效优先于构建可复现」的有意选择。若日后需恢复可复现性，直接切换到较新的 `debian:bookworm-slim` digest 亦可清零同类 CVE。B 节列出的目标版本为构建时快照，会随时间漂移。
+**已知取舍**：`Dockerfile` 基础镜像本以 digest 固定（可复现）；B 节的 `apt-get -y upgrade` 在构建当天拉 bookworm 最新补丁包，同一 digest 于不同日期构建出的镜像内容将不再一致——这是「补丁时效优先于构建可复现」的有意选择，本次据此保留 `apt-get -y upgrade`、不改基础 digest。若日后需恢复可复现性，直接切换到较新的 `debian:bookworm-slim` digest 亦可清零同类 CVE。B 节列出的目标版本为构建时快照，会随时间漂移。另：B 节的 trivy 证据只是**构建当时**本地镜像的包版本快照，并未与出厂镜像的 digest 绑定——同一 digest 日后由 CI 重建会得到不同内容，故该扫描结论只对当次构建负责，发布前应以实际构建出的 digest 重新扫描为准。
 
 **勿回退提醒**：`gorilla/websocket` 的伪版本 `v1.5.4-0.20240701034025-d67f41855da4` 形状本身即说明 `v1.5.3` 早于修复提交；OSV 页面把修复版本标为 `v1.5.3` 与实际不符，不可据此回落至 `v1.5.3`。
 
@@ -870,20 +871,20 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 
 ## 改了哪些文件
 
-共 128 个文件（75 个上游文件被改、53 个新增；不含 `fork/` 目录与 `.github/`）。
+共 130 个文件（76 个上游文件被改、54 个新增；不含 `fork/` 目录与 `.github/`）。
 后端 `.go` / `.sql` 部分 +11189/−379，`web/` 部分 +145/−0（都是 i18n 与类型联合）。
 （定稿修复把分支新增的 `service/relay_error_fallback.go` 并回 `service/relay_error.go` 并删除，
 故新增数比本分支初版少 1。）
 （「十四」增量触及 root `main.go`、`middleware/distributor.go`、`service/channel_select.go`、
 后端 `i18n/`、`router/relay_router_test.go`，并新增两个 `_fork` 文件；已随 `c65564832` 提交，已计入本统计。）
 （「十五」增量另改 `controller/redemption.go`、`model/redemption.go` 与对应测试，并新增
-`controller/redemption_code_fork_test.go`；它不在上面这份基线统计口径内。）
+`controller/redemption_code_fork_test.go`；这些文件同样落在上面的基线统计口径内，已计入。）
 （「十六」增量另改 `go.mod` / `go.sum` / `Dockerfile`；`go.mod` / `go.sum` 本就在统计内，
 `Dockerfile` 为本次新增的被改文件，已计入本统计。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，
-> 那不是定制，不计入上面的文件数。75 个被改文件里有 9 个是 `web/`、5 个不是功能
+> 那不是定制，不计入上面的文件数。76 个被改文件里有 9 个是 `web/`、5 个不是功能
 > 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`（依赖）、`Dockerfile`（基础镜像安全升级，见「十六」）。
 
 **上游文件（merge 时唯一可能冲突的地方）**
