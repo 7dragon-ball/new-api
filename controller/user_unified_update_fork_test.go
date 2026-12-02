@@ -286,6 +286,38 @@ func TestUnifiedUpdateAuditActions(t *testing.T) {
 	assert.Equal(t, float64(dept.Id), departmentParams["department_id"])
 }
 
+// 成员↔管理员互转必须按真实迁移记为 promote/demote，而不是笼统的 grant_root。
+func TestUnifiedUpdateAuditActionFollowsRoleTransition(t *testing.T) {
+	cases := []struct {
+		name      string
+		startRole int
+		newRole   int
+		want      string
+	}{
+		{"member to admin", common.RoleCommonUser, common.RoleAdminUser, "promote"},
+		{"admin to member", common.RoleAdminUser, common.RoleCommonUser, "demote"},
+		{"admin to root", common.RoleAdminUser, common.RoleRootUser, "grant_root"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			identity, target, _ := setupUnifiedUpdateTest(t)
+			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", target.Id).
+				Update("role", tc.startRole).Error)
+			proof := unifiedUpdateProof(t, identity, service.AdminUserManagementContext{
+				UserID: target.Id, Changes: []string{"role"}, Role: tc.newRole,
+			})
+			body := fmt.Sprintf(`{"id":%d,"role":%d}`, target.Id, tc.newRole)
+
+			_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
+			require.Equal(t, true, resp["success"], "message=%v", resp["message"])
+
+			var entry model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("action = ?", "user.manage").Order("id DESC").First(&entry).Error)
+			assert.Equal(t, tc.want, auditParamsOf(t, entry)["action"])
+		})
+	}
+}
+
 // 部门改动不要求 step-up proof，与 PUT /api/user/:id/department 同口径。
 func TestUnifiedUpdateDepartmentWithoutProof(t *testing.T) {
 	identity, target, dept := setupUnifiedUpdateTest(t)

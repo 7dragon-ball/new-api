@@ -295,10 +295,25 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 		}
 	}
 	if roleChanged {
-		// 与 ManageUser 的 grant_root/revoke_root 同口径，避免按 action 过滤时漏掉这条路径。
-		manageAction := "grant_root"
-		if originUser.Role >= common.RoleRootUser {
-			manageAction = "revoke_root"
+		// [FORK] 审计 action 按实际角色迁移取值，与 ManageUser 的
+		// promote/demote/grant_root/revoke_root 同口径，避免成员↔管理员互转被误记成 grant_root。
+		// 1000 已被上面的白名单拦下，不会走到这里。
+		var manageAction string
+		switch updatedUser.Role {
+		case common.RoleRootUser:
+			manageAction = "grant_root"
+		case common.RoleAdminUser:
+			if originUser.Role >= common.RoleRootUser {
+				manageAction = "demote" // 100/1000 → 10 属降级
+			} else {
+				manageAction = "promote"
+			}
+		default: // RoleCommonUser
+			if originUser.Role >= common.RoleRootUser {
+				manageAction = "revoke_root"
+			} else {
+				manageAction = "demote"
+			}
 		}
 		recordManageAuditFor(c, updatedUser.Id, "user.manage", map[string]any{
 			"action":              manageAction,
