@@ -950,7 +950,7 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 
 ## 改了哪些文件
 
-共 138 个文件（82 个上游文件被改、56 个新增；不含 `fork/` 目录与 `.github/`）。
+共 140 个文件（84 个上游文件被改、56 个新增；不含 `fork/` 目录与 `.github/`）。
 后端 `.go` / `.sql` 部分 +12165/−407，`web/` 部分 +186/−15（i18n、类型联合与亲和编辑器选项）。
 （定稿修复把分支新增的 `service/relay_error_fallback.go` 并回 `service/relay_error.go` 并删除，
 故新增数比本分支初版少 1。）
@@ -961,13 +961,14 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 （「十六」增量改 `service/channel_affinity.go`、`setting/operation_setting/channel_affinity_setting.go`、
 `service/channel_affinity_template_test.go` 与 3 个 `web/` 文件，并新增 `service/channel_affinity_hash_fork.go` /
 `service/channel_affinity_hash_fork_test.go`；该增量已先合入 `main`，已计入本统计。）
-（「十七」增量另改 `go.mod` / `go.sum` / `Dockerfile`；`go.mod` / `go.sum` 本就在统计内，
-`Dockerfile` 为本次新增的被改文件，已计入本统计。）
+（「十七」增量另改 `go.mod` / `go.sum` / `relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`；
+`go.mod` / `go.sum` 本就在统计内，`relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`
+为本次新增的被改文件，已计入本统计。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，
-> 那不是定制，不计入上面的文件数。82 个被改文件里有 12 个是 `web/`、5 个不是功能
-> 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`（依赖）、`Dockerfile`（基础镜像安全升级，见「十七」）。
+> 那不是定制，不计入上面的文件数。84 个被改文件里有 12 个是 `web/`、7 个不是功能
+> 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`、`relaykit/go.mod` / `relaykit/go.sum`（依赖）、`Dockerfile`（基础镜像安全升级，见「十七」）。
 
 **上游文件（merge 时唯一可能冲突的地方）**
 
