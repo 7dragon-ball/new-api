@@ -805,7 +805,9 @@ GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedempti
   内存上只投影 `role` 列再按索引取命中的那条 content，不把整个 messages 数组解成结构体；
   数组里出现畸形元素（缺 `role` / `null` / 非对象）时投影会缩短、索引对不上，这种请求退回整段
   解码，派生结果与旧实现一致。探测次数封顶 `affinitySignatureMaxProbe`（64）：每次探测都要扫一遍
-  body，前面一串空 content 时不做上限会退化成 O(N²)，超限就放弃派（退回无亲和）。
+  body，前面一串空 content 时不做上限会退化成 O(N²)，超限就放弃派生（退回无亲和；即便只差一侧
+  签名——例如命中了 system、后面的 user 一直为空——也不拿半截签名建键，那会把同一 system 下的
+  不同对话绑到同一条渠道）。
 - **`scope_source` 作用域段**（`ChannelAffinityRule` 新字段 + 建键多一段）：把服务端认证得出的一个维度
   拼在 `affinityValue` 之前。用 `context_int` + `"id"`（= `user_id`）；**不用 `token_id`**——密钥只能删建
   不能改（重建即换 id、亲和全断），且 playground 的临时 Token 没有 `Id`（恒 0 → `context_int` 返回空串）。

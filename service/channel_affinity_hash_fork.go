@@ -106,6 +106,7 @@ func deriveAffinityKey(c *gin.Context, path string) string {
 	}
 	var system, firstUser string
 	probes := 0
+	exhausted := false
 	for i, role := range roleList {
 		switch role {
 		case "system", "developer":
@@ -119,14 +120,21 @@ func deriveAffinityKey(c *gin.Context, path string) string {
 				firstUser = contentSignatureAt(storage, path, i)
 			}
 		}
-		if probes >= affinitySignatureMaxProbe {
+		if system != "" && firstUser != "" {
 			break
 		}
-		if system != "" && firstUser != "" {
+		if probes >= affinitySignatureMaxProbe {
+			exhausted = true
 			break
 		}
 	}
 	if system == "" && firstUser == "" {
+		return ""
+	}
+	// 探测预算耗尽时只看到了一半签名（例如命中了 system、后面的 user 一直为空）：
+	// 拿半截签名当键，会让「同一 system、首条 user 各不同」的对话全撞到一条渠道，
+	// 与「超过上限就放弃派生」一致，这里直接退回无亲和。
+	if exhausted {
 		return ""
 	}
 	digest := common.Sha1([]byte(system + "\x00" + firstUser))

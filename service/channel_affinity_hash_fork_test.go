@@ -115,6 +115,21 @@ func TestDeriveAffinityKey_ProbeLimit(t *testing.T) {
 	require.Len(t, withinLimit, 16)
 
 	require.Empty(t, extractChannelAffinityValue(affinityCtx(t, body(affinitySignatureMaxProbe)), hashSrc()))
+
+	// system 已命中（占掉 1 次探测），随后一直空 content 直到预算耗尽：此时只有 system 的半截签名，
+	// 拿它当键会让「同一 system、首条 user 各不同」的对话全部撞在一起，必须同样放弃派生。
+	systemThenEmpties := func(empties int) string {
+		var b strings.Builder
+		b.WriteString(`{"messages":[{"role":"system","content":"same sys"}`)
+		for i := 0; i < empties; i++ {
+			b.WriteString(`,{"role":"user","content":""}`)
+		}
+		b.WriteString(`,{"role":"user","content":"real"}]}`)
+		return b.String()
+	}
+	// 少一条空消息时预算还够扫到那条真正的 user → 仍派生键（确认收敛点是预算耗尽，而非「只有 system 就不派生」）
+	require.Len(t, extractChannelAffinityValue(affinityCtx(t, systemThenEmpties(affinitySignatureMaxProbe-2)), hashSrc()), 16)
+	require.Empty(t, extractChannelAffinityValue(affinityCtx(t, systemThenEmpties(affinitySignatureMaxProbe-1)), hashSrc()))
 }
 
 func TestDeriveAffinityKey_EmptyContentFallsThrough(t *testing.T) {
