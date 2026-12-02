@@ -15,10 +15,13 @@ import (
 //
 // 幂等：只要已经存在任何 1000 用户即直接跳过；只升级那一个内置账号，
 // 不会把所有 100 批量改成 1000。
-func migrateLegacyRootRole() error {
-	// [FORK] 本迁移在 migrateDB() 的 AutoMigrate 之前执行，全新库上 users 表还不存在，
-	// 直接查询会报 "no such table: users" 并让 InitDB 返回错误、进程 FatalLog 退出。
-	// 表不存在即没有存量账号可迁移，直接 no-op（与 ensureUserQuotaColumns 的 HasTable 守卫同口径）。
+//
+// 调用点：main.go 的 InitResources() 内、common.InitRedisClient() 之后（master-only）。
+// 迁移会经 PublishUserAuthCache 重发 user:{id} 缓存，必须等 common.RDB 就绪后再跑——
+// 放在 InitRedisClient 之前会因 RedisEnabled=true 而 RDB=nil 触发 nil 解引用 panic。
+func MigrateLegacyRootRole() error {
+	// [FORK] 表存在性守卫（安全网）：users 表不存在即无存量账号可迁移，直接 no-op。
+	// 正常调用路径上 migrateDB() 的 AutoMigrate 已建好该表，本守卫不会触发。
 	if !DB.Migrator().HasTable(&User{}) {
 		return nil
 	}

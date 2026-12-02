@@ -36,7 +36,7 @@ func TestMigrateLegacyRootRoleUpgradesBuiltinRoot(t *testing.T) {
 	resetUsersForRoleMigration(t)
 	root := createRoleMigrationUser(t, "root", common.RoleRootUser)
 
-	require.NoError(t, migrateLegacyRootRole())
+	require.NoError(t, MigrateLegacyRootRole())
 
 	var after User
 	require.NoError(t, DB.First(&after, root.Id).Error)
@@ -49,7 +49,7 @@ func TestMigrateLegacyRootRoleNoopWhenSystemUserExists(t *testing.T) {
 	createRoleMigrationUser(t, "existing-system", common.RoleSystemUser)
 	root := createRoleMigrationUser(t, "root", common.RoleRootUser)
 
-	require.NoError(t, migrateLegacyRootRole())
+	require.NoError(t, MigrateLegacyRootRole())
 
 	var after User
 	require.NoError(t, DB.First(&after, root.Id).Error)
@@ -60,7 +60,7 @@ func TestMigrateLegacyRootRoleNoopWhenSystemUserExists(t *testing.T) {
 func TestMigrateLegacyRootRoleNoopOnEmptyDB(t *testing.T) {
 	resetUsersForRoleMigration(t)
 
-	require.NoError(t, migrateLegacyRootRole())
+	require.NoError(t, MigrateLegacyRootRole())
 
 	var count int64
 	require.NoError(t, DB.Model(&User{}).Count(&count).Error)
@@ -74,7 +74,7 @@ func TestMigrateLegacyRootRoleNoopWhenNoUpgradableAccount(t *testing.T) {
 	member := createRoleMigrationUser(t, "member", common.RoleCommonUser)
 	admin := createRoleMigrationUser(t, "renamed-admin", common.RoleAdminUser)
 
-	require.NoError(t, migrateLegacyRootRole())
+	require.NoError(t, MigrateLegacyRootRole())
 
 	var afterMember User
 	require.NoError(t, DB.First(&afterMember, member.Id).Error)
@@ -85,9 +85,9 @@ func TestMigrateLegacyRootRoleNoopWhenNoUpgradableAccount(t *testing.T) {
 	assert.Equal(t, common.RoleAdminUser, afterAdmin.Role)
 }
 
-// [FORK] 主节点 + 全新库（users 表都还没建）→ InitDB 必须成功。
-// 角色迁移排在 migrateDB() 的 AutoMigrate 之前，这里回归的是它不能在没有
-// users 表时报 "no such table" 并让进程退出。其它 InitDB 用例都先置
+// [FORK] 主节点 + 全新库 → InitDB（含 AutoMigrate）必须成功。角色迁移已移出
+// InitDB（改在 main.go InitResources() 的 common.InitRedisClient() 之后调用），
+// 此处只回归全新库初始化本身不报错、users 表被建出。其它 InitDB 用例都先置
 // common.IsMasterNode=false，从没跑到这条主节点路径。
 func TestInitDBMasterNodeOnFreshDatabase(t *testing.T) {
 	previousIsMaster := common.IsMasterNode
@@ -121,7 +121,7 @@ func TestMigrateLegacyRootRoleFallsBackToSmallestID(t *testing.T) {
 	first := createRoleMigrationUser(t, "oldest-admin", common.RoleRootUser)
 	createRoleMigrationUser(t, "second-admin", common.RoleRootUser)
 
-	require.NoError(t, migrateLegacyRootRole())
+	require.NoError(t, MigrateLegacyRootRole())
 
 	var afterFirst User
 	require.NoError(t, DB.First(&afterFirst, first.Id).Error)
@@ -173,14 +173,14 @@ func TestMigrateLegacyRootRoleDialects(t *testing.T) {
 			require.NoError(t, db.AutoMigrate(&User{}))
 
 			root := createRoleMigrationUser(t, "root", common.RoleRootUser)
-			require.NoError(t, migrateLegacyRootRole())
+			require.NoError(t, MigrateLegacyRootRole())
 
 			var after User
 			require.NoError(t, db.First(&after, root.Id).Error)
 			assert.Equal(t, common.RoleSystemUser, after.Role)
 
 			// 幂等：重复执行不再产生变更。
-			require.NoError(t, migrateLegacyRootRole())
+			require.NoError(t, MigrateLegacyRootRole())
 			var again User
 			require.NoError(t, db.First(&again, root.Id).Error)
 			assert.Equal(t, common.RoleSystemUser, again.Role)
@@ -196,7 +196,7 @@ func TestMigrateLegacyRootRoleFallsBackWhenRootUsernameHasOtherRole(t *testing.T
 	squatter := createRoleMigrationUser(t, "root", common.RoleCommonUser)
 	builtin := createRoleMigrationUser(t, "renamed-admin", common.RoleRootUser)
 
-	require.NoError(t, migrateLegacyRootRole())
+	require.NoError(t, MigrateLegacyRootRole())
 
 	var afterSquatter User
 	require.NoError(t, DB.First(&afterSquatter, squatter.Id).Error)
@@ -237,7 +237,7 @@ func TestMigrateLegacyRootRoleRefreshesAuthCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, common.RoleRootUser, cached.Role)
 
-	require.NoError(t, migrateLegacyRootRole())
+	require.NoError(t, MigrateLegacyRootRole())
 
 	var after User
 	require.NoError(t, DB.First(&after, root.Id).Error)
@@ -248,13 +248,41 @@ func TestMigrateLegacyRootRoleRefreshesAuthCache(t *testing.T) {
 	assert.Equal(t, common.RoleSystemUser, cached.Role)
 }
 
+// [FORK] C1 回归：迁移经 PublishUserAuthCache → writeUserCache 写 user:{id} 缓存时会用到
+// common.RDB。历史上它放在 model.InitDB()（common.InitRedisClient() 之前），此时 RedisEnabled
+// 已为 true 而 RDB 仍为 nil，writeUserCache 会在 common.RDB.Eval 上 nil 解引用 panic，
+// 存量库升级进程直接崩溃。这里复现该场景：断言 RDB 未就绪时迁移不 panic，且数据库里的角色
+// 仍被正确升级。
+func TestMigrateLegacyRootRoleDoesNotPanicWhenRedisClientMissing(t *testing.T) {
+	resetUsersForRoleMigration(t)
+
+	previousEnabled := common.RedisEnabled
+	previousRDB := common.RDB
+	common.RedisEnabled = true
+	common.RDB = nil
+	t.Cleanup(func() {
+		common.RedisEnabled = previousEnabled
+		common.RDB = previousRDB
+	})
+
+	root := createRoleMigrationUser(t, "root", common.RoleRootUser)
+
+	require.NotPanics(t, func() {
+		require.NoError(t, MigrateLegacyRootRole())
+	})
+
+	var after User
+	require.NoError(t, DB.First(&after, root.Id).Error)
+	assert.Equal(t, common.RoleSystemUser, after.Role)
+}
+
 // [FORK] 无 username='root'、且 id 最小的是普通用户时，回退只认 role=100，升级真正的内置 root。
 func TestMigrateLegacyRootRoleFallbackSkipsNonRootSmallestID(t *testing.T) {
 	resetUsersForRoleMigration(t)
 	createRoleMigrationUser(t, "regular-user", common.RoleCommonUser)
 	admin := createRoleMigrationUser(t, "renamed-admin", common.RoleRootUser)
 
-	require.NoError(t, migrateLegacyRootRole())
+	require.NoError(t, MigrateLegacyRootRole())
 
 	var afterAdmin User
 	require.NoError(t, DB.First(&afterAdmin, admin.Id).Error)

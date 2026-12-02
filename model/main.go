@@ -197,11 +197,6 @@ func InitDB() (err error) {
 			}
 			return nil
 		}
-		// [FORK] 存量库角色迁移：把内置 admin 从 100 升级为 1000（系统管理员）。
-		if err := migrateLegacyRootRole(); err != nil {
-			common.SysError(common.LogText("upgrade legacy root role: %s", err.Error()))
-			return err
-		}
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
 			//_, _ = sqlDB.Exec("ALTER TABLE channels MODIFY model_mapping TEXT;") // TODO: delete this line when most users have upgraded
 		}

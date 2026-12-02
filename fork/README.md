@@ -806,6 +806,7 @@ admin 角色写死 `100`。
   迁移升级内置账号后用 `PublishUserAuthCache` 重发 `user:{id}` 缓存：直接改库绕过了常规
   改角色路径的缓存刷新，而该 key 跨重启存活（不含启动 id、schema 版本未变），不刷新会让
   内置 admin 在 TTL 过期前仍被鉴权当作 `100`，「`1000` 管 `100`」在升级路径上静默失效。
+  因此迁移必须在 `common.InitRedisClient()` 之后调用（见本节末），确保 `RDB` 已就绪。
 - 所有「root 等值判定」由 `== 100` 放宽为 `>= 100`，让 `100` 与 `1000` 同权：默认 sidebar、
   `calculateUserPermissions`、`updateAdminPermissionsForUserInTx`、`controller/model_meta.go`、
   `service/security_verification.go` 的 `channel:key_read` 与 account delete 门、
@@ -821,20 +822,23 @@ admin 角色写死 `100`。
   绑定（`security_verification_fork.go`）的角色白名单由「仅 1/100」扩成「1/10/100/1000」。
 - `model/user_quota_adjustment.go` 的充值越级判定改为 `operatorRole != RoleSystemUser &&
   operatorRole <= user.Role`（`100` 不能再给同级 `100` 充值）。
-- 新增 `model/role_migration_fork.go` 的 `migrateLegacyRootRole`：存量库迁移，在 `InitDB`
-  master-only 段（`!IsMasterNode` 提前 return 之后）调用。幂等——已存在任何 `1000` 用户即
-  跳过；否则定位内置账号：优先 `username='root' AND role=100`，找不到再退化为 `id` 最小、
-  且 `role=100` 的账号（存量库旧版允许多 root，可能有多个 `100`，按 `id` 升序取到的是首装时
-  创建的那个）。**`username='root'` 这条命中条件必须带 `role=100`**：若存在同名 `root` 但角色
-  不是 `100` 的账号（内置账号被改名、或普通用户占了 `root`），仍要回退到 `role=100` 的账号，
-  否则迁移会静默失败、系统中永远没有 `1000`。该调用位于 `migrateDB()` 的 `AutoMigrate` **之前**，
-  全新库上 `users` 表还不存在，直接查询会报 `no such table: users` 并让 `InitDB` 返回错误、
-  进程 `FatalLog` 退出；因此开头用 `if !DB.Migrator().HasTable(&User{}) { return nil }` 守卫（与
-  `ensureUserQuotaColumns` 同口径）——表不存在即无存量账号可迁移，直接 no-op，不报错也不造用户。
-  只升级这一个账号，不做批量。若库中既无 `1000`、也没有任何 `role=100` 的账号（角色被逐个改过），
-  迁移无法自动完成，会打一条 `SysLog` 告警指向本节的人工升级（空库无任何用户属正常初装，静默
-  no-op、不告警）：`1000` 是唯一内置档、无人可创建（`CreateUser` 要求新角色严格小于操作者
-  角色），一旦缺失不会自动恢复。
+- 新增 `model/role_migration_fork.go` 的 `MigrateLegacyRootRole`：存量库迁移，调用点在
+  `main.go` 的 `InitResources()` 内、`common.InitRedisClient()` **之后**（master-only）。**必须在
+  Redis 初始化之后**：迁移会经 `PublishUserAuthCache` 重发 `user:{id}` 缓存，而缓存写入依赖
+  `common.RDB` 就绪。此前它被放在 `model.InitDB()`（`InitRedisClient` 之前）执行，此时
+  `RedisEnabled` 已为 true 而 `RDB` 仍为 nil，`writeUserCache` 会在 `common.RDB.Eval` 上 nil
+  解引用 panic、存量库升级进程直接崩溃；`writeUserCache` 自身也补了 `common.RDB == nil` 守卫
+  作为兜底，避免同类调用点再次踩坑。幂等——已存在任何 `1000` 用户即跳过；否则定位内置账号：
+  优先 `username='root' AND role=100`，找不到再退化为 `id` 最小、且 `role=100` 的账号（存量库
+  旧版允许多 root，可能有多个 `100`，按 `id` 升序取到的是首装时创建的那个）。**`username='root'`
+  这条命中条件必须带 `role=100`**：若存在同名 `root` 但角色不是 `100` 的账号（内置账号被改名、
+  或普通用户占了 `root`），仍要回退到 `role=100` 的账号，否则迁移会静默失败、系统中永远没有
+  `1000`。开头保留 `if !DB.Migrator().HasTable(&User{}) { return nil }` 守卫作为安全网（正常
+  调用路径上 `migrateDB()` 的 `AutoMigrate` 已建好 `users` 表）——表不存在即无存量账号可迁移，
+  直接 no-op，不报错也不造用户。只升级这一个账号，不做批量。若库中既无 `1000`、也没有任何
+  `role=100` 的账号（角色被逐个改过），迁移无法自动完成，会打一条 `SysLog` 告警指向本节的人工
+  升级（空库无任何用户属正常初装，静默 no-op、不告警）：`1000` 是唯一内置档、无人可创建
+  （`CreateUser` 要求新角色严格小于操作者角色），一旦缺失不会自动恢复。
 
 **取舍**：`canManageTargetRole` 采用严格 `>`（doc §6.2④ 写的是 `myRole >= 1000 ? 全放行 :
 myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可操作 `1000`，与权限矩阵
@@ -893,14 +897,14 @@ go test ./...   # controller / model / service 全绿
 `controller/security_account_test.go`、`controller/security_enrollment_test.go` 的角色断言
 已按四档语义更新。
 
-启动迁移的全新库回归在 `model/role_migration_fork_test.go`：
-`TestInitDBMasterNodeOnFreshDatabase`（master 节点 + 空 SQLite → `InitDB()` 必须成功且建出
-`users` 表）。它专门覆盖「`migrateLegacyRootRole` 在 AutoMigrate 之前跑、空库没有 users 表」
-这条崩溃路径——旧的 `TestMigrateLegacyRootRoleNoopOnEmptyDB` 因测试包 `TestMain` 已建表而
-测不到它。
+启动迁移相关回归在 `model/role_migration_fork_test.go`：`MigrateLegacyRootRole` 原先放在
+`InitDB()`（`common.InitRedisClient()` 之前）会因 `RDB` 未就绪 panic 的缺陷，由
+`TestMigrateLegacyRootRoleDoesNotPanicWhenRedisClientMissing` 覆盖（`RedisEnabled=true` 且
+`RDB=nil` 时迁移不 panic、角色照常升级）；`TestInitDBMasterNodeOnFreshDatabase`（master 节点 +
+空 SQLite → `InitDB()` 必须成功且建出 `users` 表）回归全新库初始化。
 
 **未迁移 / 需人工确认**：存量安装（只有 `100`、已有 setup 记录）由启动迁移
-`migrateLegacyRootRole`（`model/role_migration_fork.go`）自动把内置 admin 从 `100` 升为
+`MigrateLegacyRootRole`（`model/role_migration_fork.go`）自动把内置 admin 从 `100` 升为
 `1000`，仅 master 节点执行、幂等。若存量库有多个 `100`（旧版允许多 root），迁移按
 `username='root'`（且 `role=100`）、再 `id` 最小挑一个，若内置账号并非这两个之一
 （如已删除重建过、或被改成别的角色），迁移可能选错对象，仍需人工确认；`security_verification.go`

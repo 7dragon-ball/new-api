@@ -46,7 +46,11 @@ func userAuthFenceTTLSeconds() int {
 }
 
 func writeUserCache(user *UserBase, includeQuota bool) error {
-	if user == nil || user.Id <= 0 || !common.RedisEnabled {
+	// [FORK] common.RDB 只在 common.InitRedisClient() 内赋值；RedisEnabled 默认为 true，
+	// 因此在 Redis 初始化完成之前调用本函数会出现 RedisEnabled=true 且 RDB=nil 的窗口，
+	// 直接走到下面的 common.RDB.Eval 会 nil 解引用 panic。RDB 未就绪即无缓存可写，直接
+	// no-op（与 RedisEnabled 关闭时的语义一致）。调用方也已前移到 InitRedisClient 之后。
+	if user == nil || user.Id <= 0 || !common.RedisEnabled || common.RDB == nil {
 		return nil
 	}
 	user.CacheSchema = userCacheSchemaVersion
