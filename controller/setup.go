@@ -90,7 +90,7 @@ func PostSetup(c *gin.Context) {
 		rootUser := model.User{
 			Username:    req.Username,
 			Password:    hashedPassword,
-			Role:        common.RoleRootUser,
+			Role:        common.RoleSystemUser, // [FORK] 内置 admin 改为系统管理员(1000)
 			Status:      common.UserStatusEnabled,
 			DisplayName: "Root User",
 			AccessToken: nil,

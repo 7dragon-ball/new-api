@@ -781,6 +781,74 @@ GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedempti
 已登记这一条。镜像起来后的人工冒烟：在运营发券页输入列表里的一张完整码应只出一行，
 输入任意未知完整码应出空列表。
 
+### 十六、角色权限四档（`feat/role-management`）
+
+**上游行为**：三档角色——`role=1`（成员）、`role=10`（普通管理员）、`role=100`（root /
+超级管理员，唯一内置）。多处把「`100` 唯一」写死：root 等值判定用 `== 100`、「最后一个 root」
+不变量保护 `100`、`canManageTargetRole` 写成 `myRole == 100 || myRole > targetRole`、内置
+admin 角色写死 `100`。
+
+**需求**：扩成四档——`1` 成员 / `10` 普通管理员 / `100` 超级管理员（= 原 root，不迁移）/
+`1000` 系统管理员（新增，唯一内置、不可被禁用/删除/编辑）。规则：数值大管数值小；同级互不
+可操作（超管之间、普管之间都管不了）；`1000` 与 `100` 功能权限完全一致，唯一差别是 `1000`
+能管 `100`。
+
+**做法**：
+
+- `common/constants.go` 新增 `RoleSystemUser = 1000` 并纳入 `IsValidateRole`；内置 admin
+  （`model/main.go` 的 `createRootAccountIfNeed`、`controller/setup.go` 的 `PostSetup`）由
+  `100` 改 `1000`，`RootUserExists()` 同步改查 `1000`（否则首装会各建一个 admin）。
+- 所有「root 等值判定」由 `== 100` 放宽为 `>= 100`，让 `100` 与 `1000` 同权：默认 sidebar、
+  `calculateUserPermissions`、`updateAdminPermissionsForUserInTx`、`controller/model_meta.go`、
+  `service/security_verification.go` 的 `channel:key_read` 与 account delete 门、
+  `model/audit_log.go` 白名单、`service/user_notify.go`、`controller/channel-test.go` 取 root
+  测试账号。
+- 「最后一个 root」不变量的保护对象由 `100` 改 `1000`（`CountEnabledRootUsers` /
+  `lockEnabledRootIDsWithTx` / `ensureEnabledRootSurvivesWithTx` / `UpdateWithTx` 预筛 /
+  `delete` 守卫），守护唯一内置账号不被降级 / 禁用 / 删除。
+- 越级规则收敛到 `canManageTargetRole(myRole, targetRole) = myRole > targetRole`：`1000` 管
+  `100/10/1`，`100` 管 `10/1`，`10` 管 `1`，同级（含 `1000×1000`）互不可操作；`CreateUser`
+  改为 `user.Role >= myRole`（`1000` 不能再建 `1000`）；`ManageUser` 的 `promote` / `demote` /
+  `grant_root` / `revoke_root` 各分支按四档重写；统一编辑（`user_management_fork.go`）与 proof
+  绑定（`security_verification_fork.go`）的角色白名单由「仅 1/100」扩成「1/10/100/1000」。
+- `model/user_quota_adjustment.go` 的充值越级判定改为 `operatorRole != RoleSystemUser &&
+  operatorRole <= user.Role`（`100` 不能再给同级 `100` 充值）。
+- 新增 `model/role_migration_fork.go` 的 `migrateLegacyRootRole`：存量库迁移，在 `InitDB`
+  master-only 段（`!IsMasterNode` 提前 return 之后）调用。幂等——已存在任何 `1000` 用户即
+  跳过；否则优先按 `username='root'`、找不到再退化为 `id` 最小的账号，仅当该账号 role 仍为
+  `100` 时升级为 `1000`；空库直接 no-op，不报错也不造用户。只升级这一个账号，不做批量。
+
+**取舍**：`canManageTargetRole` 采用严格 `>`（doc §6.2④ 写的是 `myRole >= 1000 ? 全放行 :
+myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可操作 `1000`，与权限矩阵
+「系统管理员列全 ❌」一致，且 `1000` 之间互不操作。副作用是「最后一个 root」不变量在产品路径
+已不可达，退化为纯模型层兜底（`model/user_multi_root_fork_test.go` 仍覆盖）。
+
+**改动**：19 个文件——`common/constants.go`、`model/main.go`、`controller/setup.go`、
+`model/user.go`、`controller/user.go`、`controller/user_management_fork.go`、
+`controller/model_meta.go`、`controller/channel-test.go`、`model/audit_log.go`、
+`model/user_quota_adjustment.go`、`service/security_verification.go`、
+`service/security_verification_fork.go`、`service/user_notify.go`，以及 6 个角色相关测试。
+另新增存量库迁移 `model/role_migration_fork.go`（及 `model/role_migration_fork_test.go`），
+在 `model/main.go` 的 `InitDB` master-only 段调用。
+
+**验证**：
+
+```bash
+go build ./...
+go test ./...   # controller / model / service 全绿
+```
+
+`model/user_multi_root_fork_test.go`、`controller/user_multi_root_fork_test.go`、
+`controller/user_unified_update_fork_test.go`、`controller/user_manage_test.go`、
+`controller/security_account_test.go`、`controller/security_enrollment_test.go` 的角色断言
+已按四档语义更新。
+
+**未迁移 / 需人工确认**：存量安装（只有 `100`、已有 setup 记录）由启动迁移
+`migrateLegacyRootRole`（`model/role_migration_fork.go`）自动把内置 admin 从 `100` 升为
+`1000`，仅 master 节点执行、幂等。若存量库里内置账号既非 `username='root'` 又非 `id` 最小
+（如已删除重建过），迁移可能选错对象，仍需人工确认；`security_verification.go` 的 account
+delete 门由 `== 100` 改 `>= 100`，即 `100` 也不可自删（与 `1000` 同权）。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
@@ -822,6 +890,10 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 后端 `i18n/`、`router/relay_router_test.go`，并新增两个 `_fork` 文件；已随 `c65564832` 提交，已计入本统计。）
 （「十五」增量另改 `controller/redemption.go`、`model/redemption.go` 与对应测试，并新增
 `controller/redemption_code_fork_test.go`；它不在上面这份基线统计口径内。）
+（「十六」增量另改角色 / 权限相关的 19 个文件：`common/constants.go`、`model/main.go`、
+`controller/setup.go`、`model/user.go`、`controller/user.go`、
+`controller/user_management_fork.go`、`service/security_verification{,_fork}.go` 等及其测试，
+详见「十六」；不在上面这份基线统计口径内。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，

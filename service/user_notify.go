@@ -23,7 +23,7 @@ func NotifyChannelWatchers(notifyType string, render func(lang string) (subject 
 		if setting.ChannelNotifyEnabled != nil {
 			return *setting.ChannelNotifyEnabled
 		}
-		return role == common.RoleRootUser
+		return role >= common.RoleRootUser // [FORK] 系统管理员(1000)与超级管理员(100)默认同权
 	}, render)
 }
 

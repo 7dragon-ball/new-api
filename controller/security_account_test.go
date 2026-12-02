@@ -182,7 +182,7 @@ func TestSecurityAccountDeletionRechecksTransactionAndConsumesFailedProof(t *tes
 			case "auth version":
 				require.NoError(t, model.DB.Model(user).Update("auth_version", user.AuthVersion+1).Error)
 			case "root":
-				require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+				require.NoError(t, model.DB.Model(user).Update("role", common.RoleSystemUser).Error)
 				_, err := service.GetVerificationRequirements(identity, service.VerificationScopeAccountDelete)
 				assert.ErrorIs(t, err, service.ErrVerificationForbidden)
 			case "write failure":

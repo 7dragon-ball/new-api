@@ -362,7 +362,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserManagement, VerificationScopeAdminUserPasskeyReset,
 		// [FORK] 末位追加 VerificationScopeAdminUserPasswordBatchReset（批量重置密码）。
 		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear, VerificationScopeAdminUserPasswordBatchReset:
-		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
+		if scope == VerificationScopeAccountDelete && state.Role >= common.RoleRootUser { // [FORK] 超级管理员(100)与系统管理员(1000)均不可自删
 			return nil, ErrVerificationForbidden
 		}
 		if scope == VerificationScopeTwoFASetup && state.HasTwoFA {
@@ -406,7 +406,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != identity.UserAuthVersion {
 		return nil, ErrAuthTokenInvalid
 	}
-	if scope == VerificationScopeChannelKeyRead && state.Role != common.RoleRootUser {
+	if scope == VerificationScopeChannelKeyRead && state.Role < common.RoleRootUser { // [FORK] 1000 与 100 同权
 		return nil, ErrVerificationForbidden
 	}
 	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && state.Role < common.RoleAdminUser {

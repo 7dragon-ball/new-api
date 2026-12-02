@@ -79,7 +79,7 @@ func createRootAccountIfNeed() error {
 		rootUser := User{
 			Username:    "root",
 			Password:    hashedPassword,
-			Role:        common.RoleRootUser,
+			Role:        common.RoleSystemUser, // [FORK] 内置 admin 改为系统管理员(1000)
 			Status:      common.UserStatusEnabled,
 			DisplayName: "Root User",
 			AccessToken: nil,
@@ -219,6 +219,11 @@ func InitDB() (err error) {
 				common.SysError(common.LogText("initialize legacy access token deadline: %s", err.Error()))
 			}
 			return nil
+		}
+		// [FORK] 存量库角色迁移：把内置 admin 从 100 升级为 1000（系统管理员）。
+		if err := migrateLegacyRootRole(); err != nil {
+			common.SysError(common.LogText("upgrade legacy root role: %s", err.Error()))
+			return err
 		}
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
 			//_, _ = sqlDB.Exec("ALTER TABLE channels MODIFY model_mapping TEXT;") // TODO: delete this line when most users have upgraded

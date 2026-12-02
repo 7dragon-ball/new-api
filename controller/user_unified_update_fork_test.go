@@ -23,7 +23,10 @@ import (
 
 func setupUnifiedUpdateTest(t *testing.T) (service.AuthIdentity, *model.User, model.Department) {
 	t.Helper()
-	_, identity, target := setupAdminUserTest(t)
+	operator, identity, target := setupAdminUserTest(t)
+	// [FORK] 四档角色：改角色 / 授予超级管理员需由系统管理员(1000)执行。
+	require.NoError(t, model.DB.Model(operator).Update("role", common.RoleSystemUser).Error)
+	require.NoError(t, model.PublishUserAuthCache(operator.Id))
 	require.NoError(t, model.DB.Exec("DELETE FROM department").Error)
 	// 降级会清 Casbin override，authzTouched 又会 bump sync topic，两处都要备好。
 	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}))
@@ -61,7 +64,7 @@ func TestUnifiedUpdateAppliesRoleAndDepartmentTogether(t *testing.T) {
 		Role: common.RoleRootUser, DepartmentID: &dept.Id,
 	})
 
-	_, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleRootUser, dept.Id), proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleRootUser, dept.Id), proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	stored, err := model.GetUserById(target.Id, false)
@@ -82,7 +85,7 @@ func TestUnifiedUpdateRollsBackRoleWhenDepartmentIsMissing(t *testing.T) {
 		Role: common.RoleRootUser, DepartmentID: &missing,
 	})
 
-	_, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleRootUser, missing), proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleRootUser, missing), proof, identity, common.RoleSystemUser)
 	assert.Equal(t, false, resp["success"])
 	assert.Equal(t, "Department not found", resp["message"])
 
@@ -105,7 +108,7 @@ func TestUnifiedUpdateDemotesAndClearsDepartment(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"role":%d,"department_id":null}`, target.Id, common.RoleCommonUser)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	stored, err := model.GetUserById(target.Id, false)
@@ -121,7 +124,7 @@ func TestUnifiedUpdateRoleNoopOnlyChangesDepartment(t *testing.T) {
 		UserID: target.Id, Changes: []string{"department"}, DepartmentID: &dept.Id,
 	})
 
-	_, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleCommonUser, dept.Id), proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleCommonUser, dept.Id), proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	stored, err := model.GetUserById(target.Id, false)
@@ -139,7 +142,7 @@ func TestUnifiedUpdateRejectsProofBoundToDifferentDepartment(t *testing.T) {
 		Role: common.RoleRootUser, DepartmentID: &other,
 	})
 
-	code, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleRootUser, dept.Id), proof, identity, common.RoleRootUser)
+	code, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleRootUser, dept.Id), proof, identity, common.RoleSystemUser)
 	assert.Equal(t, http.StatusForbidden, code, "body=%v", resp)
 
 	stored, err := model.GetUserById(target.Id, false)
@@ -154,8 +157,8 @@ func TestUnifiedUpdateRejectsInvalidRoleBeforeAnyWrite(t *testing.T) {
 		role     int
 		operator int
 	}{
-		{"role outside whitelist", common.RoleAdminUser, common.RoleRootUser},
-		{"non-root grants root", common.RoleRootUser, common.RoleAdminUser},
+		{"role outside whitelist", 50, common.RoleSystemUser},
+		{"non-system-admin grants root", common.RoleRootUser, common.RoleAdminUser},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			identity, target, dept := setupUnifiedUpdateTest(t)
@@ -175,7 +178,7 @@ func TestUnifiedUpdateRejectsEmptyPermissionMatrix(t *testing.T) {
 	body := fmt.Sprintf(`{"id":%d,"username":"managed-user","display_name":"managed-user","group":"default","role":%d,"department_id":%d,"admin_permissions":{}}`,
 		target.Id, common.RoleRootUser, dept.Id)
 
-	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
 	assert.Equal(t, false, resp["success"])
 
 	stored, err := model.GetUserById(target.Id, false)
@@ -198,7 +201,7 @@ func TestUnifiedUpdateKeepsUnspecifiedProfileFields(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"role":%d,"department_id":%d}`, target.Id, common.RoleRootUser, dept.Id)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 	stored, err := model.GetUserById(target.Id, false)
 	require.NoError(t, err)
@@ -220,7 +223,7 @@ func TestUnifiedUpdateSingleKeyDispatch(t *testing.T) {
 		})
 		body := fmt.Sprintf(`{"id":%d,"department_id":%d}`, target.Id, dept.Id)
 
-		_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+		_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 		require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 		stored, err := model.GetUserById(target.Id, false)
 		require.NoError(t, err)
@@ -236,7 +239,7 @@ func TestUnifiedUpdateSingleKeyDispatch(t *testing.T) {
 		})
 		body := fmt.Sprintf(`{"id":%d,"role":%d}`, target.Id, common.RoleRootUser)
 
-		_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+		_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 		require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 		stored, err := model.GetUserById(target.Id, false)
 		require.NoError(t, err)
@@ -265,7 +268,7 @@ func TestUnifiedUpdateAuditActions(t *testing.T) {
 		Role: common.RoleRootUser, DepartmentID: &dept.Id,
 	})
 
-	_, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleRootUser, dept.Id), proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, unifiedUpdateBody(target.Id, common.RoleRootUser, dept.Id), proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	var manageEntry model.AuditLog
@@ -288,7 +291,7 @@ func TestUnifiedUpdateDepartmentWithoutProof(t *testing.T) {
 	identity, target, dept := setupUnifiedUpdateTest(t)
 	body := fmt.Sprintf(`{"id":%d,"department_id":%d}`, target.Id, dept.Id)
 
-	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	stored, err := model.GetUserById(target.Id, false)
@@ -311,7 +314,7 @@ func TestUnifiedUpdateWholeObjectWritebackKeepsCurrentDepartment(t *testing.T) {
 
 	body := fmt.Sprintf(`{"id":%d,"username":"managed-user","display_name":"managed-user","group":"default","role":%d,"department_id":%d}`,
 		target.Id, common.RoleCommonUser, staleDept.Id)
-	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	stored, err := model.GetUserById(target.Id, false)
@@ -332,7 +335,7 @@ func TestUnifiedUpdateProfileChangeRecordsAudit(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"role":%d,"display_name":"Audited Name","group":"vip"}`, target.Id, common.RoleRootUser)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	var entry model.AuditLog
@@ -363,7 +366,7 @@ func TestUnifiedUpdateRevokeRootAuditAndSessionReason(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"role":%d}`, target.Id, common.RoleCommonUser)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	var entry model.AuditLog
@@ -398,7 +401,7 @@ func TestUnifiedUpdatePartialBodyRevokesSessions(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"role":%d}`, target.Id, common.RoleRootUser)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	var stored model.UserSession
@@ -432,7 +435,7 @@ func TestUnifiedUpdatePartialBodyDoesNotWriteProfileColumns(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"role":%d,"department_id":%d}`, target.Id, common.RoleRootUser, dept.Id)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 	for _, sql := range recorder.sqls {
 		if strings.Contains(strings.ToUpper(sql), "UPDATE") {
@@ -450,7 +453,7 @@ func TestUnifiedUpdateRejectsPasswordWithManagementProof(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"department_id":%d,"password":"fresh-password-9"}`, target.Id, dept.Id)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	assert.Equal(t, false, resp["success"], "message=%v", resp["message"])
 
 	var row struct{ Password string }
@@ -471,7 +474,7 @@ func TestUnifiedUpdateRejectsPasswordWithRoleChangeProof(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"role":%d,"password":"fresh-password-9"}`, target.Id, common.RoleRootUser)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	assert.Equal(t, false, resp["success"], "message=%v", resp["message"])
 
 	stored, err := model.GetUserById(target.Id, false)
@@ -488,7 +491,7 @@ func TestUnifiedUpdateRejectsPermissionMatrixWithManagementProof(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"department_id":%d,"admin_permissions":{"users":{"read":true}}}`, target.Id, dept.Id)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	assert.Equal(t, false, resp["success"], "message=%v", resp["message"])
 
 	var rules int64
@@ -521,7 +524,7 @@ func TestUnifiedUpdatePartialProfileKeysDoNotRewriteOtherColumns(t *testing.T) {
 	body := fmt.Sprintf(`{"id":%d,"username":"managed-user","role":%d,"department_id":%d}`,
 		target.Id, common.RoleRootUser, dept.Id)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	for _, sql := range recorder.sqls {
@@ -551,7 +554,7 @@ func TestUnifiedUpdateEmptyPasswordDoesNotRewriteProfileColumns(t *testing.T) {
 	})
 	body := fmt.Sprintf(`{"id":%d,"department_id":%d,"password":""}`, target.Id, dept.Id)
 
-	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleRootUser)
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
 	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
 
 	for _, sql := range recorder.sqls {
