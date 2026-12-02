@@ -191,32 +191,30 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   // [FORK] role=1000(内置系统管理员)也属 root 档，不应出现禁用/降级等操作。
   const isRoot = user.role >= USER_ROLE.ROOT
   // [FORK] 与后端 canManageTargetRole 同口径（仅严格高于目标角色者可操作）：
-  // 同级（含自身）与更高级目标不展示编辑入口，否则点击后稳定 403。
+  // 同级（含自身）与更高级目标不展示编辑与操作菜单，否则任一入口点击后稳定 403。
   const canManage = (currentUser?.role ?? 0) > user.role
 
-  if (isUserDeleted(user)) {
+  if (isUserDeleted(user) || !canManage) {
     return null
   }
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
-      {canManage && (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='ghost'
-                size='icon-sm'
-                onClick={handleEdit}
-                aria-label={t('Edit')}
-              />
-            }
-          >
-            <Pencil />
-          </TooltipTrigger>
-          <TooltipContent>{t('Edit')}</TooltipContent>
-        </Tooltip>
-      )}
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant='ghost'
+              size='icon-sm'
+              onClick={handleEdit}
+              aria-label={t('Edit')}
+            />
+          }
+        >
+          <Pencil />
+        </TooltipTrigger>
+        <TooltipContent>{t('Edit')}</TooltipContent>
+      </Tooltip>
 
       <DataTableRowActionMenu
         ariaLabel={t('Open menu')}
