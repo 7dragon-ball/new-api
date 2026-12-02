@@ -847,11 +847,12 @@ myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可�
   如需超管互相可见，应单独放宽读路径而非回退本规则。
 - **自己那一行也不可操作**：严格 `>` 下 `canManageTargetRole(myRole, myRole)` 恒为 `false`，
   而统一编辑（`controller/user_management_fork.go`）、重置 passkey / 停用 2FA / 查看 OAuth
-  绑定、`ManageUser` 各管理动作的守卫**都没有 self 例外**，前端 `data-table-row-actions.tsx`
-  的 Edit 也未按 self 隐藏，故在「用户管理」里对自己那一行执行编辑 / 管理动作会 403。这是
-  「同级互不可操作」的必然结果（此前 `myRole==100` 放行），属有意收紧：对自己的操作一律走
-  个人设置 / `/self` 接口，不经「用户管理」抽屉。如需放开，应在读 / 写守卫上显式加 self
-  白名单，而非回退 `>` 规则。
+  绑定、`ManageUser` 各管理动作的守卫**都没有 self 例外**。前端「用户管理」列表已按同一口径
+  门控编辑入口：`web/src/features/users/components/data-table-row-actions.tsx` 用
+  `canManage = (currentUser?.role ?? 0) > user.role` 决定是否渲染 Edit，同级（含自身）与
+  更高级目标不再展示编辑按钮，避免点击后稳定 403。这是「同级互不可操作」的必然结果（此前
+  `myRole==100` 放行），属有意收紧：对自己的操作一律走个人设置 / `/self` 接口，不经
+  「用户管理」抽屉。如需放开，应在读 / 写守卫上显式加 self 白名单，而非回退 `>` 规则。
 - **自删规则分两层、属刻意设计**：模型层 `delete(identity)` 守卫只挡 `1000`，保的是「唯一内置
   `1000`」不变量；`100` 的自删由 `service/security_verification.go` 的 `AccountDelete` scope
   （`role >= 100` 即 `ErrVerificationForbidden`）负责。两层分工不同，不要为了「看起来一致」
