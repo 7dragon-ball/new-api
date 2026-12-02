@@ -30,30 +30,36 @@ func migrateLegacyRootRole() error {
 		return nil
 	}
 
-	// 定位内置 root：优先 username='root'，找不到则退化为 id 最小的旧内置角色 100 账号。
-	// 存量库可能已有多个 100（旧版允许多 root），按 id 升序取到的是首装时创建的那个。
+	// 定位内置 root：优先「username='root' 且仍是旧内置角色 100」，否则退化为 id 最小的
+	// role=100 账号。存量库可能已有多个 100（旧版允许多 root），按 id 升序取到的是首装时
+	// 创建的那个。
+	//
+	// 这里必须把 role=100 写进第一条查询：若存在同名 'root' 但角色不是 100 的账号（内置账号
+	// 被改过名、或普通用户占了 'root'），不能就此放弃——仍要回退到 role=100 的账号，否则
+	// 迁移会静默失败、系统中永远没有 1000。
 	var root User
-	err := DB.Where("username = ?", "root").Order("id").First(&root).Error
+	err := DB.Where("username = ? AND role = ?", "root", common.RoleRootUser).Order("id").First(&root).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		// 没有 username='root' 时退化为取 id 最小、且仍是旧内置角色 100 的账号；
-		// 若连一条记录都没有，下面对第二次查询的错误再判断，仍按 no-op 处理。
 		err = DB.Where("role = ?", common.RoleRootUser).Order("id").First(&root).Error
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// [FORK] 库中既无 username='root'（且 role=100）、也无任何 role=100 账号可升级。
+		// 空库（无任何用户）属正常初装，静默 no-op；但若已有用户却挑不出内置账号，说明
+		// 1000 与 100 都已缺失、迁移无法自动完成（1000 是唯一内置档、无人可创建），
+		// 告警并指向人工处理入口，避免静默失败。仅 master 节点会跑到这里。
+		var total int64
+		if countErr := DB.Model(&User{}).Count(&total).Error; countErr != nil {
+			return countErr
+		}
+		if total > 0 {
+			common.SysLog(common.LogText("role migration: no system admin (1000) and no upgradable role=100 user among %d existing users, cannot auto-upgrade; see fork/README.md 「十六」 for a manual upgrade", total))
+		}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 
-	// 仅当该账号仍是旧的内置角色 100 时才升级。库中既无 1000、也没有任何 100
-	// （如角色被逐个改过）时无法自动迁移：1000 是唯一内置档、无人可创建
-	// （CreateUser 要求新角色 < 操作者角色），一旦缺失就再难恢复，
-	// 故显式告警并指向人工处理入口。仅 master 节点会跑到这里。
-	if root.Role != common.RoleRootUser {
-		common.SysLog(common.LogText("role migration: user %d (username=%q) role=%d and no system admin (1000) exists, cannot auto-upgrade; see fork/README.md 「十六」 for a manual upgrade", root.Id, root.Username, root.Role))
-		return nil
-	}
 	if err := DB.Model(&User{}).Where("id = ?", root.Id).Update("role", common.RoleSystemUser).Error; err != nil {
 		return err
 	}

@@ -50,6 +50,21 @@ func PostSetup(c *gin.Context) {
 		return
 	}
 
+	// [FORK] 兜底守卫：库中已有用户就拒绝初始化。防止「初始化探测误判」时（如角色迁移
+	// 未产出 1000、或 100/1000 都被改过）constant.Setup 被置 false 重新开放本接口，
+	// 未登录者据此新建管理员。全新库 0 用户，正常首装不受影响。
+	if model.DB.Migrator().HasTable(&model.User{}) {
+		var existingUserCount int64
+		if err := model.DB.Model(&model.User{}).Count(&existingUserCount).Error; err != nil {
+			common.ApiErrorT(c, "System error: {{error}}", map[string]any{"error": err.Error()})
+			return
+		}
+		if existingUserCount > 0 {
+			common.ApiErrorT(c, "The system is already initialized")
+			return
+		}
+	}
+
 	// Check if root user already exists
 	rootExists := model.RootUserExists()
 

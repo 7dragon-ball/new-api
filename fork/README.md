@@ -796,8 +796,11 @@ admin 角色写死 `100`。
 **做法**：
 
 - `common/constants.go` 新增 `RoleSystemUser = 1000` 并纳入 `IsValidateRole`；内置 admin
-  的创建点由 `100` 改 `1000`——实际生效的是首装接口 `controller/setup.go` 的 `PostSetup`；
-  `RootUserExists()` 同步改查 `1000`（否则首装会各建一个 admin）。`model/main.go` 的
+  的创建点由 `100` 改 `1000`——实际生效的是首装接口 `controller/setup.go` 的 `PostSetup`。
+  `RootUserExists()`（初始化探测）改判为 `role >= 100`：`1000` 与旧内置 `100` 都算「已初始化」。
+  不能只认 `1000`——存量库在迁移产出 `1000` 之前会被 `model/main.go` 的 `CheckSetup` 判为未初始化，
+  把 `constant.Setup` 置 false，从而重新开放 `/api/setup`（未登录即可调 `PostSetup` 新建管理员）。
+  同因，`PostSetup` 增加「库中已有用户即拒绝」的兜底守卫。`model/main.go` 的
   `createRootAccountIfNeed` 全仓已无调用点（上游遗留死代码），**未动**，其中仍写 `100`；
   若将来被复活，必须同步改成 `1000`，否则会再造一个 `100` 内置账号。
 - 所有「root 等值判定」由 `== 100` 放宽为 `>= 100`，让 `100` 与 `1000` 同权：默认 sidebar、
@@ -817,16 +820,18 @@ admin 角色写死 `100`。
   operatorRole <= user.Role`（`100` 不能再给同级 `100` 充值）。
 - 新增 `model/role_migration_fork.go` 的 `migrateLegacyRootRole`：存量库迁移，在 `InitDB`
   master-only 段（`!IsMasterNode` 提前 return 之后）调用。幂等——已存在任何 `1000` 用户即
-  跳过；否则优先按 `username='root'`、找不到再退化为 `id` 最小、且 `role=100` 的账号，
-  仅当该账号 role 仍为 `100` 时升级为 `1000`（存量库旧版允许多 root，可能有多个 `100`，
-  按 `id` 升序取到的是首装时创建的那个）。该调用位于 `migrateDB()` 的 `AutoMigrate` **之前**，
+  跳过；否则定位内置账号：优先 `username='root' AND role=100`，找不到再退化为 `id` 最小、
+  且 `role=100` 的账号（存量库旧版允许多 root，可能有多个 `100`，按 `id` 升序取到的是首装时
+  创建的那个）。**`username='root'` 这条命中条件必须带 `role=100`**：若存在同名 `root` 但角色
+  不是 `100` 的账号（内置账号被改名、或普通用户占了 `root`），仍要回退到 `role=100` 的账号，
+  否则迁移会静默失败、系统中永远没有 `1000`。该调用位于 `migrateDB()` 的 `AutoMigrate` **之前**，
   全新库上 `users` 表还不存在，直接查询会报 `no such table: users` 并让 `InitDB` 返回错误、
   进程 `FatalLog` 退出；因此开头用 `if !DB.Migrator().HasTable(&User{}) { return nil }` 守卫（与
   `ensureUserQuotaColumns` 同口径）——表不存在即无存量账号可迁移，直接 no-op，不报错也不造用户。
   只升级这一个账号，不做批量。若库中既无 `1000`、也没有任何 `role=100` 的账号（角色被逐个改过），
-  迁移无法自动完成，会打一条 `SysLog` 告警指向本节的人工升级：
-  `1000` 是唯一内置档、无人可创建（`CreateUser` 要求新角色严格小于操作者角色），一旦缺失不会
-  自动恢复。
+  迁移无法自动完成，会打一条 `SysLog` 告警指向本节的人工升级（空库无任何用户属正常初装，静默
+  no-op、不告警）：`1000` 是唯一内置档、无人可创建（`CreateUser` 要求新角色严格小于操作者
+  角色），一旦缺失不会自动恢复。
 
 **取舍**：`canManageTargetRole` 采用严格 `>`（doc §6.2④ 写的是 `myRole >= 1000 ? 全放行 :
 myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可操作 `1000`，与权限矩阵
@@ -837,6 +842,13 @@ myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可�
   2FA/passkey/OAuth 状态），故 `100` 从此**无法查看同为 `100` 的账号详情**（此前 `myRole==100`
   放行），UI 上表现为点同类超管详情报 403。这是「同级互不可操作」的连带结果，属有意收紧；
   如需超管互相可见，应单独放宽读路径而非回退本规则。
+- **自己那一行也不可操作**：严格 `>` 下 `canManageTargetRole(myRole, myRole)` 恒为 `false`，
+  而统一编辑（`controller/user_management_fork.go`）、重置 passkey / 停用 2FA / 查看 OAuth
+  绑定、`ManageUser` 各管理动作的守卫**都没有 self 例外**，前端 `data-table-row-actions.tsx`
+  的 Edit 也未按 self 隐藏，故在「用户管理」里对自己那一行执行编辑 / 管理动作会 403。这是
+  「同级互不可操作」的必然结果（此前 `myRole==100` 放行），属有意收紧：对自己的操作一律走
+  个人设置 / `/self` 接口，不经「用户管理」抽屉。如需放开，应在读 / 写守卫上显式加 self
+  白名单，而非回退 `>` 规则。
 - **自删规则分两层、属刻意设计**：模型层 `delete(identity)` 守卫只挡 `1000`，保的是「唯一内置
   `1000`」不变量；`100` 的自删由 `service/security_verification.go` 的 `AccountDelete` scope
   （`role >= 100` 即 `ErrVerificationForbidden`）负责。两层分工不同，不要为了「看起来一致」
@@ -885,13 +897,15 @@ go test ./...   # controller / model / service 全绿
 
 **未迁移 / 需人工确认**：存量安装（只有 `100`、已有 setup 记录）由启动迁移
 `migrateLegacyRootRole`（`model/role_migration_fork.go`）自动把内置 admin 从 `100` 升为
-`1000`，仅 master 节点执行、幂等。若存量库里内置账号既非 `username='root'` 又非 `id` 最小
-（如已删除重建过），迁移可能选错对象，仍需人工确认；`security_verification.go` 的 account
-delete 门由 `== 100` 改 `>= 100`，即 `100` 也不可自删（与 `1000` 同权）。
+`1000`，仅 master 节点执行、幂等。若存量库有多个 `100`（旧版允许多 root），迁移按
+`username='root'`（且 `role=100`）、再 `id` 最小挑一个，若内置账号并非这两个之一
+（如已删除重建过、或被改成别的角色），迁移可能选错对象，仍需人工确认；`security_verification.go`
+的 account delete 门由 `== 100` 改 `>= 100`，即 `100` 也不可自删（与 `1000` 同权）。
 
 **人工升级（迁移无法自动完成时）**：启动日志出现
-`role migration: user ... no system admin (1000) exists, cannot auto-upgrade`，说明库中无
-`1000` 且迁移挑中的账号不是 `100`。确认目标账号后**只改一个**（`1000` 是唯一内置档）：
+`role migration: no system admin (1000) and no upgradable role=100 user among ... cannot auto-upgrade`，
+说明库中既无 `1000`、也没有任何可升级的 `role=100` 账号。确认目标账号后**只改一个**
+（`1000` 是唯一内置档）：
 
 ```sql
 -- 1. 先确认当前没有 1000（应返回 0 行）：
@@ -1078,7 +1092,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 264 处、83 个文件（含本分支新增，见「十二」～「十六」；口径见文末 `grep`）：
+**Go**：当前共 271 处、84 个文件（含本分支新增，见「十二」～「十六」；口径见文末 `grep`）：
 
 
 | 文件 | 处数 |
@@ -1091,7 +1105,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `relaykit/types/error.go` | 7 |
 | `model/channel_ability_fork_test.go` | 7 |
 | `model/user_last_called_fork_test.go` | 6 |
-| `model/role_migration_fork_test.go` | 6 |
+| `model/role_migration_fork_test.go` | 10 |
 | `model/department_fork.go` | 6 |
 | `controller/department_fork.go` | 6 |
 | `router/api-router.go` | 5 |
@@ -1117,7 +1131,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `service/channel.go` | 2 |
 | `service/channel_key_fingerprint_fork.go` | 2 |
 | `model/user_auth_cache.go` | 2 |
-| `model/role_migration_fork.go` | 2 |
+| `model/role_migration_fork.go` | 3 |
 | `model/department_fork_test.go` | 2 |
 | `model/channel_priority_fork_test.go` | 2 |
 | `middleware/utils.go` | 2 |
@@ -1134,8 +1148,9 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/channel_priority_fork_test.go` | 2 |
 | `controller/channel_ability_fork_test.go` | 2 |
 | `controller/audit.go` | 2 |
+| `controller/setup.go` | 2 |
 | `common/constants.go` | 2 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/setup.go`、`controller/user_batch_password_reset_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go` | 各 1 |
+| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/setup_fork_test.go`、`controller/user_batch_password_reset_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .

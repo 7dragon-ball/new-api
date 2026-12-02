@@ -67,6 +67,24 @@ func TestMigrateLegacyRootRoleNoopOnEmptyDB(t *testing.T) {
 	assert.EqualValues(t, 0, count)
 }
 
+// [FORK] 库中有用户、但既无 1000、也无任何可升级的 role=100（用户名也不是 root）时，
+// 迁移无法自动完成：应返回 nil（仅打一条告警），既不报错也不误改任何账号角色。
+func TestMigrateLegacyRootRoleNoopWhenNoUpgradableAccount(t *testing.T) {
+	resetUsersForRoleMigration(t)
+	member := createRoleMigrationUser(t, "member", common.RoleCommonUser)
+	admin := createRoleMigrationUser(t, "renamed-admin", common.RoleAdminUser)
+
+	require.NoError(t, migrateLegacyRootRole())
+
+	var afterMember User
+	require.NoError(t, DB.First(&afterMember, member.Id).Error)
+	assert.Equal(t, common.RoleCommonUser, afterMember.Role)
+
+	var afterAdmin User
+	require.NoError(t, DB.First(&afterAdmin, admin.Id).Error)
+	assert.Equal(t, common.RoleAdminUser, afterAdmin.Role)
+}
+
 // [FORK] 主节点 + 全新库（users 表都还没建）→ InitDB 必须成功。
 // 角色迁移排在 migrateDB() 的 AutoMigrate 之前，这里回归的是它不能在没有
 // users 表时报 "no such table" 并让进程退出。其它 InitDB 用例都先置
@@ -168,6 +186,41 @@ func TestMigrateLegacyRootRoleDialects(t *testing.T) {
 			assert.Equal(t, common.RoleSystemUser, again.Role)
 		})
 	}
+}
+
+// [FORK] 存在名为 root 但角色不是 100 的账号（内置账号被改名、或普通用户占了 'root'）时，
+// 不能就此放弃：仍要回退到 id 最小的 role=100 账号并升级为 1000，否则迁移静默失败、
+// 系统中永远没有 1000（并会让 CheckSetup 误判未初始化）。
+func TestMigrateLegacyRootRoleFallsBackWhenRootUsernameHasOtherRole(t *testing.T) {
+	resetUsersForRoleMigration(t)
+	squatter := createRoleMigrationUser(t, "root", common.RoleCommonUser)
+	builtin := createRoleMigrationUser(t, "renamed-admin", common.RoleRootUser)
+
+	require.NoError(t, migrateLegacyRootRole())
+
+	var afterSquatter User
+	require.NoError(t, DB.First(&afterSquatter, squatter.Id).Error)
+	assert.Equal(t, common.RoleCommonUser, afterSquatter.Role)
+
+	var afterBuiltin User
+	require.NoError(t, DB.First(&afterBuiltin, builtin.Id).Error)
+	assert.Equal(t, common.RoleSystemUser, afterBuiltin.Role)
+}
+
+// [FORK] 初始化探测认 `>= 100`：旧内置 100 与新的 1000 都算「已初始化」，
+// 只有普通档位（10 及以下）或空库才算未初始化。
+func TestRootUserExistsAcceptsLegacyAndSystemAdminRole(t *testing.T) {
+	resetUsersForRoleMigration(t)
+	createRoleMigrationUser(t, "legacy-root", common.RoleRootUser)
+	assert.True(t, RootUserExists())
+
+	resetUsersForRoleMigration(t)
+	createRoleMigrationUser(t, "builtin-root", common.RoleSystemUser)
+	assert.True(t, RootUserExists())
+
+	resetUsersForRoleMigration(t)
+	createRoleMigrationUser(t, "ordinary-admin", common.RoleAdminUser)
+	assert.False(t, RootUserExists())
 }
 
 // [FORK] 无 username='root'、且 id 最小的是普通用户时，回退只认 role=100，升级真正的内置 root。

@@ -294,11 +294,11 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/models/":                      accessTokenScopeRule("model:read"),
 	"GET /api/models/search":                accessTokenScopeRule("model:read"),
 	// [FORK] 标签字典：列表页「标签」筛选框的候选
-	"GET /api/models/tags":   				 accessTokenScopeRule("model:read"),
-	"GET /api/models/:id":                   accessTokenScopeRule("model:read"),
-	"POST /api/models/":                     accessTokenScopeRule("model:write"),
-	"PUT /api/models/":                      accessTokenScopeRule("model:write"),
-	"DELETE /api/models/:id":                accessTokenScopeRule("model:write"),
+	"GET /api/models/tags":   accessTokenScopeRule("model:read"),
+	"GET /api/models/:id":    accessTokenScopeRule("model:read"),
+	"POST /api/models/":      accessTokenScopeRule("model:write"),
+	"PUT /api/models/":       accessTokenScopeRule("model:write"),
+	"DELETE /api/models/:id": accessTokenScopeRule("model:write"),
 
 	// router/api-router.go: /api/deployments
 	"GET /api/deployments/settings":                     accessTokenScopeRule("deployment:read"),

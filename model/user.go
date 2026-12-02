@@ -1699,9 +1699,11 @@ func (user *User) FillUserByLinuxDOId() error {
 
 func RootUserExists() bool {
 	var user User
-	// [FORK] 内置 admin 现为系统管理员(1000)，初始化探测随之改判。留着 100 会导致
-	// 首装时 createRootAccountIfNeed 与 PostSetup 各建一个 admin。
-	err := DB.Where("role = ?", common.RoleSystemUser).First(&user).Error
+	// [FORK] 初始化探测认 `>= 100`：新内置系统管理员(1000)与旧内置超级管理员(100)都算「已初始化」。
+	// 只认 1000 会让「存量库尚无 1000」被 CheckSetup 误判为未初始化，把 constant.Setup 置 false
+	// 从而重新开放 /api/setup（未登录取到该接口即可新建管理员）；认 >= 100 同时覆盖升级途中
+	// 与迁移失败的情形，且不改变上游「有空库即未初始化」的语义。
+	err := DB.Where("role >= ?", common.RoleRootUser).First(&user).Error
 	if err != nil {
 		return false
 	}
