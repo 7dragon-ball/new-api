@@ -901,7 +901,19 @@ ncurses / tinfo、libsystemd0 / libudev1、wget、libtcl——`apt-get upgrade` 
 - C 节跨版本复核（已读 changelog）：`brotli` v1.2.0→v1.2.7 为补丁级；`compress` v1.18.7→v1.20.2 跨两个 minor，仓库内仅 `middleware/gzip.go` 用到 `klauspost/compress/zstd` 的稳定解码 API（`zstd.NewReader` + `WithDecoder*`），无破坏性变更；`websocket` 伪版本能被 `go build` 解析成功即证明该提交存在。
 - `go.sum` 除目标模块外新增的若干 `h1:` 条目（docker / moby / containerd / elastic / ory 等）是 `go mod tidy` 为 goose 依赖图补齐的既有传递哈希，**不含版本变更**，不影响实际编入代码。
 
-**已知取舍**：`Dockerfile` 基础镜像本以 digest 固定（可复现）；B 节的 `apt-get -y upgrade` 在构建当天拉 bookworm 最新补丁包，同一 digest 于不同日期构建出的镜像内容将不再一致——这是「补丁时效优先于构建可复现」的有意选择，本次据此保留 `apt-get -y upgrade`、不改基础 digest。若日后需恢复可复现性，直接切换到较新的 `debian:bookworm-slim` digest 亦可清零同类 CVE。B 节列出的目标版本为构建时快照，会随时间漂移。另：B 节的 trivy 证据只是**构建当时**本地镜像的包版本快照，并未与出厂镜像的 digest 绑定——同一 digest 日后由 CI 重建会得到不同内容，故该扫描结论只对当次构建负责，发布前应以实际构建出的 digest 重新扫描为准。
+**已知取舍**：`Dockerfile` 基础镜像本以 digest 固定（可复现）；B 节的 `apt-get -y upgrade` 在构建当天拉
+bookworm 最新补丁包，因此**构建当天**的镜像会带上当时的最新补丁。
+
+但 CI（`.github/workflows/quay-publish.yml`）用 GHA 层缓存（`cache-from` / `cache-to: type=gha,mode=max`），
+该 apt 层没有参与缓存键的入参（无 `ARG`，也未改基础 digest）。按 BuildKit 语义，指令文本与父层不变时
+该 `RUN` 层会被复用，**同一 digest 在后续 CI 重建不会重新执行 `apt-get upgrade`**——bookworm 之后发布的
+新补丁不会自动进镜像，镜像内容趋于稳定、而非随日期漂移（此前「不同日期构建内容不一致」的表述据此更正）。
+
+- 补丁刷新因此依赖**主动动作**：更新基础镜像 digest，或给该 `RUN` 加 cache-bust（新增 `ARG` 并由 CI 传
+  `--build-arg`），或对该构建阶段用 `--no-cache-filter`。本次选择保留 `apt-get -y upgrade`、不改基础 digest，
+  需要刷新时再更新 digest。
+- B 节列出的目标版本为构建时快照；trivy 证据只是**构建当时**本地镜像的包版本快照，未与出厂镜像 digest
+  绑定，故该扫描结论只对当次构建负责，发布前应以实际构建出的 digest 重新扫描为准。
 
 **勿回退提醒**：`gorilla/websocket` 的伪版本 `v1.5.4-0.20240701034025-d67f41855da4` 形状本身即说明 `v1.5.3` 早于修复提交；OSV 页面把修复版本标为 `v1.5.3` 与实际不符，不可据此回落至 `v1.5.3`。
 
