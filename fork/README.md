@@ -798,7 +798,8 @@ GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedempti
 
 - **`gjson_hash` 取值方式**（`service/channel_affinity_hash_fork.go`）：从请求体 `messages` 取「首条
   system + 首条 user」的稳定签名，`SHA1(system + "\x00" + user)` 前 16 hex。追加历史不变、同一 agent
-  的不同对话不同、多模态图片 URL 变化不漂移（part 只入 `[type]` 占位）。**不取 `user` /
+  的不同对话不同、多模态图片 URL 变化不漂移（**带 `text` 字段的片段入正文**——`text` / `input_text` /
+  `output_text` 类型名不同但都是正文字；其余非文本 part 只入 `[type]` 占位）。**不取 `user` /
   `metadata.user_id`**：那是用户级粒度，会把该用户的并行对话钉到同一条渠道。
   `key_sources[].path` 指消息数组路径，留空即 `messages`；Responses 风格可配 `input`（元素同为
   `{role, content}`）。Claude `/v1/messages` 的顶层 `system` 不在 messages 里，不参与签名。

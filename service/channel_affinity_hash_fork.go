@@ -218,7 +218,10 @@ func contentSignature(raw string) string {
 	}
 	var b strings.Builder
 	for _, p := range parts {
-		if p.Type == "" || p.Type == "text" {
+		// 带 text 字段的片段都是正文：`text`（chat）与 `input_text` / `output_text`（Responses）
+		// 类型名不同，只看 type=="text" 会让 Responses 的正文全部退化成占位、同一 system 下的
+		// 不同对话撞到同一个键。
+		if p.Text != "" || p.Type == "" || p.Type == "text" {
 			b.WriteString(p.Text)
 			continue
 		}

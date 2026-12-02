@@ -152,6 +152,30 @@ func TestDeriveAffinityKey_PartialMessages(t *testing.T) {
 	}
 }
 
+func TestDeriveAffinityKey_ResponsesInputParts(t *testing.T) {
+	// path=input 时 Responses 的正文在 {type:input_text,text:...} 片段里，不是 content 字符串。
+	// 只看 type=="text" 会把它当成纯占位，同一 system 下所有对话撞到同一个键。
+	inputSrc := operation_setting.ChannelAffinityKeySource{Type: "gjson_hash", Path: "input"}
+	withText := func(text string) string {
+		return `{"input":[{"role":"system","content":"sys"},{"role":"user","content":[` +
+			`{"type":"input_text","text":"` + text + `"}]}]}`
+	}
+	a := extractChannelAffinityValue(affinityCtx(t, withText("task one")), inputSrc)
+	b := extractChannelAffinityValue(affinityCtx(t, withText("task two")), inputSrc)
+	require.Len(t, a, 16)
+	require.NotEqual(t, a, b, "input_text 正文必须参与签名，否则同一 system 下不同对话撞键")
+
+	// 修文本时不得把图片内容拉进签名：input_image 的 URL 逐轮可能变（签名 URL / 重新编码）
+	withImage := func(url string) string {
+		return `{"input":[{"role":"user","content":[{"type":"input_text","text":"describe"},` +
+			`{"type":"input_image","image_url":"` + url + `"}]}]}`
+	}
+	imgA := extractChannelAffinityValue(affinityCtx(t, withImage("https://x/a.png?sig=1")), inputSrc)
+	imgB := extractChannelAffinityValue(affinityCtx(t, withImage("https://x/a.png?sig=2")), inputSrc)
+	require.Len(t, imgA, 16)
+	require.Equal(t, imgA, imgB, "input_image 的 URL 变化不得改变键")
+}
+
 func TestDeriveAffinityKey_NoMessages(t *testing.T) {
 	for _, body := range []string{`{}`, `{"messages":[]}`, `{"messages":null}`, `{"messages":"x"}`, `not json`} {
 		require.Equal(t, "", extractChannelAffinityValue(affinityCtx(t, body), hashSrc()), body)
