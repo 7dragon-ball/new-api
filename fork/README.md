@@ -800,9 +800,12 @@ admin 角色写死 `100`。
   `RootUserExists()`（初始化探测）改判为 `role >= 100`：`1000` 与旧内置 `100` 都算「已初始化」。
   不能只认 `1000`——存量库在迁移产出 `1000` 之前会被 `model/main.go` 的 `CheckSetup` 判为未初始化，
   把 `constant.Setup` 置 false，从而重新开放 `/api/setup`（未登录即可调 `PostSetup` 新建管理员）。
-  同因，`PostSetup` 增加「库中已有用户即拒绝」的兜底守卫。`model/main.go` 的
-  `createRootAccountIfNeed` 全仓已无调用点（上游遗留死代码），**未动**，其中仍写 `100`；
-  若将来被复活，必须同步改成 `1000`，否则会再造一个 `100` 内置账号。
+  同因，`PostSetup` 增加「库中已有用户即拒绝」的兜底守卫。上游遗留死代码
+  `model/main.go` 的 `createRootAccountIfNeed`（全仓已无调用点、且内部写死 `role=100`）
+  已**删除**，避免日后被复活时再造一个 `100` 内置账号、破坏「唯一 `1000`」不变量。
+  迁移升级内置账号后用 `PublishUserAuthCache` 重发 `user:{id}` 缓存：直接改库绕过了常规
+  改角色路径的缓存刷新，而该 key 跨重启存活（不含启动 id、schema 版本未变），不刷新会让
+  内置 admin 在 TTL 过期前仍被鉴权当作 `100`，「`1000` 管 `100`」在升级路径上静默失效。
 - 所有「root 等值判定」由 `== 100` 放宽为 `>= 100`，让 `100` 与 `1000` 同权：默认 sidebar、
   `calculateUserPermissions`、`updateAdminPermissionsForUserInTx`、`controller/model_meta.go`、
   `service/security_verification.go` 的 `channel:key_read` 与 account delete 门、

@@ -10,8 +10,8 @@ import (
 // [FORK] 存量库角色迁移：把内置 admin 从 role=100（超级管理员）升级为
 // role=1000（系统管理员）。四档改造后「1000 管 100」这条越级规则依赖系统中
 // 存在一个 1000 账号；而内置 admin 只在首装时经 controller/setup.go 的
-// PostSetup 创建（model/main.go 的 createRootAccountIfNeed 已无调用点），
-// 存量库（已有用户）永远不会自动得到 1000，需要此处补一次迁移。
+// PostSetup 创建（上游遗留的 model/main.go 的 createRootAccountIfNeed 已确认无
+// 调用点并被删除），存量库（已有用户）永远不会自动得到 1000，需要此处补一次迁移。
 //
 // 幂等：只要已经存在任何 1000 用户即直接跳过；只升级那一个内置账号，
 // 不会把所有 100 批量改成 1000。
@@ -62,6 +62,12 @@ func migrateLegacyRootRole() error {
 
 	if err := DB.Model(&User{}).Where("id = ?", root.Id).Update("role", common.RoleSystemUser).Error; err != nil {
 		return err
+	}
+	// [FORK] 直接改库绕过了常规改角色路径的缓存刷新；user:{id} 哈希跨重启存活
+	// （key 不含启动 id、schema 版本未变），必须显式重发，否则内置 admin 在 TTL
+	// 过期前仍会被鉴权当作 role=100，「1000 管 100」在最典型的升级路径上静默失效。
+	if err := PublishUserAuthCache(root.Id); err != nil {
+		common.SysLog(common.LogText("publish auth cache after role migration: %s", err.Error()))
 	}
 	common.SysLog(common.LogText("upgraded built-in root user %d from role 100 to 1000", root.Id))
 	return nil

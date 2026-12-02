@@ -223,6 +223,31 @@ func TestRootUserExistsAcceptsLegacyAndSystemAdminRole(t *testing.T) {
 	assert.False(t, RootUserExists())
 }
 
+// [FORK] 迁移直接改库、绕过常规改角色路径，必须同时刷新 Redis 缓存：否则升级后
+// 内置 admin 的 user:{id} 哈希仍带 role=100（key 不含启动 id、跨重启存活），鉴权会
+// 在 TTL 过期前把它当作 100，「1000 管 100」在最典型的升级路径上静默失效。
+func TestMigrateLegacyRootRoleRefreshesAuthCache(t *testing.T) {
+	resetUsersForRoleMigration(t)
+	_ = useUserCacheMiniRedis(t)
+
+	root := createRoleMigrationUser(t, "root", common.RoleRootUser)
+	require.NoError(t, populateUserCache(root))
+
+	cached, err := cacheGetUserBase(root.Id)
+	require.NoError(t, err)
+	require.Equal(t, common.RoleRootUser, cached.Role)
+
+	require.NoError(t, migrateLegacyRootRole())
+
+	var after User
+	require.NoError(t, DB.First(&after, root.Id).Error)
+	require.Equal(t, common.RoleSystemUser, after.Role)
+
+	cached, err = cacheGetUserBase(root.Id)
+	require.NoError(t, err)
+	assert.Equal(t, common.RoleSystemUser, cached.Role)
+}
+
 // [FORK] 无 username='root'、且 id 最小的是普通用户时，回退只认 role=100，升级真正的内置 root。
 func TestMigrateLegacyRootRoleFallbackSkipsNonRootSmallestID(t *testing.T) {
 	resetUsersForRoleMigration(t)
