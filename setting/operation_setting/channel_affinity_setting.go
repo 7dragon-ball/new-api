@@ -3,7 +3,8 @@ package operation_setting
 import "github.com/QuantumNous/new-api/setting/config"
 
 type ChannelAffinityKeySource struct {
-	Type string `json:"type"` // context_int, context_string, request_header, gjson
+	// [FORK] gjson_hash 是本 fork 新增的取值方式（对话前缀哈希），上游只有前四种。
+	Type string `json:"type"` // context_int, context_string, request_header, gjson, gjson_hash
 	Key  string `json:"key,omitempty"`
 	Path string `json:"path,omitempty"`
 }
@@ -14,6 +15,14 @@ type ChannelAffinityRule struct {
 	PathRegex        []string                   `json:"path_regex"`
 	UserAgentInclude []string                   `json:"user_agent_include,omitempty"`
 	KeySources       []ChannelAffinityKeySource `json:"key_sources"`
+
+	// ScopeSource 作用域来源：非空时把一个认证维度拼进 cache key，防止跨用户命中同一条渠道。
+	// 必须是服务端认证得出、客户端不可伪造的值，所以只接受 context_int / context_string
+	// （当前只用 context_int + "id"，即 user_id）；配成 request_header / gjson 等客户端可伪造的来源，
+	// 或运行时取不到值，整条规则会被跳过（不退回无作用域，那等于放回跨用户串）。
+	// 不得用 token_id：密钥重建即换 id（model/token.go:324 白名单无 key），
+	// 且 playground 的临时 Token 没有 Id（controller/playground.go:52）。
+	ScopeSource *ChannelAffinityKeySource `json:"scope_source,omitempty"`
 
 	ValueRegex string `json:"value_regex"`
 	TTLSeconds int    `json:"ttl_seconds"`

@@ -230,7 +230,8 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	}
 
 	affinityValue := fmt.Sprintf("header-hit-%d", time.Now().UnixNano())
-	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, "gpt-5", "default", affinityValue)
+	// [FORK] 第 5 参 scopeValue 为 fork 新增，此处不测作用域取空值
+	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, "gpt-5", "default", affinityValue, "")
 
 	cache := getChannelAffinityCache()
 	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9528, time.Minute))
@@ -259,6 +260,62 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	require.Equal(t, "request_header", meta.KeySourceType)
 	require.Equal(t, "X-Affinity-Key", meta.KeySourceKey)
 	require.Equal(t, buildChannelAffinityKeyHint(affinityValue), meta.KeyHint)
+}
+
+// scope_source 的端到端约束（不只测建键 helper）：
+//   - 不同 user 不得命中同一条亲和；
+//   - 取不到作用域时整条规则跳过，不得退回无作用域键。
+func TestGetPreferredChannelByAffinity_ScopeSourceIsolatesUsers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const body = `{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`
+	// 硬编码派生值，避免用例跟着实现一起漂移（SHA1("sys\x00hi") 前 16 hex）
+	const wantValue = "fdb25afb2ca0f87a"
+
+	rule := operation_setting.ChannelAffinityRule{
+		Name:             "scope-affinity",
+		ModelRegex:       []string{"^gpt-.*$"},
+		PathRegex:        []string{"/v1/responses"},
+		KeySources:       []operation_setting.ChannelAffinityKeySource{{Type: "gjson_hash", Path: "messages"}},
+		ScopeSource:      &operation_setting.ChannelAffinityKeySource{Type: "context_int", Key: "id"},
+		IncludeRuleName:  true,
+		IncludeModelName: true,
+	}
+
+	cache := getChannelAffinityCache()
+	scopedKey := buildChannelAffinityCacheKeySuffix(rule, "gpt-5", "default", wantValue, "7")
+	legacyKey := buildChannelAffinityCacheKeySuffix(rule, "gpt-5", "default", wantValue, "")
+	require.NoError(t, cache.SetWithTTL(scopedKey, 9528, time.Minute))
+	require.NoError(t, cache.SetWithTTL(legacyKey, 9527, time.Minute))
+	t.Cleanup(func() { _, _ = cache.DeleteMany([]string{scopedKey, legacyKey}) })
+
+	setting := operation_setting.GetChannelAffinitySetting()
+	require.NotNil(t, setting)
+	originalRules := setting.Rules
+	setting.Rules = append([]operation_setting.ChannelAffinityRule{rule}, originalRules...)
+	t.Cleanup(func() { setting.Rules = originalRules })
+
+	newCtx := func(userID int) *gin.Context {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+		t.Cleanup(func() { common.CleanupBodyStorage(ctx) })
+		if userID > 0 {
+			ctx.Set("id", userID)
+		}
+		return ctx
+	}
+
+	channelID, found := GetPreferredChannelByAffinity(newCtx(7), "gpt-5", "default")
+	require.True(t, found)
+	require.Equal(t, 9528, channelID)
+
+	// 同一份 body 的另一个用户不得命中同一条渠道
+	_, found = GetPreferredChannelByAffinity(newCtx(8), "gpt-5", "default")
+	require.False(t, found)
+
+	// 取不到作用域时整条规则跳过：不得退回无作用域键
+	_, found = GetPreferredChannelByAffinity(newCtx(0), "gpt-5", "default")
+	require.False(t, found, "无 scope 时不得命中 legacyKey")
 }
 
 func TestClearCurrentChannelAffinityCache(t *testing.T) {
@@ -305,7 +362,8 @@ func TestChannelAffinityHitCodexTemplatePassHeadersEffective(t *testing.T) {
 	require.NotNil(t, codexRule)
 
 	affinityValue := fmt.Sprintf("pc-hit-%d", time.Now().UnixNano())
-	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(*codexRule, "gpt-5", "default", affinityValue)
+	// [FORK] 第 5 参 scopeValue 为 fork 新增，此处不测作用域取空值
+	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(*codexRule, "gpt-5", "default", affinityValue, "")
 
 	cache := getChannelAffinityCache()
 	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9527, time.Minute))
@@ -437,7 +495,8 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 				require.NoError(t, err)
 				*setting = snapshot.Affinity
 				key := t.Name()
-				cacheKey := buildChannelAffinityCacheKeySuffix(rule, "test-model", "default", key)
+				// [FORK] 第 5 参 scopeValue 为 fork 新增，此处不测作用域取空值
+				cacheKey := buildChannelAffinityCacheKeySuffix(rule, "test-model", "default", key, "")
 				cache := getChannelAffinityCache()
 				require.NoError(t, cache.SetWithTTL(cacheKey, 1, time.Minute))
 				t.Cleanup(func() { _, err := cache.DeleteMany([]string{cacheKey}); assert.NoError(t, err) })
