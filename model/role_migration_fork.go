@@ -30,13 +30,14 @@ func migrateLegacyRootRole() error {
 		return nil
 	}
 
-	// 定位内置 root：优先 username='root'，找不到则退化为 id 最小的账号。
+	// 定位内置 root：优先 username='root'，找不到则退化为 id 最小的旧内置角色 100 账号。
+	// 存量库可能已有多个 100（旧版允许多 root），按 id 升序取到的是首装时创建的那个。
 	var root User
 	err := DB.Where("username = ?", "root").Order("id").First(&root).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		// 没有 username='root' 时退化为取 id 最小的账号；若连一条记录都没有，
-		// 下面对第二次查询的错误再判断，仍按 no-op 处理。
-		err = DB.Order("id").First(&root).Error
+		// 没有 username='root' 时退化为取 id 最小、且仍是旧内置角色 100 的账号；
+		// 若连一条记录都没有，下面对第二次查询的错误再判断，仍按 no-op 处理。
+		err = DB.Where("role = ?", common.RoleRootUser).Order("id").First(&root).Error
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
@@ -45,9 +46,9 @@ func migrateLegacyRootRole() error {
 		return err
 	}
 
-	// 仅当该账号仍是旧的内置角色 100 时才升级。库中既无 1000、内置账号又不是 100
-	// （如角色被改过、或 username='root' 已删重建）时无法自动迁移：1000 是唯一内置
-	// 档、无人可创建（CreateUser 要求新角色 < 操作者角色），一旦缺失就再难恢复，
+	// 仅当该账号仍是旧的内置角色 100 时才升级。库中既无 1000、也没有任何 100
+	// （如角色被逐个改过）时无法自动迁移：1000 是唯一内置档、无人可创建
+	// （CreateUser 要求新角色 < 操作者角色），一旦缺失就再难恢复，
 	// 故显式告警并指向人工处理入口。仅 master 节点会跑到这里。
 	if root.Role != common.RoleRootUser {
 		common.SysLog(common.LogText("role migration: user %d (username=%q) role=%d and no system admin (1000) exists, cannot auto-upgrade; see fork/README.md 「十六」 for a manual upgrade", root.Id, root.Username, root.Role))

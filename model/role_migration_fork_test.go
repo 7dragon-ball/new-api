@@ -1,7 +1,9 @@
 package model
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -110,4 +112,77 @@ func TestMigrateLegacyRootRoleFallsBackToSmallestID(t *testing.T) {
 	var second User
 	require.NoError(t, DB.Where("username = ?", "second-admin").First(&second).Error)
 	assert.Equal(t, common.RoleRootUser, second.Role)
+}
+
+// [FORK] 角色迁移在 SQLite 与 PostgreSQL 上行为一致：无 1000 且内置 root 为 100
+// 时升级为 1000，重复执行保持幂等。PostgreSQL 通过 TEST_POSTGRES_DSN 指向真实
+// 实例，未配置时跳过；SQLite 始终运行。
+//
+// 不含 MySQL：本 fork 的 User.phone 带 `uniqueIndex:uk_users_phone` 且未设 size，
+// MySQL 上 AutoMigrate(&User{}) 会直接报 1170（BLOB/TEXT 列无长度不能建索引），
+// 即 MySQL 根本建不出 users 表，角色迁移无从执行。这是 fork 既有的 PostgreSQL-only
+// 限制（与 department、phone 的 pgconn 判重同源），非本次角色改造引入。
+func TestMigrateLegacyRootRoleDialects(t *testing.T) {
+	originalDB := DB
+	t.Cleanup(func() { DB = originalDB })
+
+	for _, dialect := range []struct{ kind, env string }{
+		{kind: "sqlite"},
+		{kind: "postgres", env: "TEST_POSTGRES_DSN"},
+	} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			var dsn string
+			if dialect.kind == "sqlite" {
+				dsn = "local"
+				previousPath := common.SQLitePath
+				common.SQLitePath = filepath.Join(t.TempDir(), "role-migration.db")
+				t.Cleanup(func() { common.SQLitePath = previousPath })
+			} else {
+				dsn = strings.TrimSpace(os.Getenv(dialect.env))
+				if dsn == "" {
+					t.Skip(dialect.env + " is not configured")
+				}
+			}
+			t.Setenv("ROLE_MIGRATION_TEST_DSN", dsn)
+			db, _, err := chooseDB("ROLE_MIGRATION_TEST_DSN", false)
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+
+			DB = db
+			t.Cleanup(func() { _ = db.Migrator().DropTable(&User{}) })
+			require.NoError(t, db.AutoMigrate(&User{}))
+
+			root := createRoleMigrationUser(t, "root", common.RoleRootUser)
+			require.NoError(t, migrateLegacyRootRole())
+
+			var after User
+			require.NoError(t, db.First(&after, root.Id).Error)
+			assert.Equal(t, common.RoleSystemUser, after.Role)
+
+			// 幂等：重复执行不再产生变更。
+			require.NoError(t, migrateLegacyRootRole())
+			var again User
+			require.NoError(t, db.First(&again, root.Id).Error)
+			assert.Equal(t, common.RoleSystemUser, again.Role)
+		})
+	}
+}
+
+// [FORK] 无 username='root'、且 id 最小的是普通用户时，回退只认 role=100，升级真正的内置 root。
+func TestMigrateLegacyRootRoleFallbackSkipsNonRootSmallestID(t *testing.T) {
+	resetUsersForRoleMigration(t)
+	createRoleMigrationUser(t, "regular-user", common.RoleCommonUser)
+	admin := createRoleMigrationUser(t, "renamed-admin", common.RoleRootUser)
+
+	require.NoError(t, migrateLegacyRootRole())
+
+	var afterAdmin User
+	require.NoError(t, DB.First(&afterAdmin, admin.Id).Error)
+	assert.Equal(t, common.RoleSystemUser, afterAdmin.Role)
+
+	var regular User
+	require.NoError(t, DB.Where("username = ?", "regular-user").First(&regular).Error)
+	assert.Equal(t, common.RoleCommonUser, regular.Role)
 }

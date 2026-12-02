@@ -53,9 +53,10 @@ func BatchResetUserPasswords(c *gin.Context) {
 		return
 	}
 	myRole := c.GetInt("role")
-	// 自己不在批量范围内：root 的 canManageTargetRole 恒真，不挡就会把自己也算进去，
-	// 结果是本次请求推进自己的 auth version、吊销自己的会话，而新密码只有导出的文件里有。
-	// 前端已剔除自己，这里再挡一道，脚本与 BFF 直连时口径才一致。
+	// 自己不能出现在批量范围内：否则会推进自己的 auth version、吊销自己的会话，
+	// 而新密码只在导出的文件里。canManageTargetRole 为「严格大于」，本人天然不满足
+	// myRole > user.Role，本无需此判断；这里保留一道显式防线，并给出比「No permission」
+	// 更明确的报错，脚本与 BFF 直连时口径一致。
 	if operatorID := c.GetInt("id"); operatorID > 0 {
 		if slices.Contains(sortedIDs, operatorID) {
 			common.ApiErrorT(c, "You cannot reset your own password in a batch operation")

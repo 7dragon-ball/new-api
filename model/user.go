@@ -1119,6 +1119,9 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 			return err
 		}
 		// 自删路径：内置系统管理员(1000)不能通过 DELETE /api/user/self 删除自己。
+		// [FORK] 这里只挡 1000：模型层保的是「唯一内置 1000」不变量。超级管理员(100)
+		// 的自删由 service/security_verification.go 的 AccountDelete scope（role >= 100 即拒）
+		// 负责，两层分工不同、属刻意设计，不要在此一并改成 >= RoleRootUser。
 		if identity != nil && current.Role == common.RoleSystemUser {
 			return ErrCannotDeleteRootUser
 		}

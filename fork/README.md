@@ -796,10 +796,10 @@ admin 角色写死 `100`。
 **做法**：
 
 - `common/constants.go` 新增 `RoleSystemUser = 1000` 并纳入 `IsValidateRole`；内置 admin
-  的创建点由 `100` 改 `1000`——实际生效的是首装接口 `controller/setup.go` 的 `PostSetup`
-  （`model/main.go` 的 `createRootAccountIfNeed` 全仓已无调用点，是上游遗留死代码，一并
-  改成 `1000`，以免将来被复活时把内置角色退回 `100`）；`RootUserExists()` 同步改查
-  `1000`（否则首装会各建一个 admin）。
+  的创建点由 `100` 改 `1000`——实际生效的是首装接口 `controller/setup.go` 的 `PostSetup`；
+  `RootUserExists()` 同步改查 `1000`（否则首装会各建一个 admin）。`model/main.go` 的
+  `createRootAccountIfNeed` 全仓已无调用点（上游遗留死代码），**未动**，其中仍写 `100`；
+  若将来被复活，必须同步改成 `1000`，否则会再造一个 `100` 内置账号。
 - 所有「root 等值判定」由 `== 100` 放宽为 `>= 100`，让 `100` 与 `1000` 同权：默认 sidebar、
   `calculateUserPermissions`、`updateAdminPermissionsForUserInTx`、`controller/model_meta.go`、
   `service/security_verification.go` 的 `channel:key_read` 与 account delete 门、
@@ -817,13 +817,14 @@ admin 角色写死 `100`。
   operatorRole <= user.Role`（`100` 不能再给同级 `100` 充值）。
 - 新增 `model/role_migration_fork.go` 的 `migrateLegacyRootRole`：存量库迁移，在 `InitDB`
   master-only 段（`!IsMasterNode` 提前 return 之后）调用。幂等——已存在任何 `1000` 用户即
-  跳过；否则优先按 `username='root'`、找不到再退化为 `id` 最小的账号，仅当该账号 role 仍为
-  `100` 时升级为 `1000`。该调用位于 `migrateDB()` 的 `AutoMigrate` **之前**，全新库上 `users`
-  表还不存在，直接查询会报 `no such table: users` 并让 `InitDB` 返回错误、进程 `FatalLog`
-  退出；因此开头用 `if !DB.Migrator().HasTable(&User{}) { return nil }` 守卫（与
+  跳过；否则优先按 `username='root'`、找不到再退化为 `id` 最小、且 `role=100` 的账号，
+  仅当该账号 role 仍为 `100` 时升级为 `1000`（存量库旧版允许多 root，可能有多个 `100`，
+  按 `id` 升序取到的是首装时创建的那个）。该调用位于 `migrateDB()` 的 `AutoMigrate` **之前**，
+  全新库上 `users` 表还不存在，直接查询会报 `no such table: users` 并让 `InitDB` 返回错误、
+  进程 `FatalLog` 退出；因此开头用 `if !DB.Migrator().HasTable(&User{}) { return nil }` 守卫（与
   `ensureUserQuotaColumns` 同口径）——表不存在即无存量账号可迁移，直接 no-op，不报错也不造用户。
-  只升级这一个账号，不做批量。若库中既无 `1000`、内置账号又不是 `100`（角色被改过、或
-  `username='root'` 已删重建），迁移无法自动完成，会打一条 `SysLog` 告警指向本节的人工升级：
+  只升级这一个账号，不做批量。若库中既无 `1000`、也没有任何 `role=100` 的账号（角色被逐个改过），
+  迁移无法自动完成，会打一条 `SysLog` 告警指向本节的人工升级：
   `1000` 是唯一内置档、无人可创建（`CreateUser` 要求新角色严格小于操作者角色），一旦缺失不会
   自动恢复。
 
@@ -832,6 +833,18 @@ myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可�
 「系统管理员列全 ❌」一致，且 `1000` 之间互不操作。副作用是「最后一个 root」不变量在产品路径
 已不可达，退化为纯模型层兜底（`model/user_multi_root_fork_test.go` 仍覆盖）。
 
+- **读路径也一并收紧**：`canManageTargetRole` 也用于读接口（`GetUser` 详情、管理员查看他人
+  2FA/passkey/OAuth 状态），故 `100` 从此**无法查看同为 `100` 的账号详情**（此前 `myRole==100`
+  放行），UI 上表现为点同类超管详情报 403。这是「同级互不可操作」的连带结果，属有意收紧；
+  如需超管互相可见，应单独放宽读路径而非回退本规则。
+- **自删规则分两层、属刻意设计**：模型层 `delete(identity)` 守卫只挡 `1000`，保的是「唯一内置
+  `1000`」不变量；`100` 的自删由 `service/security_verification.go` 的 `AccountDelete` scope
+  （`role >= 100` 即 `ErrVerificationForbidden`）负责。两层分工不同，不要为了「看起来一致」
+  把模型层改成 `>= 100`。
+- **已知缺口（未修）**：`1000` 的「唯一内置」只靠应用层保证（`PostSetup` 的 `RootUserExists`
+  检查 + `CreateUser` 的 `user.Role >= myRole`），库上无唯一约束；并发初始引导（`constant.Setup`
+  置位前的两个 `PostSetup`）理论上可建出两个 `1000`。首装一次性、风险极低，暂不加约束。
+
 **改动**：19 个后端文件——`common/constants.go`、`model/main.go`、`controller/setup.go`、
 `model/user.go`、`controller/user.go`、`controller/user_management_fork.go`、
 `controller/model_meta.go`、`controller/channel-test.go`、`model/audit_log.go`、
@@ -839,7 +852,8 @@ myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可�
 `service/security_verification_fork.go`、`service/user_notify.go`，以及 6 个角色相关测试。
 另新增存量库迁移 `model/role_migration_fork.go`（及 `model/role_migration_fork_test.go`），
 在 `model/main.go` 的 `InitDB` master-only 段调用。
-前端配套（`web/`，让上游自带控制台认第四档 `1000`）改 18 个文件：`lib/roles.ts`、
+前端配套（`web/`，让上游自带控制台认第四档 `1000`）改 25 个文件（18 个带 `[FORK]` 标记的
+代码文件 + 7 个语言包）：`lib/roles.ts`、
 `features/users/constants.ts`（角色常量与徽标）、`lib/admin-permissions.ts`、
 `i18n/static-keys.ts`（登记 `System Admin` 动态键）、`components/profile-dropdown.tsx`、4 个路由守卫 `routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`
 与 `system-settings/route.tsx`、`features/usage-logs/audit/lib/audit-details.ts`（审计角色名 +
@@ -933,7 +947,7 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 （「十六」增量另改角色 / 权限相关的 19 个后端文件：`common/constants.go`、`model/main.go`、
 `controller/setup.go`、`model/user.go`、`controller/user.go`、
 `controller/user_management_fork.go`、`service/security_verification{,_fork}.go` 等及其测试；
-并首次对 `web/` 做**页面组件级**改动——17 个前端文件按四档对齐（见「十六」与下表）。
+并首次对 `web/` 做**页面组件级**改动——18 个前端文件按四档对齐（见「十六」与下表）。
 两者都不在上面这份基线统计口径内。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
@@ -1064,24 +1078,24 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 263 处、83 个文件（含本分支新增，见「十二」～「十六」；口径见文末 `grep`）：
+**Go**：当前共 264 处、83 个文件（含本分支新增，见「十二」～「十六」；口径见文末 `grep`）：
 
 
 | 文件 | 处数 |
 |---|---|
 | `controller/user.go` | 24 |
-| `model/user.go` | 19 |
+| `model/user.go` | 20 |
 | `model/channel_priority_cache_fork_test.go` | 13 |
 | `service/security_verification.go` | 9 |
 | `model/channel_ability_fork.go` | 9 |
 | `relaykit/types/error.go` | 7 |
 | `model/channel_ability_fork_test.go` | 7 |
 | `model/user_last_called_fork_test.go` | 6 |
+| `model/role_migration_fork_test.go` | 6 |
 | `model/department_fork.go` | 6 |
 | `controller/department_fork.go` | 6 |
 | `router/api-router.go` | 5 |
 | `model/usedata.go` | 5 |
-| `model/role_migration_fork_test.go` | 5 |
 | `model/channel.go` | 5 |
 | `model/channel_priority_cache_fork.go` | 5 |
 | `model/channel_cache.go` | 5 |
@@ -1097,7 +1111,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `service/channel_select.go` | 3 |
 | `router/channel-router.go` | 3 |
 | `model/redemption.go` | 3 |
-| `model/main.go` | 3 |
+| `model/main.go` | 2 |
 | `model/ability.go` | 3 |
 | `constant/context_key.go` | 3 |
 | `service/channel.go` | 2 |
@@ -1324,9 +1338,10 @@ docker build \
   （去首尾空格、转小写），与 `keyword`（`id` / `name` 前缀）和 `status` 取交集。
   不是模糊匹配，传前缀、子串或带空格的半截码都查不到；见「定制清单 · 十五」。
 
-调用约定：`grant_root` 只有 root 能调，`revoke_root` 受「至少留一个启用 root」约束；两者都要求
-目标用户存在且状态合法。部门的写操作与改归属都受 `canManageTargetRole` 约束（同级或更高角色的
-账号不可操作）。
+调用约定：`grant_root` 与 `revoke_root` 都**仅系统管理员(1000)可调**——严格越级下 `100` 与
+`1000` 同档互不操作，`100` 两者都调不动；`grant_root` 目标须低于 `100`、`revoke_root` 目标须
+恰为 `100`，两者都要求目标用户存在且状态合法。部门的写操作与改归属都受 `canManageTargetRole`
+约束（同级或更高角色的账号不可操作）。
 
 ## 测试覆盖不到的六点
 
@@ -1358,9 +1373,8 @@ docker build \
 
 | 现象 | 说明 |
 |---|---|
-| root 之间可互相重置密码、互相禁用、互相撤销 root | step-up 只证明「操作者是某个 root」，不区分是哪一个。这是多 root 的固有代价，不是缺陷。全部动作进上游审计。 |
 | `grant_root` 会吊销目标会话 | role 变更走 `UpdateWithTx` 的 `authChanged` 分支，递增 auth version → `Update` 调 `RevokeAllUserSessions`。上游 `promote` 走同一路径，所以升权也会踢下线；目标用户需要重新登录。降权同理，且即时生效（鉴权读实时角色）。 |
-| 渠道测试固定取「第一个 root」当测试用户 | 多 root 下取到哪个不确定，行为可接受。 |
+| 渠道测试无登录态时取内置账号当测试用户 | `resolveChannelTestUserID` 按 `role DESC, id` 稳定取档位最高者（有 `1000` 取 `1000`，否则取 `100`），不再是「不确定取哪一个」；仅在未带用户上下文的手动/定时测试里作记账身份。 |
 | 渠道通知默认发给所有未显式配置的 root | 多 root 后收件人变多，行为可接受。 |
 | 关闭 Redis 的部署写不出部门快照 | 部门名只能从鉴权缓存带下来；`RedisEnabled=false` 时 `GetUserCache` 直接返回 `ToBaseUser()`（否则每个请求都要多查一次字典表），因此 `logs.department` / `quota_data.department` 恒为空。显示名不受影响。生产多节点部署必须开 Redis。 |
 | 已存在的 ClickHouse 日志库升级后缺快照列 | 见「数据库」→「独立日志库（ClickHouse）不在本部署范围内」：建表语句已补列保证代码自洽，但不做老库自动补列。 |
@@ -1368,7 +1382,7 @@ docker build \
 | `CountEnabledRootUsers` 生产代码里没有调用点 | 守卫走的是加锁路径。该函数留给排查与测试用。 |
 | 新建用户的默认侧边栏配置不含 admin 区，事后 `grant_root` 不重算 | 只影响上游自带控制台；本 fork 的 `web/` 改动只涉及 i18n、类型联合与角色四档展示对齐，未动侧边栏生成逻辑（`use-sidebar-view.ts` 的 `role >= item.requiredRole` 本就兼容 `1000`）。 |
 | 模型标签筛是子串匹配、且 PG 上区分大小写 | `tag=视觉` 会连 `视觉理解` 一起筛出来；`tag=%` 等价于「`tags` 非空」（`%`/`_` 未转义）。改成逗号边界匹配又要处理库里 `a, b` 这类带空格的写入，代价大于收益；候选下拉（`GET /api/models/tags`）给的是精确标签，点选不会误中，手打才会。 |
-| 极端情况下仍可能被人工操作清空 root（手工 SQL、迁移脚本） | 事故兜底：把可信账号 `UPDATE users SET role=100, status=1`，或删除 setups 记录后重启走初始化。**仅事故时人工执行，不可当控制手段。** |
+| 极端情况下仍可能被人工操作清空系统管理员（手工 SQL、迁移脚本） | 事故兜底：把可信账号 `UPDATE users SET role=1000, status=1`，或删除 setups 记录后重启走初始化。**仅事故时人工执行，不可当控制手段。** |
 
 ## 许可证与合规
 
