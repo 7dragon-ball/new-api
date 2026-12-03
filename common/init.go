@@ -152,6 +152,21 @@ func initUserSessionSettings() {
 	UserSessionIssuanceWindowSeconds = int64(positiveUserSessionEnv("USER_SESSION_ISSUANCE_WINDOW_SECONDS", DefaultUserSessionIssuanceWindowSeconds))
 	UserSessionRevokedRetentionDays = positiveUserSessionEnv("USER_SESSION_REVOKED_RETENTION_DAYS", DefaultUserSessionRevokedRetentionDays)
 	UserSessionHourlyAlertThreshold = positiveUserSessionEnv("USER_SESSION_HOURLY_ALERT_THRESHOLD", DefaultUserSessionHourlyAlertThreshold)
+	// [FORK] dashboard access_token 有效期（分钟）可由环境变量配置，默认 15，可设 120。
+	AccessTokenTTLMinutes = positiveUserSessionEnv("ACCESS_TOKEN_TTL_MINUTES", DefaultAccessTokenTTLMinutes)
+
+	// [FORK] 上限保护：过大的正值会在 time.Duration 乘法中溢出为负有效期，使新签发的
+	// access_token 的 exp 落在过去、登录后立即 401。超过业务上限（7 天）回退默认值。
+	const maxAccessTokenTTLMinutes = 7 * 24 * 60
+	if AccessTokenTTLMinutes > maxAccessTokenTTLMinutes {
+		SysError(LogText(
+			"ACCESS_TOKEN_TTL_MINUTES=%d exceeds the maximum of %d minutes, using default value: %d",
+			AccessTokenTTLMinutes,
+			maxAccessTokenTTLMinutes,
+			DefaultAccessTokenTTLMinutes,
+		))
+		AccessTokenTTLMinutes = DefaultAccessTokenTTLMinutes
+	}
 
 	const secondsPerDay = 24 * 60 * 60
 	if int64(UserSessionRevokedRetentionDays) > math.MaxInt64/secondsPerDay {

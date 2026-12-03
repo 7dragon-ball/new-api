@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	AccessTokenTTL        = 15 * time.Minute
 	SecurityProofTTL      = time.Minute
 	LoginSessionTTL       = 30 * 24 * time.Hour
 	RefreshReplayWindow   = 30 * time.Second
@@ -62,7 +61,8 @@ func IssueAccessToken(identity AuthIdentity) (string, int64, error) {
 		return "", 0, ErrAuthTokenInvalid
 	}
 	now := time.Now()
-	expiresAt := now.Add(AccessTokenTTL)
+	// [FORK] 上游硬编码 15 分钟;改为环境变量 ACCESS_TOKEN_TTL_MINUTES 可配(默认 15,可设 120)。
+	expiresAt := now.Add(time.Duration(common.AccessTokenTTLMinutes) * time.Minute)
 	claims := authClaims{
 		TokenUse:        accessTokenUse,
 		SessionID:       identity.SessionID,
