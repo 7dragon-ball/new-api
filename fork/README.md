@@ -1251,14 +1251,14 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 289 处、89 个文件（含本分支新增，见「十二」～「十八」；口径见文末 `grep`）：
+**Go**：当前共 293 处、89 个文件（含本分支新增，见「十二」～「十八」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
 | `controller/user.go` | 24 |
 | `model/user.go` | 20 |
 | `model/channel_priority_cache_fork_test.go` | 13 |
-| `model/role_migration_fork_test.go` | 12 |
+| `model/role_migration_fork_test.go` | 15 |
 | `service/security_verification.go` | 9 |
 | `model/channel_ability_fork.go` | 9 |
 | `relaykit/types/error.go` | 7 |
@@ -1303,6 +1303,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `middleware/access_token_routes.go` | 2 |
 | `controller/user_unified_update_fork_test.go` | 2 |
 | `controller/setup.go` | 2 |
+| `controller/setup_fork_test.go` | 2 |
 | `controller/relay.go` | 2 |
 | `controller/model_tag_fork_test.go` | 2 |
 | `controller/channel.go` | 2 |
@@ -1311,7 +1312,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/channel_ability_fork_test.go` | 2 |
 | `controller/audit.go` | 2 |
 | `common/constants.go` | 2 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/setup_fork_test.go`、`controller/user_batch_password_reset_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .
