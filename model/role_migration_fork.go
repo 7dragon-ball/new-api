@@ -37,25 +37,40 @@ func MigrateLegacyRootRole() error {
 	// role=100 账号。存量库可能已有多个 100（旧版允许多 root），按 id 升序取到的是首装时
 	// 创建的那个。
 	//
+	// 两条查询都限定 status=启用：升级一个被禁用的账号会让系统里唯一的 1000 处于禁用态，
+	// 而越级规则 canManageTargetRole(myRole,1000)=myRole>1000 恒为 false，任何角色（含另一个
+	// 1000）都无法再通过 API 把它启用，只能手工 SQL。宁可挑不出候选、告警指向人工升级，
+	// 也不静默升级一个禁用账号。
+	//
 	// 这里必须把 role=100 写进第一条查询：若存在同名 'root' 但角色不是 100 的账号（内置账号
 	// 被改过名、或普通用户占了 'root'），不能就此放弃——仍要回退到 role=100 的账号，否则
 	// 迁移会静默失败、系统中永远没有 1000。
 	var root User
-	err := DB.Where("username = ? AND role = ?", "root", common.RoleRootUser).Order("id").First(&root).Error
+	err := DB.Where("username = ? AND role = ? AND status = ?", "root", common.RoleRootUser, common.UserStatusEnabled).Order("id").First(&root).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		err = DB.Where("role = ?", common.RoleRootUser).Order("id").First(&root).Error
+		err = DB.Where("role = ? AND status = ?", common.RoleRootUser, common.UserStatusEnabled).Order("id").First(&root).Error
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		// [FORK] 库中既无 username='root'（且 role=100）、也无任何 role=100 账号可升级。
-		// 空库（无任何用户）属正常初装，静默 no-op；但若已有用户却挑不出内置账号，说明
-		// 1000 与 100 都已缺失、迁移无法自动完成（1000 是唯一内置档、无人可创建），
+		// [FORK] 库中挑不出「启用」的内置账号可升级：既无 username='root'（且 role=100 且启用）、
+		// 也无任何启用中的 role=100。空库（无任何用户）属正常初装，静默 no-op；但若已有用户，
+		// 说明 1000 与启用态 100 都已缺失（1000 是唯一内置档、无人可创建），迁移无法自动完成，
 		// 告警并指向人工处理入口，避免静默失败。仅 master 节点会跑到这里。
 		var total int64
 		if countErr := DB.Model(&User{}).Count(&total).Error; countErr != nil {
 			return countErr
 		}
 		if total > 0 {
-			common.SysLog(common.LogText("role migration: no system admin (1000) and no upgradable role=100 user among %d existing users, cannot auto-upgrade; see fork/README.md 「十六」 for a manual upgrade", total))
+			// 细分「有 role=100 但全部禁用」这种更易被误判为无关的情形：明确告警不能靠迁移
+			// 自动挑一个禁用账号升级，需人工干预。
+			var disabledLegacyRoots int64
+			if countErr := DB.Model(&User{}).Where("role = ? AND status <> ?", common.RoleRootUser, common.UserStatusEnabled).Count(&disabledLegacyRoots).Error; countErr != nil {
+				return countErr
+			}
+			if disabledLegacyRoots > 0 {
+				common.SysLog(common.LogText("role migration: %d disabled role=100 user(s) exist and no enabled legacy root is upgradable; refusing to promote a disabled account, see fork/README.md 「十六」 for a manual upgrade", disabledLegacyRoots))
+			} else {
+				common.SysLog(common.LogText("role migration: no system admin (1000) and no upgradable role=100 user among %d existing users, cannot auto-upgrade; see fork/README.md 「十六」 for a manual upgrade", total))
+			}
 		}
 		return nil
 	}

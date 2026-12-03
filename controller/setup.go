@@ -50,16 +50,22 @@ func PostSetup(c *gin.Context) {
 		return
 	}
 
-	// [FORK] 兜底守卫：库中已有用户就拒绝初始化。防止「初始化探测误判」时（如角色迁移
-	// 未产出 1000、或 100/1000 都被改过）constant.Setup 被置 false 重新开放本接口，
-	// 未登录者据此新建管理员。全新库 0 用户，正常首装不受影响。
+	// [FORK] 兜底守卫：库中已有「管理员及以上」用户就拒绝初始化。防止「初始化探测误判」时
+	// （如角色迁移未产出 1000、或 100/1000 都被改过）constant.Setup 被置 false 重新开放本
+	// 接口，未登录者据此新建管理员。
+	//
+	// 只统计 role >= RoleAdminUser，不能把普通成员(role=1)也算「已初始化」：首装窗口期
+	// （constant.Setup 仍为 false）匿名注册默认开启，若普通成员也算数，一次抢注就会让本守卫
+	// 永久拒绝 PostSetup，而 CheckSetup 因 RootUserExists()（只认 role>=100）仍判未初始化 →
+	// 部署既初始化不了、也注册不出管理员，只能清库。普通成员不构成「已初始化」的证据；
+	// 存量生产库必含管理员及以上账号，守卫照旧生效。软删除行由 GORM 默认 scope 排除。
 	if model.DB.Migrator().HasTable(&model.User{}) {
-		var existingUserCount int64
-		if err := model.DB.Model(&model.User{}).Count(&existingUserCount).Error; err != nil {
+		var existingAdminCount int64
+		if err := model.DB.Model(&model.User{}).Where("role >= ?", common.RoleAdminUser).Count(&existingAdminCount).Error; err != nil {
 			common.ApiErrorT(c, "System error: {{error}}", map[string]any{"error": err.Error()})
 			return
 		}
-		if existingUserCount > 0 {
+		if existingAdminCount > 0 {
 			common.ApiErrorT(c, "The system is already initialized")
 			return
 		}

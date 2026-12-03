@@ -7,8 +7,11 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func resetUsersForRoleMigration(t *testing.T) {
@@ -207,6 +210,41 @@ func TestMigrateLegacyRootRoleFallsBackWhenRootUsernameHasOtherRole(t *testing.T
 	assert.Equal(t, common.RoleSystemUser, afterBuiltin.Role)
 }
 
+// [FORK] R2 回归：库中只有被禁用的 role=100（无「启用」的内置账号可升级）时，不得静默把它升成
+// 1000。否则系统里唯一的 1000 处于禁用态，而越级规则 canManageTargetRole(myRole,1000)=myRole>1000
+// 恒为 false，任何角色都无法再通过 API 启用它，只能手工 SQL。应保持 role/status 不变并 no-op。
+func TestMigrateLegacyRootRoleSkipsDisabledLegacyRoot(t *testing.T) {
+	resetUsersForRoleMigration(t)
+	disabled := createRoleMigrationUser(t, "root", common.RoleRootUser)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", disabled.Id).Update("status", common.UserStatusDisabled).Error)
+
+	require.NoError(t, MigrateLegacyRootRole())
+
+	var after User
+	require.NoError(t, DB.First(&after, disabled.Id).Error)
+	assert.Equal(t, common.RoleRootUser, after.Role)
+	assert.Equal(t, common.UserStatusDisabled, after.Status)
+}
+
+// [FORK] R2 回归：同时存在启用与禁用的 role=100 时，升级「启用」的那个，不动禁用账号。
+func TestMigrateLegacyRootRolePrefersEnabledLegacyRoot(t *testing.T) {
+	resetUsersForRoleMigration(t)
+	disabled := createRoleMigrationUser(t, "root", common.RoleRootUser)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", disabled.Id).Update("status", common.UserStatusDisabled).Error)
+	enabled := createRoleMigrationUser(t, "renamed-admin", common.RoleRootUser)
+
+	require.NoError(t, MigrateLegacyRootRole())
+
+	var afterEnabled User
+	require.NoError(t, DB.First(&afterEnabled, enabled.Id).Error)
+	assert.Equal(t, common.RoleSystemUser, afterEnabled.Role)
+
+	var afterDisabled User
+	require.NoError(t, DB.First(&afterDisabled, disabled.Id).Error)
+	assert.Equal(t, common.RoleRootUser, afterDisabled.Role)
+	assert.Equal(t, common.UserStatusDisabled, afterDisabled.Status)
+}
+
 // [FORK] 初始化探测认 `>= 100`：旧内置 100 与新的 1000 都算「已初始化」，
 // 只有普通档位（10 及以下）或空库才算未初始化。
 func TestRootUserExistsAcceptsLegacyAndSystemAdminRole(t *testing.T) {
@@ -291,4 +329,77 @@ func TestMigrateLegacyRootRoleFallbackSkipsNonRootSmallestID(t *testing.T) {
 	var regular User
 	require.NoError(t, DB.Where("username = ?", "regular-user").First(&regular).Error)
 	assert.Equal(t, common.RoleCommonUser, regular.Role)
+}
+
+// [FORK] R1/R2 跨库验证：R1 守卫用的 `role >= RoleAdminUser` 计数、R2 迁移的两条候选查询（限定
+// `status=启用`）都必须在 SQLite 与 PostgreSQL 上行为一致——普通成员不计入守卫、禁用账号不被
+// 升级、启用与禁用并存时只升级启用账号。DSN 未配置的库按仓库约定跳过（同 auth_cache_integrity_test.go）。
+//
+// 不含 MySQL：`User.Phone`（`*string` + `uniqueIndex:uk_users_phone`）在 MySQL 上映射为 TEXT，
+// AutoMigrate 建唯一索引时报 1170（BLOB/TEXT column 'phone' used in key specification），
+// 与本改动无关；仓库既有 `TestAuthCacheIntegrityDatabaseMatrix` 的 MySQL 分支同样失败。
+func TestRoleFixDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "postgres":
+				dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			previousDB, previousType := DB, common.MainDatabaseType()
+			DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				DB = previousDB
+				common.SetMainDatabaseType(previousType)
+				initCol()
+				assert.NoError(t, sqlDB.Close())
+			})
+			require.NoError(t, db.AutoMigrate(&User{}))
+			require.NoError(t, DB.Exec("DELETE FROM users").Error)
+
+			// R1 守卫：计数只认管理员及以上，普通成员不计入。
+			createRoleMigrationUser(t, "member", common.RoleCommonUser)
+			createRoleMigrationUser(t, "admin", common.RoleAdminUser)
+			var adminCount int64
+			require.NoError(t, DB.Model(&User{}).Where("role >= ?", common.RoleAdminUser).Count(&adminCount).Error)
+			assert.EqualValues(t, 1, adminCount)
+
+			// R2：仅存在禁用的 role=100 → 不升级。
+			require.NoError(t, DB.Exec("DELETE FROM users").Error)
+			disabledOnly := createRoleMigrationUser(t, "root", common.RoleRootUser)
+			require.NoError(t, DB.Model(&User{}).Where("id = ?", disabledOnly.Id).Update("status", common.UserStatusDisabled).Error)
+			require.NoError(t, MigrateLegacyRootRole())
+			var disabledOnlyAfter User
+			require.NoError(t, DB.Where("id = ?", disabledOnly.Id).First(&disabledOnlyAfter).Error)
+			assert.Equal(t, common.RoleRootUser, disabledOnlyAfter.Role)
+			assert.Equal(t, common.UserStatusDisabled, disabledOnlyAfter.Status)
+
+			// R2：启用 + 禁用并存 → 只升级启用账号，不动禁用账号。
+			require.NoError(t, DB.Exec("DELETE FROM users").Error)
+			disabled := createRoleMigrationUser(t, "root", common.RoleRootUser)
+			require.NoError(t, DB.Model(&User{}).Where("id = ?", disabled.Id).Update("status", common.UserStatusDisabled).Error)
+			enabled := createRoleMigrationUser(t, "renamed-admin", common.RoleRootUser)
+			require.NoError(t, MigrateLegacyRootRole())
+			var enabledAfter User
+			require.NoError(t, DB.Where("id = ?", enabled.Id).First(&enabledAfter).Error)
+			assert.Equal(t, common.RoleSystemUser, enabledAfter.Role)
+			var disabledAfter User
+			require.NoError(t, DB.Where("id = ?", disabled.Id).First(&disabledAfter).Error)
+			assert.Equal(t, common.RoleRootUser, disabledAfter.Role)
+			assert.Equal(t, common.UserStatusDisabled, disabledAfter.Status)
+		})
+	}
 }
