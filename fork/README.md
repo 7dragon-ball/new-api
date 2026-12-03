@@ -1131,8 +1131,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 
 ## 改了哪些文件
 
-共 171 个文件（110 个上游文件被改、61 个新增；不含 `fork/` 目录与 `.github/`）。
-后端 `.go` / `.sql` 部分 +12879/−492，`web/` 部分 +254/−33（i18n、类型联合、角色四档与亲和编辑器选项）。
+共 173 个文件（112 个上游文件被改、61 个新增；不含 `fork/` 目录与 `.github/`）。
+后端 `.go` / `.sql` 部分 +13002/−459，`web/` 部分 +263/−33（i18n、类型联合、角色四档与亲和编辑器选项）。
 （定稿修复把分支新增的 `service/relay_error_fallback.go` 并回 `service/relay_error.go` 并删除，
 故新增数比本分支初版少 1。）
 （「十四」增量触及 root `main.go`、`middleware/distributor.go`、`service/channel_select.go`、
@@ -1153,8 +1153,9 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 `common/access_token_ttl_fork_test.go`、`service/access_token_ttl_fork_test.go`；已计入本统计。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
+> 行数口径：后端 `git diff --numstat 6ef123cd5..HEAD -- '*.go' '*.sql'`，前端 `git diff --numstat 6ef123cd5..HEAD -- 'web/'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，
-> 那不是定制，不计入上面的文件数。108 个被改文件里有 29 个是 `web/`、7 个不是功能
+> 那不是定制，不计入上面的文件数。112 个被改文件里有 29 个是 `web/`、7 个不是功能
 > 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`、`relaykit/go.mod` / `relaykit/go.sum`（依赖）、`Dockerfile`（基础镜像安全升级，见「十八」）。
 
 **上游文件（merge 时唯一可能冲突的地方）**
