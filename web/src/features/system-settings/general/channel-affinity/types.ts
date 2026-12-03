@@ -17,7 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 export interface KeySource {
-  type: 'context_int' | 'context_string' | 'request_header' | 'gjson'
+  type:
+    | 'context_int'
+    | 'context_string'
+    | 'request_header'
+    | 'gjson'
+    | 'gjson_hash'
   key?: string
   path?: string
 }
@@ -32,6 +37,7 @@ export interface AffinityRule {
   path_regex: string[]
   user_agent_include?: string[]
   key_sources: KeySource[]
+  scope_source?: KeySource
   value_regex?: string
   ttl_seconds: number
   skip_retry_on_failure: boolean

@@ -924,6 +924,141 @@ UPDATE users SET role = 1000 WHERE id = 1 AND role = 100;
 
 改完重启 master 节点即可，迁移会因为已存在 `1000` 而跳过。同一句话也适用于「误把唯一
 `1000` 降成了 `100`、又没有任何 `100` 账号可供自动升级」的场景。
+### 十七、渠道亲和的会话保持：gjson_hash 与 scope_source（`feat/affinity-prefix-hash`）
+
+**上游行为**：渠道亲和（`service/channel_affinity.go`）的 `key_sources` 只有四种取值方式
+（`context_int` / `context_string` / `request_header` / `gjson`），建键段 `buildChannelAffinityCacheKeySuffix`
+只拼「规则名:模型:分组:取值」四段，**键里没有用户维度**。
+
+**问题**（两个独立缺口）：
+
+1. **命中率**：多数 agent 客户端（openCode、gemini-cli、国产 IDE 等）不向我们发任何会话头，
+   `gjson` 又只能取原文，没有可取、又稳定、又短的会话标识 → 这些客户端全部落空，亲和不起作用。
+2. **跨用户串**：`gjson_hash` 只看内容，两个用户发完全相同的 body 会派生同一个键 → 绑到同一条渠道；
+   而 `usingGroup` 是套餐组，同组共享，起不到隔离作用。
+
+**做法**（代码只提供能力，规则由 `token-master/migrations/gateway/*_channel_affinity_rules.sql` 写库）：
+
+- **`gjson_hash` 取值方式**（`service/channel_affinity_hash_fork.go`）：从请求体 `messages` 取「首条
+  system + 首条 user」的稳定签名，`SHA1(system + "\x00" + user)` 前 16 hex。追加历史不变、同一 agent
+  的不同对话不同、多模态图片 URL 变化不漂移（**带 `text` 字段的片段入正文**——`text` / `input_text` /
+  `output_text` 类型名不同但都是正文字；其余非文本 part 只入 `[type]` 占位）。**不取 `user` /
+  `metadata.user_id`**：那是用户级粒度，会把该用户的并行对话钉到同一条渠道。
+  `key_sources[].path` 指消息数组路径，留空即 `messages`；Responses 风格可配 `input`（元素同为
+  `{role, content}`）。Claude `/v1/messages` 的顶层 `system` 不在 messages 里，不参与签名。
+  内存上只投影 `role` 列再按索引取命中的那条 content，不把整个 messages 数组解成结构体；
+  数组里出现畸形元素（缺 `role` / `null` / 非对象）时投影会缩短、索引对不上，这种请求退回整段
+  解码，派生结果与旧实现一致。探测次数封顶 `affinitySignatureMaxProbe`（64）：每次探测都要扫一遍
+  body，前面一串空 content 时不做上限会退化成 O(N²)，超限就放弃派生（退回无亲和；即便只差一侧
+  签名——例如命中了 system、后面的 user 一直为空——也不拿半截签名建键，那会把同一 system 下的
+  不同对话绑到同一条渠道）。
+- **`scope_source` 作用域段**（`ChannelAffinityRule` 新字段 + 建键多一段）：把服务端认证得出的一个维度
+  拼在 `affinityValue` 之前。用 `context_int` + `"id"`（= `user_id`）；**不用 `token_id`**——密钥只能删建
+  不能改（重建即换 id、亲和全断），且 playground 的临时 Token 没有 `Id`（恒 0 → `context_int` 返回空串）。
+  `scope_source` 为空时整段省略，键与旧版**逐字节一致**，老绑定不失效；非空时写成 `<len>:<value>`
+  （长度前缀），避免 scope 自身含 `:` 时与取值段拼出同一个键。
+  **只接受 `context_int` / `context_string`**：作用域必须是客户端不可伪造的，配成 `request_header` /
+  `gjson` 这类可伪造来源、或运行时取不到值（如某条链路没有认证上下文），**整条规则被跳过**而不是
+  退回无作用域——那等于把该规则要防的跨用户串放回来。跳过会记进 request_policy 事件
+  （`scope_source_not_server_side` / `scope_value_missing`），不刷全局日志。
+  **只有按内容派生键的规则才需要它**（当前只有 `prefix hash fallback`）；codex / claude / known agents
+  的键本含客户端/用户维度，不加 scope（`claude` 的 `metadata.user_id` 已是用户级，再加用户级 scope 冗余）。
+  后台可视化编辑器可编辑 `gjson_hash`（含 path），`scope_source` 目前只做类型透传、不在表单里露出。
+
+**为什么不把规则写进 `channelAffinitySetting.Rules` 代码默认值**：规则是运营配置，会随新接入的 agent 变，
+不该跟发版绑定；且 `rules` 在库里是整体替换语义，一旦写过库代码默认值就永久失效，两套来源只会打架。
+规则一律走 goose 迁移（`migrations/gateway/`，随 `migrate-gateway` 部署、热生效、`goose down` 可回滚）。
+
+**改动**：`service/channel_affinity.go`（`gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、
+建键加 `scopeValue` 参与长度前缀、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则，
+5 处 `[FORK]`）、
+`setting/operation_setting/channel_affinity_setting.go`（`Type` 注释补 `gjson_hash`、`ChannelAffinityRule`
+加 `ScopeSource`，2 处 `[FORK]`）；新增 `service/channel_affinity_hash_fork.go`（取值实现）与
+`service/channel_affinity_hash_fork_test.go`（`gjson_hash` + `scope_source` 语义、自定义 path）；
+`service/channel_affinity_template_test.go` 补 scope 端到端用例（不同 user 不命中同渠道、取不到
+作用域时不退回无作用域键）；前端 `web/src/features/system-settings/general/channel-affinity/`
+（`KeySource.type` 联合与编辑器选项补 `gjson_hash`，`AffinityRule.scope_source` 类型透传）。
+
+**部署顺序**：必须「先换含 `gjson_hash` 的镜像 → 再跑 `migrate-gateway`」。旧镜像把 `gjson_hash` /
+`scope_source` 当未知类型/字段静默跳过，规则不报错但不生效。
+
+**两个行为变化**（都不涉及历史数据；仅影响“规则是否生效”与“本轮是否命中缓存”）：
+
+- `scope_source.type` 只接受 `context_int` / `context_string`；配错或运行时取不到值，整条规则跳过
+  （记 `scope_source_not_server_side` / `scope_value_missing` 事件），不退回无作用域。
+- 带 scope 的键多了长度前缀 `<len>:<scope>`，旧键自然过期，不影响正确性；不带 scope 的键不变。
+
+### 十八、依赖与基础镜像安全修复（CVE）
+
+交付方 token-master 在 `quay.io/levydotvip/new-api` 交付前做 SBOM/漏洞扫描（trivy，基于 debian 12 /
+bookworm），扫出 CRITICAL / HIGH，分 Go 依赖与 Debian 系统包两类。目标：可修项清零。
+
+**A. Go 依赖（root 模块 `go.mod` / `go.sum`）**——`go get` 后 `go mod tidy && go build ./...` 通过。
+
+| 模块 | 修复前 | 修复后 | 对应 CVE（OSV 修复版本） |
+|---|---|---|---|
+| `golang.org/x/net` | v0.55.0 | v0.62.0 | CVE-2026-39821（0.57.0）、46600（0.56.0）、78669（0.60.0）、78661 / 97045（0.62.0）等 |
+| `golang.org/x/crypto` | v0.52.0 | v0.58.0 | CVE-2026-56854（0.55.0）、56855 / 78662（0.56.0） |
+| `golang.org/x/text` | v0.37.0 | v0.43.0 | CVE-2026-56852（0.39.0）、56851（0.41.0） |
+| `golang.org/x/image` | v0.41.0 | v0.45.0 | CVE-2026-46603（0.45.0） |
+
+另连带抬升 `golang.org/x/sync` v0.20.0→v0.24.0、`golang.org/x/sys` v0.45.0→v0.49.0（MVS 自动）。
+
+> **与请求的差异（已核对 OSV / govulncheck）**：请求给的 `golang.org/x/crypto@v0.55.0` 与
+> `golang.org/x/text@v0.41.0` 无法一命令落地——`golang.org/x/net@v0.62.0` 的 go.mod 要求
+> `x/crypto ≥ v0.58.0`、`x/text ≥ v0.43.0`，故按 MVS 取上界（三者互不冲突，且均 ≥ 各 CVE 修复版本）。
+> `relaykit` 的 `x/text` 同样已从 v0.35.0 抬到 v0.41.0——这是该模块 `go 1.25.1` 下可用的最高修复版
+> （v0.42.0 起自身要求 `go 1.26.0`，抬它会把 relaykit 的最低 Go 版本一并抬上去）。root 模块 MVS 后
+> 二进制里的 x/text 为 v0.43.0；relaykit 作为独立模块解析依赖图时不再落到 v0.35.0。
+
+**B. Debian 基础镜像 deb 包**——`Dockerfile` 基础镜像层加 `apt-get -y upgrade`（`# [FORK]` 注释），
+从 bookworm 仓库拉安全补丁；本地 `docker build` + `dpkg-query` 已确认到达目标版本：
+
+libgnutls30 `3.7.9-2+deb12u7`、perl-base `5.36.0-7+deb12u4`、libpcre2-8-0 `10.42-1+deb12u2`、
+libpam* `1.5.2-6+deb12u3`、apt / libapt-pkg6.0 `2.6.2`、libcap2 `1:2.66-4+deb12u3+b1`、
+libzstd1 `1.5.4+dfsg2-5+deb12u1`。
+
+**未修（Debian 尚无补丁，交付方按 not_affected 评估，非阻塞）**：util-linux 系列、gzip、libacl1、
+ncurses / tinfo、libsystemd0 / libudev1、wget、libtcl——`apt-get upgrade` 后版本不变，已核对。
+
+**C. 连带修复（govulncheck 另发现的 3 个「可达」漏洞，经确认后一并修）**：
+`github.com/andybalholm/brotli` v1.2.0→v1.2.7（GO-2026-6888）、
+`github.com/klauspost/compress` v1.18.7→v1.20.2（GO-2026-6865）、
+`github.com/gorilla/websocket` v1.5.3→v1.5.4-0.20240701034025-d67f41855da4（GO-2026-6278，该模块无修复 tag，只能用伪版本）。
+
+**残余（govulncheck：非可达，未处理）**：`go.opentelemetry.io/otel` v1.41.0（CVE-2026-128085 / 128086 / 41178，
+修复 v1.47.0，仅「require / import 但未调用」级别，不在本次 A/B 范围）；
+`golang.org/x/crypto/openpgp` GO-2026-5932（非 CVE，仅弃用告警，无别名，扫描器不计 CVE）。
+
+改动：`go.mod` / `go.sum`（依赖，已在上表登记）、`relaykit/go.mod` / `relaykit/go.sum`
+（`x/text` 抬到 v0.41.0，见 A 节注）、`Dockerfile`（基础镜像层，`# [FORK]` 1 处；
+该标记是 `#` 注释，不计入「标记约定」的 `--include="*.go"` 口径）。
+
+**验证（CR 复核补充）**
+
+- 依赖图自洽：root 与 `relaykit` 各自 `GOWORK=off go mod tidy -diff` 均无输出，即 `go.mod` / `go.sum` 与 tidy 结果完全一致。
+- 构建：root 与 `relaykit` / `tokenkit` 各自 `GOWORK=off go build ./...` 均通过，`relaykit` 独立性未破坏。
+- 测试：`make test`（root 60 个包 `ok` + `relaykit` + `tokenkit`）全绿，`FAIL=0`。
+- A 节判断印证：实测 `golang.org/x/net@v0.62.0` 的 go.mod 要求 `x/crypto ≥ v0.58.0`、`x/sys ≥ v0.49.0`、`x/term v0.47.0`、`x/text ≥ v0.43.0`，故无法按请求钉到 `v0.55.0` / `v0.41.0`。
+- OSV 抽查属实：`GO-2026-6888`（brotli，修 v1.2.7）、`GO-2026-6865`（compress，修 v1.20.2）、`GO-2026-6278`（websocket，修于提交 `d67f4185`）、`CVE-2026-39821`（x/net idna，别名 GO-2026-5026）。
+- C 节跨版本复核（已读 changelog）：`brotli` v1.2.0→v1.2.7 为补丁级；`compress` v1.18.7→v1.20.2 跨两个 minor，仓库内仅 `middleware/gzip.go` 用到 `klauspost/compress/zstd` 的稳定解码 API（`zstd.NewReader` + `WithDecoder*`），无破坏性变更；`websocket` 伪版本能被 `go build` 解析成功即证明该提交存在。
+- `go.sum` 除目标模块外新增的若干 `h1:` 条目（docker / moby / containerd / elastic / ory 等）是 `go mod tidy` 为 goose 依赖图补齐的既有传递哈希，**不含版本变更**，不影响实际编入代码。
+
+**已知取舍**：`Dockerfile` 基础镜像本以 digest 固定（可复现）；B 节的 `apt-get -y upgrade` 在构建当天拉
+bookworm 最新补丁包，因此**构建当天**的镜像会带上当时的最新补丁。
+
+但 CI（`.github/workflows/quay-publish.yml`）用 GHA 层缓存（`cache-from` / `cache-to: type=gha,mode=max`），
+该 apt 层没有参与缓存键的入参（无 `ARG`，也未改基础 digest）。按 BuildKit 语义，指令文本与父层不变时
+该 `RUN` 层会被复用，**同一 digest 在后续 CI 重建不会重新执行 `apt-get upgrade`**——bookworm 之后发布的
+新补丁不会自动进镜像，镜像内容趋于稳定、而非随日期漂移（此前「不同日期构建内容不一致」的表述据此更正）。
+
+- 补丁刷新因此依赖**主动动作**：更新基础镜像 digest，或给该 `RUN` 加 cache-bust（新增 `ARG` 并由 CI 传
+  `--build-arg`），或对该构建阶段用 `--no-cache-filter`。本次选择保留 `apt-get -y upgrade`、不改基础 digest，
+  需要刷新时再更新 digest。
+- B 节列出的目标版本为构建时快照；trivy 证据只是**构建当时**本地镜像的包版本快照，未与出厂镜像 digest
+  绑定，故该扫描结论只对当次构建负责，发布前应以实际构建出的 digest 重新扫描为准。
+
+**勿回退提醒**：`gorilla/websocket` 的伪版本 `v1.5.4-0.20240701034025-d67f41855da4` 形状本身即说明 `v1.5.3` 早于修复提交；OSV 页面把修复版本标为 `v1.5.3` 与实际不符，不可据此回落至 `v1.5.3`。
 
 ## 数据库
 
@@ -958,24 +1093,29 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 
 ## 改了哪些文件
 
-共 127 个文件（74 个上游文件被改、53 个新增；不含 `fork/` 目录与 `.github/`）。
-后端 `.go` / `.sql` 部分 +11189/−379，`web/` 部分 +145/−0（此基线只有 i18n 与类型联合）。
+共 167 个文件（108 个上游文件被改、59 个新增；不含 `fork/` 目录与 `.github/`）。
+后端 `.go` / `.sql` 部分 +12879/−492，`web/` 部分 +254/−33（i18n、类型联合、角色四档与亲和编辑器选项）。
 （定稿修复把分支新增的 `service/relay_error_fallback.go` 并回 `service/relay_error.go` 并删除，
 故新增数比本分支初版少 1。）
 （「十四」增量触及 root `main.go`、`middleware/distributor.go`、`service/channel_select.go`、
 后端 `i18n/`、`router/relay_router_test.go`，并新增两个 `_fork` 文件；已随 `c65564832` 提交，已计入本统计。）
 （「十五」增量另改 `controller/redemption.go`、`model/redemption.go` 与对应测试，并新增
-`controller/redemption_code_fork_test.go`；它不在上面这份基线统计口径内。）
+`controller/redemption_code_fork_test.go`；这些文件同样落在上面的基线统计口径内，已计入。）
 （「十六」增量另改角色 / 权限相关的 19 个后端文件：`common/constants.go`、`model/main.go`、
 `controller/setup.go`、`model/user.go`、`controller/user.go`、
 `controller/user_management_fork.go`、`service/security_verification{,_fork}.go` 等及其测试；
-并首次对 `web/` 做**页面组件级**改动——18 个前端文件按四档对齐（见「十六」与下表）。
-两者都不在上面这份基线统计口径内。）
+并首次对 `web/` 做**页面组件级**改动——18 个前端文件按四档对齐（见「十六」与下表）。已计入本统计。）
+（「十七」增量改 `service/channel_affinity.go`、`setting/operation_setting/channel_affinity_setting.go`、
+`service/channel_affinity_template_test.go` 与 3 个 `web/` 文件，并新增 `service/channel_affinity_hash_fork.go` /
+`service/channel_affinity_hash_fork_test.go`；该增量已先合入 `main`，已计入本统计。）
+（「十八」增量另改 `go.mod` / `go.sum` / `relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`；
+`go.mod` / `go.sum` 本就在统计内，`relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`
+为本次新增的被改文件，已计入本统计。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，
-> 那不是定制，不计入上面的文件数。74 个被改文件里有 9 个是 `web/`、4 个不是功能
-> 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`（依赖）。
+> 那不是定制，不计入上面的文件数。108 个被改文件里有 29 个是 `web/`、7 个不是功能
+> 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`、`relaykit/go.mod` / `relaykit/go.sum`（依赖）、`Dockerfile`（基础镜像安全升级，见「十八」）。
 
 **上游文件（merge 时唯一可能冲突的地方）**
 
@@ -1034,11 +1174,11 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `controller/token_test.go`、`controller/admin_user_verification_test.go`、`relay/responses_websocket_test.go`、`service/task_billing_test.go` | 对应测试：owner 用例、批量重置的 proof 前置断言、白名单断言、指纹断言 | 低 |
 | `web/src/i18n/locales/{en,zh,zh-TW,ja,ru,vi,fr}.json`、`web/src/i18n/static-keys.ts` | 新增错误文案的翻译键（部门、手机号、批量重置、单条优先级、令牌使用方等），`static-keys.ts` 同步白名单；另加 `System Admin` 角色标签键（见「十六」） | 低 |
 | `web/src/features/auth/secure-verification/types.ts` | `SecurityProofScope` / `VerificationOperation` 联合类型加 `admin.user.management` 及 context | 低 |
-| `web/src/lib/roles.ts` | `ROLE` 加 `SYSTEM_ADMIN: 1000` 与标签键（见「十六」）；判断超管改为 `>= ROLE.SUPER_ADMIN` | 低 |
-| `web/src/features/users/constants.ts` | `USER_ROLE` 加 `SYSTEM_ADMIN: 1000` 与徽标项（`getUserRoleOptions` 不变，`1000` 不可指派） | 低 |
-| `web/src/lib/admin-permissions.ts`、`components/profile-dropdown.tsx`、`features/users/components/{data-table-row-actions,users-mutate-drawer}.tsx`、`features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、`features/model-pricing/api.ts`、`features/system-info/hooks/use-node-sync.ts`、`features/system-settings/request-policies/related-policy-link.tsx`、`features/usage-logs/components/usage-logs-provider.tsx` | 超管等值判定 `=== ROLE.SUPER_ADMIN` / `=== USER_ROLE.ROOT` 放宽为 `>=`（`1000` 也认作超管），共 11 处（见「十六」） | 低 |
-| `web/src/routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`、`system-settings/route.tsx` | 路由守卫由 `!== ROLE.SUPER_ADMIN` 改为 `< ROLE.SUPER_ADMIN`（否则 `1000` 被重定向到 `/403`，与侧边栏 `role >= requiredRole` 不一致） | 低 |
 | `web/src/features/usage-logs/audit/lib/audit-details.ts` | `AUDIT_ROLE_NAMES` 加 `1000`，并把 3 处角色 allowlist 由 `[…100]` 扩成 `[…1000]`（见「十六」） | 低 |
+| `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十七」） | 中，逐请求选路热路径 |
+| `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十七」） | 低 |
+| `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十七」） | 低 |
+| `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十八」） | 低，仅基础镜像层 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
@@ -1085,6 +1225,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `model/model_meta_fork_test.go` | `IsModelListed` 目录优先级（exact 优先、disabled、同名多行 tie-break 稳定）与无库时不报错（见「十二」） |
 | `model/model_listing_cache_fork.go` | 目录内存快照：`listed`/`retired` 映射、`InitModelListingCache`、`IsModelRetiredCached` / `IsModelListedCached`（见「十四」） |
 | `model/model_listing_cache_fork_test.go` | 快照重建、与库查询优先级一致、未就绪回退库查询（见「十四」） |
+| `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十七」） |
+| `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十七」） |
 
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
@@ -1100,28 +1242,29 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 271 处、84 个文件（含本分支新增，见「十二」～「十六」；口径见文末 `grep`）：
-
+**Go**：当前共 289 处、89 个文件（含本分支新增，见「十二」～「十八」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
 | `controller/user.go` | 24 |
 | `model/user.go` | 20 |
 | `model/channel_priority_cache_fork_test.go` | 13 |
+| `model/role_migration_fork_test.go` | 12 |
 | `service/security_verification.go` | 9 |
 | `model/channel_ability_fork.go` | 9 |
 | `relaykit/types/error.go` | 7 |
 | `model/channel_ability_fork_test.go` | 7 |
 | `model/user_last_called_fork_test.go` | 6 |
-| `model/role_migration_fork_test.go` | 10 |
 | `model/department_fork.go` | 6 |
 | `controller/department_fork.go` | 6 |
+| `service/channel_affinity.go` | 5 |
 | `router/api-router.go` | 5 |
 | `model/usedata.go` | 5 |
 | `model/channel.go` | 5 |
 | `model/channel_priority_cache_fork.go` | 5 |
 | `model/channel_cache.go` | 5 |
 | `controller/channel-test.go` | 5 |
+| `model/role_migration_fork.go` | 4 |
 | `model/model_meta.go` | 4 |
 | `model/log.go` | 4 |
 | `model/channel_priority_fork.go` | 4 |
@@ -1131,24 +1274,26 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `service/security_verification_fork.go` | 3 |
 | `service/relay_error.go` | 3 |
 | `service/channel_select.go` | 3 |
+| `service/channel_affinity_template_test.go` | 3 |
 | `router/channel-router.go` | 3 |
+| `model/user_auth_cache.go` | 3 |
 | `model/redemption.go` | 3 |
-| `model/main.go` | 2 |
 | `model/ability.go` | 3 |
+| `main.go` | 3 |
+| `controller/user_multi_root_fork_test.go` | 3 |
+| `controller/user_management_fork.go` | 3 |
 | `constant/context_key.go` | 3 |
 | `service/channel.go` | 2 |
 | `service/channel_key_fingerprint_fork.go` | 2 |
-| `model/user_auth_cache.go` | 2 |
-| `model/role_migration_fork.go` | 3 |
+| `service/channel_affinity_hash_fork.go` | 2 |
+| `service/channel_affinity_hash_fork_test.go` | 2 |
 | `model/department_fork_test.go` | 2 |
 | `model/channel_priority_fork_test.go` | 2 |
 | `middleware/utils.go` | 2 |
 | `middleware/auth.go` | 2 |
 | `middleware/access_token_routes.go` | 2 |
-| `main.go` | 2 |
 | `controller/user_unified_update_fork_test.go` | 2 |
-| `controller/user_multi_root_fork_test.go` | 3 |
-| `controller/user_management_fork.go` | 2 |
+| `controller/setup.go` | 2 |
 | `controller/relay.go` | 2 |
 | `controller/model_tag_fork_test.go` | 2 |
 | `controller/channel.go` | 2 |
@@ -1156,9 +1301,8 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/channel_priority_fork_test.go` | 2 |
 | `controller/channel_ability_fork_test.go` | 2 |
 | `controller/audit.go` | 2 |
-| `controller/setup.go` | 2 |
 | `common/constants.go` | 2 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/setup_fork_test.go`、`controller/user_batch_password_reset_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go` | 各 1 |
+| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/setup_fork_test.go`、`controller/user_batch_password_reset_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .

@@ -142,11 +142,15 @@ export function SessionRulesTable(props: SessionRulesTableProps) {
                   <TruncatedCell
                     tabIndex={0}
                     tooltipContent={
-                      source.type === 'gjson' ? source.path : source.key
+                      source.type === 'gjson' || source.type === 'gjson_hash'
+                        ? source.path
+                        : source.key
                     }
                   >
                     <code>
-                      {source.type === 'gjson' ? source.path : source.key}
+                      {source.type === 'gjson' || source.type === 'gjson_hash'
+                        ? source.path
+                        : source.key}
                     </code>
                   </TruncatedCell>
                 </div>
