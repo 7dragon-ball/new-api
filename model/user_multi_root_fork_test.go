@@ -19,7 +19,7 @@ func createTestRootUser(t *testing.T, username string, status int) User {
 	user := User{
 		Username:    username,
 		Password:    "unused-password-hash",
-		Role:        common.RoleRootUser,
+		Role:        common.RoleSystemUser,
 		Status:      status,
 		Group:       "default",
 		AuthVersion: 1,
@@ -56,7 +56,7 @@ func TestLockEnabledRootIDsEmitsRowLockAndSkipsDeleted(t *testing.T) {
 
 	var ids []int
 	stmt := lockForUpdate(dummyDB.Model(&User{})).
-		Where("role = ? AND status = ?", common.RoleRootUser, common.UserStatusEnabled).
+		Where("role = ? AND status = ?", common.RoleSystemUser, common.UserStatusEnabled).
 		Order("id").
 		Pluck("id", &ids).Statement
 	// DummyDialector 会用反引号引用标识符，断言前先去掉
@@ -77,7 +77,7 @@ func TestLastEnabledRootUserCannotBeDemoted(t *testing.T) {
 
 	var after User
 	require.NoError(t, DB.First(&after, root.Id).Error)
-	assert.Equal(t, common.RoleRootUser, after.Role)
+	assert.Equal(t, common.RoleSystemUser, after.Role)
 	assert.EqualValues(t, 1, after.AuthVersion)
 }
 
@@ -185,7 +185,7 @@ func TestRootSelfDeleteKeepsUpstreamError(t *testing.T) {
 
 	var after User
 	require.NoError(t, DB.First(&after, root.Id).Error)
-	assert.Equal(t, common.RoleRootUser, after.Role)
+	assert.Equal(t, common.RoleSystemUser, after.Role)
 }
 
 // TestConcurrentRevokeLeavesOneEnabledRoot 需要真实的 Postgres 行锁。

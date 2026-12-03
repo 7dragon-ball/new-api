@@ -88,7 +88,8 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 	}
 
 	var rootUser model.User
-	if err := model.DB.Select("id").Where("role = ?", common.RoleRootUser).First(&rootUser).Error; err != nil {
+	// [FORK] 兼容系统管理员(1000)作为内置账号：优先取档位最高者(role DESC)，同档再按 id 升序稳定取号
+	if err := model.DB.Select("id").Where("role >= ?", common.RoleRootUser).Order("role DESC, id").First(&rootUser).Error; err != nil {
 		return 0, fmt.Errorf("failed to resolve channel test user: %w", err)
 	}
 	if rootUser.Id == 0 {

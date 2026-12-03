@@ -243,6 +243,9 @@ export const STATIC_I18N_KEYS = [
   'Less',
 
   // Roles
+  // [FORK] 新增系统管理员(role=1000)档位标签；getRoleLabel 走动态 t(getRoleLabelKey())，
+  // 正则扫不到字面量，需在此登记，否则上游提取时会漏掉该键（见 fork/README.md「十六」）。
+  'System Admin',
   'Super Admin',
   'Admin',
   'User',

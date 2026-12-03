@@ -23,6 +23,9 @@ export const ROLE = {
   USER: 1,
   ADMIN: 10,
   SUPER_ADMIN: 100,
+  // [FORK] 内置系统管理员(role=1000)是最高档，高于超级管理员；缺了它会在前端
+  // 回落到 Guest 标签，并丢掉超管专属 UI。判断「是否超管」请用 >= ROLE.SUPER_ADMIN。
+  SYSTEM_ADMIN: 1000,
 } as const
 
 export type RoleValue = (typeof ROLE)[keyof typeof ROLE]
@@ -30,6 +33,8 @@ export type RoleValue = (typeof ROLE)[keyof typeof ROLE]
 const DEFAULT_ROLE = ROLE.GUEST
 
 const ROLE_LABEL_KEYS: Record<RoleValue, string> = {
+  // [FORK] 新增内置系统管理员档位的展示标签。
+  [ROLE.SYSTEM_ADMIN]: 'System Admin',
   [ROLE.SUPER_ADMIN]: 'Super Admin',
   [ROLE.ADMIN]: 'Admin',
   [ROLE.USER]: 'User',

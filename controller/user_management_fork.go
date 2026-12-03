@@ -115,12 +115,16 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 	}
 	roleChanged := hasRole && updatedUser.Role != 0 && updatedUser.Role != originUser.Role
 	if roleChanged {
-		// 只开放普通用户与超级管理员；提为 root 只能由 root 操作。
-		if updatedUser.Role != common.RoleCommonUser && updatedUser.Role != common.RoleRootUser {
+		// [FORK] 四档角色：只允许设置为成员/普通管理员/超级管理员/系统管理员；
+		// 且目标角色必须能被当前操作者管理（1000 能管 100/10/1，100 能管 10/1，10 只能管 1）。
+		// 注：设为 1000 会被下面的 canManageTargetRole 拦下（唯一内置，不可再建）。
+		switch updatedUser.Role {
+		case common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser, common.RoleSystemUser:
+		default:
 			common.ApiErrorT(c, "Invalid parameters")
 			return
 		}
-		if updatedUser.Role == common.RoleRootUser && myRole != common.RoleRootUser {
+		if !canManageTargetRole(myRole, updatedUser.Role) {
 			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 			return
 		}
@@ -275,7 +279,7 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 	if updatedUser.AuthVersion > originUser.AuthVersion {
 		// 撤销 root 与 ManageUser 的 revoke_root 同口径，审计报表按 reason 过滤时不会漏。
 		revokeReason := "admin_user_update"
-		if roleChanged && originUser.Role == common.RoleRootUser && updatedUser.Role == common.RoleCommonUser {
+		if roleChanged && originUser.Role >= common.RoleRootUser && updatedUser.Role == common.RoleCommonUser {
 			revokeReason = "admin_demote"
 		}
 		if _, err := model.RevokeAllUserSessions(updatedUser.Id, revokeReason); err != nil {
@@ -291,10 +295,25 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 		}
 	}
 	if roleChanged {
-		// 与 ManageUser 的 grant_root/revoke_root 同口径，避免按 action 过滤时漏掉这条路径。
-		manageAction := "grant_root"
-		if originUser.Role == common.RoleRootUser {
-			manageAction = "revoke_root"
+		// [FORK] 审计 action 按实际角色迁移取值，与 ManageUser 的
+		// promote/demote/grant_root/revoke_root 同口径，避免成员↔管理员互转被误记成 grant_root。
+		// 1000 已被上面的白名单拦下，不会走到这里。
+		var manageAction string
+		switch updatedUser.Role {
+		case common.RoleRootUser:
+			manageAction = "grant_root"
+		case common.RoleAdminUser:
+			if originUser.Role >= common.RoleRootUser {
+				manageAction = "demote" // 100/1000 → 10 属降级
+			} else {
+				manageAction = "promote"
+			}
+		default: // RoleCommonUser
+			if originUser.Role >= common.RoleRootUser {
+				manageAction = "revoke_root"
+			} else {
+				manageAction = "demote"
+			}
 		}
 		recordManageAuditFor(c, updatedUser.Id, "user.manage", map[string]any{
 			"action":              manageAction,

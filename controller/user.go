@@ -394,8 +394,10 @@ func SearchUsers(c *gin.Context) {
 	return
 }
 
+// [FORK] 四档角色越级规则：数值大管数值小，同级互不可操作。
+// 1000 能管 100/10/1；100 能管 10/1；10 只能管 1；1000 与其他 1000 之间亦互不操作。
 func canManageTargetRole(myRole int, targetRole int) bool {
-	return myRole == common.RoleRootUser || myRole > targetRole
+	return myRole > targetRole
 }
 
 func GetUser(c *gin.Context) {
@@ -544,7 +546,7 @@ func calculateUserPermissions(userRole int) map[string]any {
 	permissions := map[string]any{}
 
 	// 根据用户角色计算权限
-	if userRole == common.RoleRootUser {
+	if userRole >= common.RoleRootUser { // [FORK] 系统管理员(1000)与超级管理员(100)同权
 		// 超级管理员不需要边栏设置功能
 		permissions["sidebar_settings"] = false
 		permissions["sidebar_modules"] = map[string]any{}
@@ -606,7 +608,7 @@ func generateDefaultSidebarConfig(userRole int) string {
 			"user":       true,
 			"setting":    false, // 管理员不能访问系统设置
 		}
-	} else if userRole == common.RoleRootUser {
+	} else if userRole >= common.RoleRootUser { // [FORK] 系统管理员(1000)与超级管理员(100)同权
 		// 超级管理员可以访问所有功能
 		defaultConfig["admin"] = map[string]any{
 			"enabled":    true,
@@ -1037,8 +1039,8 @@ func CreateUser(c *gin.Context) {
 		user.DisplayName = user.Username
 	}
 	myRole := c.GetInt("role")
-	// [FORK] 多 root：root 可以创建同级（root）账号；其他角色仍不得创建同级或更高。
-	if user.Role >= myRole && myRole != common.RoleRootUser {
+	// [FORK] 四档角色：任何人不得创建同级或更高级别账号（含系统管理员 1000 不能再建 1000）。
+	if user.Role >= myRole {
 		common.ApiErrorT(c, "Cannot create users with permission level equal to or higher than yourself")
 		return
 	}
@@ -1128,12 +1130,12 @@ func CreateUser(c *gin.Context) {
 
 func updateAdminPermissionsForUserInTx(c *gin.Context, tx *gorm.DB, userID int, userRole int, permissions map[string]map[string]bool) (bool, error) {
 	if permissions == nil {
-		if userRole < common.RoleAdminUser && c.GetInt("role") == common.RoleRootUser {
+		if userRole < common.RoleAdminUser && c.GetInt("role") >= common.RoleRootUser { // [FORK] 1000 与 100 同权
 			return true, authz.ClearUserAuthorizationInTx(tx, userID)
 		}
 		return false, nil
 	}
-	if c.GetInt("role") != common.RoleRootUser {
+	if c.GetInt("role") < common.RoleRootUser { // [FORK] 1000 与 100 同权
 		return false, fmt.Errorf("only root can update admin permissions")
 	}
 	if userRole < common.RoleAdminUser {
@@ -1212,7 +1214,8 @@ func ManageUser(c *gin.Context) {
 		})
 		return
 	case "promote":
-		if myRole != common.RoleRootUser {
+		// [FORK] 四档角色：提为普通管理员(10)要求能管普通管理员，即 100/1000 可、10 不可。
+		if !canManageTargetRole(myRole, common.RoleAdminUser) {
 			common.ApiErrorT(c, "Regular administrators cannot promote other users to administrator")
 			return
 		}
@@ -1222,7 +1225,7 @@ func ManageUser(c *gin.Context) {
 		}
 		user.Role = common.RoleAdminUser
 	case "demote":
-		if user.Role == common.RoleRootUser {
+		if user.Role >= common.RoleRootUser { // [FORK] 100/1000 均不可经 demote 降级
 			common.ApiErrorT(c, "Cannot demote super administrator user")
 			return
 		}
@@ -1239,15 +1242,13 @@ func ManageUser(c *gin.Context) {
 	//     仍会发这两个 action；
 	//   - 新增 action 是纯增量，回滚只需删这两个 case 与白名单里的两项。
 	case "grant_root":
-		// [FORK] 与 promote 同口径：只有 root 能产出 root。少了这一条，
-		// role=10（上游 promote 造出的普通管理员）可以把自己或任何人提成 root——
-		// canManageTargetRole(10, 1) 为真，且 admin.user.manage 的 proof
-		// （service/security_verification.go 的 state.Role < RoleAdminUser）也放行 10。
-		if myRole != common.RoleRootUser {
+		// [FORK] 四档角色：只有系统管理员(1000)能产出超级管理员(100)。
+		// 100 与 1000 功能同权，但 100 管不了 100/1000，故 100 不能 grant_root。
+		if !canManageTargetRole(myRole, common.RoleRootUser) {
 			common.ApiErrorT(c, "Regular administrators cannot grant super administrator")
 			return
 		}
-		if user.Role == common.RoleRootUser {
+		if user.Role >= common.RoleRootUser { // [FORK] 100/1000 均视为已是超级管理员及以上
 			common.ApiErrorT(c, "This user is already a super administrator")
 			return
 		}

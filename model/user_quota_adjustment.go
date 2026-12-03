@@ -39,7 +39,9 @@ func AdjustUserQuota(userID, operatorRole int, mode string, value int) (*UserQuo
 		if err := lockForUpdate(tx).First(&user, userID).Error; err != nil {
 			return err
 		}
-		if operatorRole != common.RoleRootUser && operatorRole <= user.Role {
+		// [FORK] 四档角色：仅系统管理员(1000)可越级调整额度；100 只能调整严格更低角色，
+		// 因此 100 不能再调整同级 100 或 1000。
+		if operatorRole != common.RoleSystemUser && operatorRole <= user.Role {
 			return ErrUserQuotaPermission
 		}
 		if user.Quota > common.MaxWalletQuota || user.Quota < -common.MaxWalletQuota {

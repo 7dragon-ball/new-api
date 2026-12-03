@@ -70,6 +70,9 @@ export const USER_ROLE = {
   USER: 1,
   ADMIN: 10,
   ROOT: 100,
+  // [FORK] 内置系统管理员(role=1000)是最高档，仅用于展示；系统内置、不可创建/指派，
+  // 因此不进入下面的 getUserRoleOptions。
+  SYSTEM_ADMIN: 1000,
 } as const
 
 export const USER_ROLES = {
@@ -86,6 +89,12 @@ export const USER_ROLES = {
   [USER_ROLE.ROOT]: {
     labelKey: 'Root',
     value: USER_ROLE.ROOT,
+    icon: Shield,
+  },
+  // [FORK] 让 role=1000 的用户列表角色列有徽标，而不是空白。
+  [USER_ROLE.SYSTEM_ADMIN]: {
+    labelKey: 'System Admin',
+    value: USER_ROLE.SYSTEM_ADMIN,
     icon: Shield,
   },
 } as const

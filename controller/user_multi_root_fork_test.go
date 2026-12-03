@@ -17,22 +17,26 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestCreateUserRootCanCreateRoot(t *testing.T) {
-	_, identity, _ := setupAdminUserTest(t)
+func TestCreateUserSystemAdminCanCreateSuperAdmin(t *testing.T) {
+	operator, identity, _ := setupAdminUserTest(t)
+	// [FORK] 四档角色：只有系统管理员(1000)能创建超级管理员(100)。
+	require.NoError(t, model.DB.Model(operator).Update("role", common.RoleSystemUser).Error)
+	require.NoError(t, model.PublishUserAuthCache(operator.Id))
+
 	proof := issueSecurityEnrollmentProof(t, identity,
 		service.VerificationOperation{Scope: service.VerificationScopeAdminUserCreate, Context: []byte(`{"role":100}`)},
 		service.VerificationMethodPassword)
 
 	body := `{"username":"second-root","password":"root-password-1","role":100}`
-	response := adminUserRequest(http.MethodPost, "/api/user/", body, proof, identity, common.RoleRootUser, nil, CreateUser)
+	response := adminUserRequest(http.MethodPost, "/api/user/", body, proof, identity, common.RoleSystemUser, nil, CreateUser)
 
 	var result securityEnrollmentResponse
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
 	assert.True(t, result.Success, "message=%s", result.Message)
 
-	var count int64
-	require.NoError(t, model.DB.Model(&model.User{}).Where("role = ?", common.RoleRootUser).Count(&count).Error)
-	assert.EqualValues(t, 2, count)
+	var created model.User
+	require.NoError(t, model.DB.Where("username = ?", "second-root").First(&created).Error)
+	assert.Equal(t, common.RoleRootUser, created.Role)
 }
 
 func TestCreateUserAdminCannotCreateRoot(t *testing.T) {
@@ -51,7 +55,7 @@ func TestCreateUserAdminCannotCreateRoot(t *testing.T) {
 	assert.Zero(t, count)
 }
 
-// setupMultiRootManageTest 准备 manage 路径的全部前置：一个真实的 root 操作者，
+// setupMultiRootManageTest 准备 manage 路径的全部前置：一个真实的系统管理员(1000)操作者，
 // 以及已初始化的 authz enforcer（demote 分支会调 authz.ReloadPolicy）。
 func setupMultiRootManageTest(t *testing.T) (*gorm.DB, service.AuthIdentity) {
 	t.Helper()
@@ -60,7 +64,7 @@ func setupMultiRootManageTest(t *testing.T) (*gorm.DB, service.AuthIdentity) {
 	common.IsMasterNode = false
 	t.Cleanup(func() { common.IsMasterNode = previousMaster })
 	require.NoError(t, authz.Init(db))
-	operator := createQuotaTestOperator(t, db, common.RoleRootUser)
+	operator := createQuotaTestOperator(t, db, common.RoleSystemUser)
 	require.NoError(t, model.PublishUserAuthCache(operator.Id))
 	bundle, err := service.CreateLoginSession(operator.Id, "password", "127.0.0.1", "multi-root-test")
 	require.NoError(t, err)
@@ -87,7 +91,7 @@ func manageAsOperator(t *testing.T, identity service.AuthIdentity, targetID int,
 	proof := issueSecurityEnrollmentProof(t, identity,
 		service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(context)},
 		service.VerificationMethodPassword)
-	recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":%q}`, targetID, action), identity, proof)
+	recorder := performVerifiedManageUserRequestAs(t, fmt.Sprintf(`{"id":%d,"action":%q}`, targetID, action), identity, proof, common.RoleSystemUser)
 	var result securityEnrollmentResponse
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
 	return result
@@ -101,7 +105,7 @@ func deleteAsOperator(t *testing.T, identity service.AuthIdentity, targetID int)
 	proof := issueSecurityEnrollmentProof(t, identity,
 		service.VerificationOperation{Scope: service.VerificationScopeAdminUserDelete, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, targetID))},
 		service.VerificationMethodPassword)
-	recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"delete"}`, targetID), identity, proof)
+	recorder := performVerifiedManageUserRequestAs(t, fmt.Sprintf(`{"id":%d,"action":"delete"}`, targetID), identity, proof, common.RoleSystemUser)
 	var result securityEnrollmentResponse
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
 	return result
@@ -111,7 +115,7 @@ func TestManageUserGrantRootAndRevokeRoot(t *testing.T) {
 	db, identity := setupMultiRootManageTest(t)
 	target := createManagedCommonUser(t, db, "managed-to-promote")
 
-	// 此刻系统里只有操作者 1 个 root。grant_root 让 target 也变 root（2 个），
+	// 此刻系统里只有操作者 1 个系统管理员(1000)。grant_root 让 target 变超级管理员(100)，
 	// revoke_root 才有空间成功。
 	result := manageAsOperator(t, identity, target.Id, "grant_root")
 	require.True(t, result.Success, "message=%s", result.Message)
@@ -126,51 +130,45 @@ func TestManageUserGrantRootAndRevokeRoot(t *testing.T) {
 	assert.Equal(t, common.RoleCommonUser, after.Role)
 }
 
-func TestManageUserCannotRemoveLastEnabledRoot(t *testing.T) {
+// [FORK] 四档角色：系统管理员(1000)之上无更高角色，任何针对它的 manage/delete
+// 都会在越级检查处被拒；「最后一个 enabled root(1000)」不变量现由模型层直接守护
+// （见 model/user_multi_root_fork_test.go），产品路径已无法触达。
+func TestManageUserCannotOperateOnSystemAdmin(t *testing.T) {
 	db, identity := setupMultiRootManageTest(t)
 	var operator model.User
 	require.NoError(t, db.First(&operator, identity.UserID).Error)
-	require.Equal(t, common.RoleRootUser, operator.Role)
+	require.Equal(t, common.RoleSystemUser, operator.Role)
 
-	result := manageAsOperator(t, identity, operator.Id, "revoke_root")
-	assert.False(t, result.Success)
-	assert.Contains(t, result.Message, "last enabled administrator")
-
-	var after model.User
-	require.NoError(t, db.First(&after, operator.Id).Error)
-	assert.Equal(t, common.RoleRootUser, after.Role)
-}
-
-func TestManageUserCannotDisableOrDeleteLastEnabledRoot(t *testing.T) {
-	db, identity := setupMultiRootManageTest(t)
-	var operator model.User
-	require.NoError(t, db.First(&operator, identity.UserID).Error)
-
-	// disable 在 manage scope 下，守卫应把它拒成 "last enabled administrator"
-	disable := manageAsOperator(t, identity, operator.Id, "disable")
-	assert.False(t, disable.Success)
-	assert.Contains(t, disable.Message, "last enabled administrator")
+	for _, action := range []string{"revoke_root", "disable", "demote"} {
+		result := manageAsOperator(t, identity, operator.Id, action)
+		assert.False(t, result.Success, "action=%s", action)
+		assert.Contains(t, result.Message, "No permission to update users of same or higher permission level", "action=%s", action)
+	}
 
 	// delete 走独立 scope（见 deleteAsOperator 的注释）
 	deleted := deleteAsOperator(t, identity, operator.Id)
 	assert.False(t, deleted.Success)
-	assert.Contains(t, deleted.Message, "last enabled administrator")
+	assert.Contains(t, deleted.Message, "No permission to update users of same or higher permission level")
 
 	var after model.User
 	require.NoError(t, db.First(&after, operator.Id).Error)
-	assert.Equal(t, common.RoleRootUser, after.Role)
+	assert.Equal(t, common.RoleSystemUser, after.Role)
 	assert.Equal(t, common.UserStatusEnabled, after.Status)
 }
 
 func TestManageUserDemoteStillRejectsRoot(t *testing.T) {
 	db, identity := setupMultiRootManageTest(t)
-	var operator model.User
-	require.NoError(t, db.First(&operator, identity.UserID).Error)
+	target := createManagedCommonUser(t, db, "managed-super-admin")
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", target.Id).Update("role", common.RoleRootUser).Error)
 
-	// demote 对 root 的硬拒保持上游语义，多 root 撤销走 revoke_root。
-	result := manageAsOperator(t, identity, operator.Id, "demote")
+	// demote 对超级管理员(100)的硬拒保持上游语义，多 super admin 撤销走 revoke_root。
+	result := manageAsOperator(t, identity, target.Id, "demote")
 	assert.False(t, result.Success)
 	assert.Contains(t, result.Message, "Cannot demote super administrator user")
+
+	var after model.User
+	require.NoError(t, db.First(&after, target.Id).Error)
+	assert.Equal(t, common.RoleRootUser, after.Role)
 }
 
 func TestManageUserGrantRootRequiresProof(t *testing.T) {
@@ -178,7 +176,7 @@ func TestManageUserGrantRootRequiresProof(t *testing.T) {
 	target := createManagedCommonUser(t, db, "managed-no-proof")
 
 	// 只发 body、不带 X-Security-Proof，直接调 handler。
-	recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"grant_root"}`, target.Id), identity, "")
+	recorder := performVerifiedManageUserRequestAs(t, fmt.Sprintf(`{"id":%d,"action":"grant_root"}`, target.Id), identity, "", common.RoleSystemUser)
 	var result securityEnrollmentResponse
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
 	assert.False(t, result.Success)
@@ -187,6 +185,60 @@ func TestManageUserGrantRootRequiresProof(t *testing.T) {
 	var after model.User
 	require.NoError(t, db.First(&after, target.Id).Error)
 	assert.Equal(t, common.RoleCommonUser, after.Role)
+}
+
+// [FORK] 四档角色：超级管理员(100)与系统管理员(1000)功能同权，但 100 管不了 100/1000。
+// 给普通用户 grant_root 时 canManageTargetRole(100,1)=true 会放行到 case，随后被
+// canManageTargetRole(100,100)=false 拦下；对 1000 目标的任何 manage/delete 则在更早
+// 的统一越级检查处被拒。这是「数值大管数值小、同级互不可操作」的边界回归。
+func TestManageUserSuperAdminCannotGrantRootNorOperateSystemAdmin(t *testing.T) {
+	db, _ := setupMultiRootManageTest(t)
+
+	superAdmin := model.User{
+		Username: "legacy-root", Password: "legacy-root-hash", Role: common.RoleRootUser,
+		Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "legacy-root-aff",
+	}
+	require.NoError(t, db.Create(&superAdmin).Error)
+	require.NoError(t, model.PublishUserAuthCache(superAdmin.Id))
+	bundle, err := service.CreateLoginSession(superAdmin.Id, "password", "127.0.0.1", "multi-root-test")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+
+	manageAs := func(tt *testing.T, targetID int, action string) securityEnrollmentResponse {
+		tt.Helper()
+		context := fmt.Sprintf(`{"user_id":%d,"action":%q}`, targetID, action)
+		proof := issueSecurityEnrollmentProof(tt, identity,
+			service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(context)},
+			service.VerificationMethodPassword)
+		recorder := performVerifiedManageUserRequestAs(tt,
+			fmt.Sprintf(`{"id":%d,"action":%q}`, targetID, action), identity, proof, common.RoleRootUser)
+		var result securityEnrollmentResponse
+		require.NoError(tt, common.Unmarshal(recorder.Body.Bytes(), &result))
+		return result
+	}
+
+	// 1) 100 不能把普通用户提成超级管理员(100)。
+	managed := createManagedCommonUser(t, db, "managed-by-super-admin")
+	result := manageAs(t, managed.Id, "grant_root")
+	assert.False(t, result.Success)
+	assert.Contains(t, result.Message, "Regular administrators cannot grant super administrator")
+	var managedAfter model.User
+	require.NoError(t, db.First(&managedAfter, managed.Id).Error)
+	assert.Equal(t, common.RoleCommonUser, managedAfter.Role)
+
+	// 2) 100 不能对系统管理员(1000)做任何管理动作。
+	var systemAdmin model.User
+	require.NoError(t, db.Where("role = ?", common.RoleSystemUser).First(&systemAdmin).Error)
+	for _, action := range []string{"disable", "demote", "revoke_root"} {
+		blocked := manageAs(t, systemAdmin.Id, action)
+		assert.False(t, blocked.Success, "action=%s", action)
+		assert.Contains(t, blocked.Message, "No permission to update users of same or higher permission level", "action=%s", action)
+	}
+	var systemAdminAfter model.User
+	require.NoError(t, db.First(&systemAdminAfter, systemAdmin.Id).Error)
+	assert.Equal(t, common.RoleSystemUser, systemAdminAfter.Role)
+	assert.Equal(t, common.UserStatusEnabled, systemAdminAfter.Status)
 }
 
 // performVerifiedManageUserRequestAs 与上游 performVerifiedManageUserRequest 相同，

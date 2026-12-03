@@ -275,7 +275,7 @@ func generateDefaultSidebarConfigForRole(userRole int) string {
 			"user":       true,
 			"setting":    false, // 管理员不能访问系统设置
 		}
-	} else if userRole == common.RoleRootUser {
+	} else if userRole >= common.RoleRootUser { // [FORK] 超级管理员(100)与系统管理员(1000)同权
 		// 超级管理员可以访问所有功能
 		defaultConfig["admin"] = map[string]any{
 			"enabled":    true,
@@ -832,30 +832,30 @@ func (user *User) Update(updatePassword bool) error {
 	return nil
 }
 
-// [FORK] 多 root：系统必须始终保留至少一个启用的超级管理员。
+// [FORK] 多 root：系统必须始终保留至少一个启用的系统管理员(1000)。
 // 用 common.NewMessage 而不是 errors.New，让文案经 common.ApiError 直接透出，
 // 与上游对用户可见错误的写法一致（见 model/user.go 的 "ID is empty!"）。
 var ErrLastEnabledRootUser = common.NewMessage("Cannot remove the last enabled administrator. Enable or promote another administrator first.")
 
-// [FORK] CountEnabledRootUsers 返回启用且未软删除的 super admin 数量。
+// [FORK] CountEnabledRootUsers 返回启用且未软删除的系统管理员(1000)数量。
 // 仅用于诊断与测试；判定「是否最后一个 root」必须用 ensureEnabledRootSurvivesWithTx，
 // 因为先 COUNT 再写会漏掉并发窗口。
 func CountEnabledRootUsers(tx *gorm.DB) (int64, error) {
 	var count int64
 	err := tx.Model(&User{}).
-		Where("role = ? AND status = ?", common.RoleRootUser, common.UserStatusEnabled).
+		Where("role = ? AND status = ?", common.RoleSystemUser, common.UserStatusEnabled).
 		Count(&count).Error
 	return count, err
 }
 
-// [FORK] lockEnabledRootIDsWithTx 锁定当前全部「启用且未软删除」的 root 行并返回 id（升序）。
+// [FORK] lockEnabledRootIDsWithTx 锁定当前全部「启用且未软删除」的系统管理员(1000)行并返回 id（升序）。
 // 必须锁整组而不是只 COUNT：两个并发请求各自只读计数会同时看到 2 并双双通过；
 // 先按 id 顺序加行锁，第二个事务会阻塞到第一个提交，随后读到 1 并被拒。
 // 按 id 排序是为了让并发事务以相同顺序取锁，避免死锁。
 func lockEnabledRootIDsWithTx(tx *gorm.DB) ([]int, error) {
 	var ids []int
 	err := lockForUpdate(tx.Model(&User{})).
-		Where("role = ? AND status = ?", common.RoleRootUser, common.UserStatusEnabled).
+		Where("role = ? AND status = ?", common.RoleSystemUser, common.UserStatusEnabled).
 		Order("id").
 		Pluck("id", &ids).Error
 	return ids, err
@@ -863,7 +863,7 @@ func lockEnabledRootIDsWithTx(tx *gorm.DB) ([]int, error) {
 
 // [FORK] ensureEnabledRootSurvivesWithTx 校验：把 targetID 的 role 改成 newRole、
 // status 改成 newStatus（removing=true 表示删除该用户）之后，系统里必须仍至少有一个
-// 启用的 root。newRole / newStatus 传 0 表示「本次不改该字段」，与 UpdateWithTx 的
+// 启用的系统管理员(1000)。newRole / newStatus 传 0 表示「本次不改该字段」，与 UpdateWithTx 的
 // 既有语义一致（零值不落库）。调用方必须已处于事务中，且必须在任何写之前调用。
 func ensureEnabledRootSurvivesWithTx(tx *gorm.DB, targetID int, newRole int, newStatus int, removing bool) error {
 	ids, err := lockEnabledRootIDsWithTx(tx)
@@ -881,7 +881,7 @@ func ensureEnabledRootSurvivesWithTx(tx *gorm.DB, targetID int, newRole int, new
 	if !targetIsRoot {
 		return nil
 	}
-	roleAfter := common.RoleRootUser
+	roleAfter := common.RoleSystemUser
 	if newRole != 0 {
 		roleAfter = newRole
 	}
@@ -889,7 +889,7 @@ func ensureEnabledRootSurvivesWithTx(tx *gorm.DB, targetID int, newRole int, new
 	if newStatus != 0 {
 		statusAfter = newStatus
 	}
-	if !removing && roleAfter == common.RoleRootUser && statusAfter == common.UserStatusEnabled {
+	if !removing && roleAfter == common.RoleSystemUser && statusAfter == common.UserStatusEnabled {
 		return nil
 	}
 	if len(ids) > 1 {
@@ -918,11 +918,11 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		(newUser.Role != 0 && current.Role != newUser.Role) ||
 		(newUser.Status != 0 && current.Status != newUser.Status) ||
 		(newUser.Group != "" && current.Group != newUser.Group)
-	// [FORK] 多 root 不变量：只有「目标当前是 root，且这次要把它改成非 root
+	// [FORK] 多 root 不变量：只有「目标当前是系统管理员(1000)，且这次要把它改成非 1000
 	// 或改成禁用」时才需要校验。外层的 current.Role 判断只是廉价预筛，真正的
-	// 判定（目标是否仍是启用中的 root、剩下几个）在加锁后的数据上重做。
-	if current.Role == common.RoleRootUser &&
-		((newUser.Role != 0 && newUser.Role != common.RoleRootUser) ||
+	// 判定（目标是否仍是启用中的系统管理员、剩下几个）在加锁后的数据上重做。
+	if current.Role == common.RoleSystemUser &&
+		((newUser.Role != 0 && newUser.Role != common.RoleSystemUser) ||
 			(newUser.Status != 0 && newUser.Status != common.UserStatusEnabled)) {
 		if err = ensureEnabledRootSurvivesWithTx(tx, user.Id, newUser.Role, newUser.Status, false); err != nil {
 			return err
@@ -1118,12 +1118,15 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 		if err := tx.Model(&User{}).Where("id = ?", user.Id).Select("role", "status").Scan(&current).Error; err != nil {
 			return err
 		}
-		// 自删路径保持上游语义：root 不能通过 DELETE /api/user/self 删除自己。
-		if identity != nil && current.Role == common.RoleRootUser {
+		// 自删路径：内置系统管理员(1000)不能通过 DELETE /api/user/self 删除自己。
+		// [FORK] 这里只挡 1000：模型层保的是「唯一内置 1000」不变量。超级管理员(100)
+		// 的自删由 service/security_verification.go 的 AccountDelete scope（role >= 100 即拒）
+		// 负责，两层分工不同、属刻意设计，不要在此一并改成 >= RoleRootUser。
+		if identity != nil && current.Role == common.RoleSystemUser {
 			return ErrCannotDeleteRootUser
 		}
-		// 管理员删除路径：不能删掉最后一个启用的 root。
-		if current.Role == common.RoleRootUser && current.Status == common.UserStatusEnabled {
+		// 管理员删除路径：不能删掉最后一个启用的系统管理员(1000)。
+		if current.Role == common.RoleSystemUser && current.Status == common.UserStatusEnabled {
 			if err := ensureEnabledRootSurvivesWithTx(tx, user.Id, 0, 0, true); err != nil {
 				return err
 			}
@@ -1696,7 +1699,11 @@ func (user *User) FillUserByLinuxDOId() error {
 
 func RootUserExists() bool {
 	var user User
-	err := DB.Where("role = ?", common.RoleRootUser).First(&user).Error
+	// [FORK] 初始化探测认 `>= 100`：新内置系统管理员(1000)与旧内置超级管理员(100)都算「已初始化」。
+	// 只认 1000 会让「存量库尚无 1000」被 CheckSetup 误判为未初始化，把 constant.Setup 置 false
+	// 从而重新开放 /api/setup（未登录取到该接口即可新建管理员）；认 >= 100 同时覆盖升级途中
+	// 与迁移失败的情形，且不改变上游「有空库即未初始化」的语义。
+	err := DB.Where("role >= ?", common.RoleRootUser).First(&user).Error
 	if err != nil {
 		return false
 	}

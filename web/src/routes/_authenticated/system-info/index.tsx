@@ -26,7 +26,8 @@ export const Route = createFileRoute('/_authenticated/system-info/')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
 
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) {
+    // [FORK] role=1000(内置系统管理员)是超管之上的档位，改判 < 以同时放行 100/1000。
+    if ((auth.user?.role ?? 0) < ROLE.SUPER_ADMIN) {
       throw redirect({
         to: '/403',
       })

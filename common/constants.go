@@ -203,10 +203,13 @@ const (
 	RoleCommonUser = 1
 	RoleAdminUser  = 10
 	RoleRootUser   = 100
+	// [FORK] 四档角色新增：系统管理员(1000)，唯一内置 admin，可管理超级管理员(100)。
+	RoleSystemUser = 1000
 )
 
 func IsValidateRole(role int) bool {
-	return role == RoleGuestUser || role == RoleCommonUser || role == RoleAdminUser || role == RoleRootUser
+	// [FORK] 放行 1000（系统管理员）。
+	return role == RoleGuestUser || role == RoleCommonUser || role == RoleAdminUser || role == RoleRootUser || role == RoleSystemUser
 }
 
 var (

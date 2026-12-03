@@ -399,6 +399,17 @@ func InitResources() error {
 		return err
 	}
 
+	// [FORK] 存量库角色迁移：把内置 admin 从 100 升级为 1000（系统管理员）。
+	// 必须放在 common.InitRedisClient() 之后：迁移会重发 user:{id} 鉴权缓存，写入依赖
+	// common.RDB 已就绪；此前它在 model.InitDB()（Redis 初始化之前）执行，RedisEnabled
+	// 已为 true 而 RDB 仍为 nil，会 nil 解引用 panic。
+	if common.IsMasterNode {
+		if err := model.MigrateLegacyRootRole(); err != nil {
+			common.SysError(common.LogText("upgrade legacy root role: %s", err.Error()))
+			return err
+		}
+	}
+
 	perfmetrics.Init()
 
 	// 启动系统监控

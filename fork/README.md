@@ -150,9 +150,9 @@ ac47e2383  feat(fork): 在 users 表记录真实的最近调用时刻
 任务退款结算。只有第一类算调用。判定方式是看 `request_count`：一次调用必然伴随一次请求数累加，
 退款是相反的减法，充值不动请求数。
 
-> **自带控制台不显示这一列。** 本 fork 对 `web/` 的改动只有 i18n 语言包、`static-keys.ts` 的白名单
-> 与 `secure-verification/types.ts` 的 scope 联合类型（见「改了哪些文件」），没有任何页面组件接线，
-> 所以 `last_called_at` 仍只供自行开发的管理端读取。
+> **自带控制台不显示这一列。** 本 fork 对 `web/` 的改动只有 i18n 语言包、`static-keys.ts` 的白名单、
+> `secure-verification/types.ts` 的 scope 联合类型，以及角色四档展示对齐（见「十六」与「改了哪些文件」），
+> 没有为本 fork 新增的管理字段接线，所以 `last_called_at` 仍只供自行开发的管理端读取。
 
 ### 三、部门归属（`522c044f9`）
 
@@ -781,7 +781,169 @@ GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedempti
 已登记这一条。镜像起来后的人工冒烟：在运营发券页输入列表里的一张完整码应只出一行，
 输入任意未知完整码应出空列表。
 
-### 十六、渠道亲和的会话保持：gjson_hash 与 scope_source（`feat/affinity-prefix-hash`）
+### 十六、角色权限四档（`feat/role-management`）
+
+**上游行为**：三档角色——`role=1`（成员）、`role=10`（普通管理员）、`role=100`（root /
+超级管理员，唯一内置）。多处把「`100` 唯一」写死：root 等值判定用 `== 100`、「最后一个 root」
+不变量保护 `100`、`canManageTargetRole` 写成 `myRole == 100 || myRole > targetRole`、内置
+admin 角色写死 `100`。
+
+**需求**：扩成四档——`1` 成员 / `10` 普通管理员 / `100` 超级管理员（= 原 root，不迁移）/
+`1000` 系统管理员（新增，唯一内置、不可被禁用/删除/编辑）。规则：数值大管数值小；同级互不
+可操作（超管之间、普管之间都管不了）；`1000` 与 `100` 功能权限完全一致，唯一差别是 `1000`
+能管 `100`。
+
+**做法**：
+
+- `common/constants.go` 新增 `RoleSystemUser = 1000` 并纳入 `IsValidateRole`；内置 admin
+  的创建点由 `100` 改 `1000`——实际生效的是首装接口 `controller/setup.go` 的 `PostSetup`。
+  `RootUserExists()`（初始化探测）改判为 `role >= 100`：`1000` 与旧内置 `100` 都算「已初始化」。
+  不能只认 `1000`——存量库在迁移产出 `1000` 之前会被 `model/main.go` 的 `CheckSetup` 判为未初始化，
+  把 `constant.Setup` 置 false，从而重新开放 `/api/setup`（未登录即可调 `PostSetup` 新建管理员）。
+  同因，`PostSetup` 增加「库中已有**管理员及以上**用户即拒绝」的兜底守卫（只统计
+  `role >= RoleAdminUser`，不算普通成员——首装窗口期 `constant.Setup` 仍为 `false` 时匿名注册
+  默认开启，若把普通成员也算「已初始化」，一次抢注就会让守卫永久拒绝 `PostSetup`，而
+  `RootUserExists()` 因该用户 `role<100` 仍判未初始化，部署将既初始化不了也注册不出管理员）。
+  上游遗留死代码
+  `model/main.go` 的 `createRootAccountIfNeed`（全仓已无调用点、且内部写死 `role=100`）
+  已**删除**，避免日后被复活时再造一个 `100` 内置账号、破坏「唯一 `1000`」不变量。
+  迁移升级内置账号后用 `PublishUserAuthCache` 重发 `user:{id}` 缓存：直接改库绕过了常规
+  改角色路径的缓存刷新，而该 key 跨重启存活（不含启动 id、schema 版本未变），不刷新会让
+  内置 admin 在 TTL 过期前仍被鉴权当作 `100`，「`1000` 管 `100`」在升级路径上静默失效。
+  因此迁移必须在 `common.InitRedisClient()` 之后调用（见本节末），确保 `RDB` 已就绪。
+- 所有「root 等值判定」由 `== 100` 放宽为 `>= 100`，让 `100` 与 `1000` 同权：默认 sidebar、
+  `calculateUserPermissions`、`updateAdminPermissionsForUserInTx`、`controller/model_meta.go`、
+  `service/security_verification.go` 的 `channel:key_read` 与 account delete 门、
+  `model/audit_log.go` 白名单、`service/user_notify.go`、`controller/channel-test.go` 取 root
+  测试账号。
+- 「最后一个 root」不变量的保护对象由 `100` 改 `1000`（`CountEnabledRootUsers` /
+  `lockEnabledRootIDsWithTx` / `ensureEnabledRootSurvivesWithTx` / `UpdateWithTx` 预筛 /
+  `delete` 守卫），守护唯一内置账号不被降级 / 禁用 / 删除。
+- 越级规则收敛到 `canManageTargetRole(myRole, targetRole) = myRole > targetRole`：`1000` 管
+  `100/10/1`，`100` 管 `10/1`，`10` 管 `1`，同级（含 `1000×1000`）互不可操作；`CreateUser`
+  改为 `user.Role >= myRole`（`1000` 不能再建 `1000`）；`ManageUser` 的 `promote` / `demote` /
+  `grant_root` / `revoke_root` 各分支按四档重写；统一编辑（`user_management_fork.go`）与 proof
+  绑定（`security_verification_fork.go`）的角色白名单由「仅 1/100」扩成「1/10/100/1000」。
+- `model/user_quota_adjustment.go` 的充值越级判定改为 `operatorRole != RoleSystemUser &&
+  operatorRole <= user.Role`（`100` 不能再给同级 `100` 充值）。
+- 新增 `model/role_migration_fork.go` 的 `MigrateLegacyRootRole`：存量库迁移，调用点在
+  `main.go` 的 `InitResources()` 内、`common.InitRedisClient()` **之后**（master-only）。**必须在
+  Redis 初始化之后**：迁移会经 `PublishUserAuthCache` 重发 `user:{id}` 缓存，而缓存写入依赖
+  `common.RDB` 就绪。此前它被放在 `model.InitDB()`（`InitRedisClient` 之前）执行，此时
+  `RedisEnabled` 已为 true 而 `RDB` 仍为 nil，`writeUserCache` 会在 `common.RDB.Eval` 上 nil
+  解引用 panic、存量库升级进程直接崩溃；`writeUserCache` 自身也补了 `common.RDB == nil` 守卫
+  作为兜底，避免同类调用点再次踩坑。幂等——已存在任何 `1000` 用户即跳过；否则定位内置账号：
+  优先 `username='root' AND role=100`，找不到再退化为 `id` 最小、且 `role=100` 的账号（存量库
+  旧版允许多 root，可能有多个 `100`，按 `id` 升序取到的是首装时创建的那个）。两条查询都限定
+  `status=启用`：升级一个被禁用的账号会让系统里唯一的 `1000` 处于禁用态，而
+  `canManageTargetRole(myRole,1000)` 恒为 `false`（要求 `myRole > 1000`），任何角色（含另一个
+  `1000`）都无法再通过 API 启用它，只能手工 SQL；宁可挑不出候选、告警指向人工升级，也不静默
+  升级一个禁用账号。**`username='root'`
+  这条命中条件必须带 `role=100`**：若存在同名 `root` 但角色不是 `100` 的账号（内置账号被改名、
+  或普通用户占了 `root`），仍要回退到 `role=100` 的账号，否则迁移会静默失败、系统中永远没有
+  `1000`。开头保留 `if !DB.Migrator().HasTable(&User{}) { return nil }` 守卫作为安全网（正常
+  调用路径上 `migrateDB()` 的 `AutoMigrate` 已建好 `users` 表）——表不存在即无存量账号可迁移，
+  直接 no-op，不报错也不造用户。只升级这一个账号，不做批量。若库中既无 `1000`、也没有任何
+  **启用中的** `role=100` 账号（角色被逐个改过、或仅存的 `100` 均被禁用），迁移无法自动完成，
+  会打一条 `SysLog` 告警指向本节的人工升级（「有 `100` 但全部禁用」会单独告警，避免被误判为
+  无关；空库无任何用户属正常初装，静默 no-op、不告警）：`1000` 是唯一内置档、无人可创建
+  （`CreateUser` 要求新角色严格小于操作者角色），一旦缺失不会自动恢复。
+
+**取舍**：`canManageTargetRole` 采用严格 `>`（doc §6.2④ 写的是 `myRole >= 1000 ? 全放行 :
+myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可操作 `1000`，与权限矩阵
+「系统管理员列全 ❌」一致，且 `1000` 之间互不操作。副作用是「最后一个 root」不变量在产品路径
+已不可达，退化为纯模型层兜底（`model/user_multi_root_fork_test.go` 仍覆盖）。
+
+- **读路径也一并收紧**：`canManageTargetRole` 也用于读接口（`GetUser` 详情、管理员查看他人
+  2FA/passkey/OAuth 状态），故 `100` 从此**无法查看同为 `100` 的账号详情**（此前 `myRole==100`
+  放行），UI 上表现为点同类超管详情报 403。这是「同级互不可操作」的连带结果，属有意收紧；
+  如需超管互相可见，应单独放宽读路径而非回退本规则。
+- **自己那一行也不可操作**：严格 `>` 下 `canManageTargetRole(myRole, myRole)` 恒为 `false`，
+  而统一编辑（`controller/user_management_fork.go`）、重置 passkey / 停用 2FA / 查看 OAuth
+  绑定、`ManageUser` 各管理动作的守卫**都没有 self 例外**。前端「用户管理」列表已按同一口径
+  门控编辑入口：`web/src/features/users/components/data-table-row-actions.tsx` 用
+  `canManage = (currentUser?.role ?? 0) > user.role` 决定是否渲染 Edit，同级（含自身）与
+  更高级目标不再展示编辑按钮，避免点击后稳定 403。这是「同级互不可操作」的必然结果（此前
+  `myRole==100` 放行），属有意收紧：对自己的操作一律走个人设置 / `/self` 接口，不经
+  「用户管理」抽屉。如需放开，应在读 / 写守卫上显式加 self 白名单，而非回退 `>` 规则。
+- **自删规则分两层、属刻意设计**：模型层 `delete(identity)` 守卫只挡 `1000`，保的是「唯一内置
+  `1000`」不变量；`100` 的自删由 `service/security_verification.go` 的 `AccountDelete` scope
+  （`role >= 100` 即 `ErrVerificationForbidden`）负责。两层分工不同，不要为了「看起来一致」
+  把模型层改成 `>= 100`。
+- **已知缺口（未修）**：`1000` 的「唯一内置」只靠应用层保证（`PostSetup` 的 `RootUserExists`
+  检查 + `CreateUser` 的 `user.Role >= myRole`），库上无唯一约束；并发初始引导（`constant.Setup`
+  置位前的两个 `PostSetup`）理论上可建出两个 `1000`。首装一次性、风险极低，暂不加约束。
+
+**改动**：19 个后端文件——`common/constants.go`、`model/main.go`、`controller/setup.go`、
+`model/user.go`、`controller/user.go`、`controller/user_management_fork.go`、
+`controller/model_meta.go`、`controller/channel-test.go`、`model/audit_log.go`、
+`model/user_quota_adjustment.go`、`service/security_verification.go`、
+`service/security_verification_fork.go`、`service/user_notify.go`，以及 6 个角色相关测试，
+外加 `middleware/auth_test.go`（补 `1000` 档位放行断言）。
+另新增存量库迁移 `model/role_migration_fork.go`（及 `model/role_migration_fork_test.go`），
+在 `main.go` 的 `InitResources()` 内、`common.InitRedisClient()` 之后（master-only 段）调用。
+前端配套（`web/`，让上游自带控制台认第四档 `1000`）改 26 个文件（18 个带 `[FORK]` 标记的
+代码文件 + 7 个语言包 + 1 个用例）：`lib/roles.ts`、
+`features/users/constants.ts`（角色常量与徽标）、`lib/admin-permissions.ts`、
+`i18n/static-keys.ts`（登记 `System Admin` 动态键）、`components/profile-dropdown.tsx`、4 个路由守卫 `routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`
+与 `system-settings/route.tsx`、`features/usage-logs/audit/lib/audit-details.ts`（审计角色名 +
+3 处 allowlist）、`features/users/components/{data-table-row-actions,users-mutate-drawer}.tsx`、
+`features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、
+`features/model-pricing/api.ts`、`features/system-info/hooks/use-node-sync.ts`、
+`features/system-settings/request-policies/related-policy-link.tsx`、
+`features/usage-logs/components/usage-logs-provider.tsx`、
+`features/users/components/__tests__/permissions.test.tsx`（补 `1000` 用例），
+以及 7 个 `i18n/locales/{en,zh,zh-TW,fr,ru,ja,vi}.json`
+（加 `System Admin` 标签键）。要点是「`>= ROLE.SUPER_ADMIN` 才算超管」——上游多处用 `===` 等值，
+`1000` 会被当成普通用户而丢掉超管 UI / 被重定向到 `/403`。
+
+**验证**：
+
+```bash
+go build ./...
+go test ./middleware/... ./controller/... ./model/... ./service/...   # 全绿（含 middleware 的 1000 档位放行）
+(cd web && bun run typecheck && bun run build)                        # 前端 1000 档位改动
+(cd web && bun run test)                                              # 前端用例全绿
+```
+
+`middleware/auth_test.go` 的 `TestDashboardAuthRejectsRedisRoleTampering` 角色表已加入 `1000`，
+断言 `RootAuth`/`AdminAuth` 对系统管理员放行（按 `>= RoleRootUser` 判定）；前端
+`features/users/components/__tests__/permissions.test.tsx` 增补 `1000`（系统管理员）可编辑
+管理员权限的用例。这两处专门覆盖「`1000` 不能被当成普通用户」这一改动的成败点。
+
+`model/user_multi_root_fork_test.go`、`controller/user_multi_root_fork_test.go`、
+`controller/user_unified_update_fork_test.go`、`controller/user_manage_test.go`、
+`controller/security_account_test.go`、`controller/security_enrollment_test.go` 的角色断言
+已按四档语义更新。
+
+启动迁移相关回归在 `model/role_migration_fork_test.go`：`MigrateLegacyRootRole` 原先放在
+`InitDB()`（`common.InitRedisClient()` 之前）会因 `RDB` 未就绪 panic 的缺陷，由
+`TestMigrateLegacyRootRoleDoesNotPanicWhenRedisClientMissing` 覆盖（`RedisEnabled=true` 且
+`RDB=nil` 时迁移不 panic、角色照常升级）；`TestInitDBMasterNodeOnFreshDatabase`（master 节点 +
+空 SQLite → `InitDB()` 必须成功且建出 `users` 表）回归全新库初始化。
+
+**未迁移 / 需人工确认**：存量安装（只有 `100`、已有 setup 记录）由启动迁移
+`MigrateLegacyRootRole`（`model/role_migration_fork.go`）自动把内置 admin 从 `100` 升为
+`1000`，仅 master 节点执行、幂等。若存量库有多个 `100`（旧版允许多 root），迁移按
+`username='root'`（且 `role=100`）、再 `id` 最小挑一个，若内置账号并非这两个之一
+（如已删除重建过、或被改成别的角色），迁移可能选错对象，仍需人工确认；`security_verification.go`
+的 account delete 门由 `== 100` 改 `>= 100`，即 `100` 也不可自删（与 `1000` 同权）。
+
+**人工升级（迁移无法自动完成时）**：启动日志出现
+`role migration: no system admin (1000) and no upgradable role=100 user among ... cannot auto-upgrade`，
+说明库中既无 `1000`、也没有任何可升级的 `role=100` 账号。确认目标账号后**只改一个**
+（`1000` 是唯一内置档）：
+
+```sql
+-- 1. 先确认当前没有 1000（应返回 0 行）：
+SELECT id, username, role FROM users WHERE role = 1000;
+-- 2. 按 id 精确升级要保护的账号（示例 id=1，请替换为实际值）：
+UPDATE users SET role = 1000 WHERE id = 1 AND role = 100;
+```
+
+改完重启 master 节点即可，迁移会因为已存在 `1000` 而跳过。同一句话也适用于「误把唯一
+`1000` 降成了 `100`、又没有任何 `100` 账号可供自动升级」的场景。
+### 十七、渠道亲和的会话保持：gjson_hash 与 scope_source（`feat/affinity-prefix-hash`）
 
 **上游行为**：渠道亲和（`service/channel_affinity.go`）的 `key_sources` 只有四种取值方式
 （`context_int` / `context_string` / `request_header` / `gjson`），建键段 `buildChannelAffinityCacheKeySuffix`
@@ -845,7 +1007,7 @@ GOPROXY=https://goproxy.cn,direct go test ./controller -run '^TestSearchRedempti
   （记 `scope_source_not_server_side` / `scope_value_missing` 事件），不退回无作用域。
 - 带 scope 的键多了长度前缀 `<len>:<scope>`，旧键自然过期，不影响正确性；不带 scope 的键不变。
 
-### 十七、依赖与基础镜像安全修复（CVE）
+### 十八、依赖与基础镜像安全修复（CVE）
 
 交付方 token-master 在 `quay.io/levydotvip/new-api` 交付前做 SBOM/漏洞扫描（trivy，基于 debian 12 /
 bookworm），扫出 CRITICAL / HIGH，分 Go 依赖与 Debian 系统包两类。目标：可修项清零。
@@ -950,25 +1112,29 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 
 ## 改了哪些文件
 
-共 140 个文件（84 个上游文件被改、56 个新增；不含 `fork/` 目录与 `.github/`）。
-后端 `.go` / `.sql` 部分 +12165/−407，`web/` 部分 +186/−15（i18n、类型联合与亲和编辑器选项）。
+共 167 个文件（108 个上游文件被改、59 个新增；不含 `fork/` 目录与 `.github/`）。
+后端 `.go` / `.sql` 部分 +12879/−492，`web/` 部分 +254/−33（i18n、类型联合、角色四档与亲和编辑器选项）。
 （定稿修复把分支新增的 `service/relay_error_fallback.go` 并回 `service/relay_error.go` 并删除，
 故新增数比本分支初版少 1。）
 （「十四」增量触及 root `main.go`、`middleware/distributor.go`、`service/channel_select.go`、
 后端 `i18n/`、`router/relay_router_test.go`，并新增两个 `_fork` 文件；已随 `c65564832` 提交，已计入本统计。）
 （「十五」增量另改 `controller/redemption.go`、`model/redemption.go` 与对应测试，并新增
 `controller/redemption_code_fork_test.go`；这些文件同样落在上面的基线统计口径内，已计入。）
-（「十六」增量改 `service/channel_affinity.go`、`setting/operation_setting/channel_affinity_setting.go`、
+（「十六」增量另改角色 / 权限相关的 19 个后端文件：`common/constants.go`、`model/main.go`、
+`controller/setup.go`、`model/user.go`、`controller/user.go`、
+`controller/user_management_fork.go`、`service/security_verification{,_fork}.go` 等及其测试；
+并首次对 `web/` 做**页面组件级**改动——18 个前端文件按四档对齐（见「十六」与下表）。已计入本统计。）
+（「十七」增量改 `service/channel_affinity.go`、`setting/operation_setting/channel_affinity_setting.go`、
 `service/channel_affinity_template_test.go` 与 3 个 `web/` 文件，并新增 `service/channel_affinity_hash_fork.go` /
 `service/channel_affinity_hash_fork_test.go`；该增量已先合入 `main`，已计入本统计。）
-（「十七」增量另改 `go.mod` / `go.sum` / `relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`；
+（「十八」增量另改 `go.mod` / `go.sum` / `relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`；
 `go.mod` / `go.sum` 本就在统计内，`relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`
 为本次新增的被改文件，已计入本统计。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，
-> 那不是定制，不计入上面的文件数。84 个被改文件里有 12 个是 `web/`、7 个不是功能
-> 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`、`relaykit/go.mod` / `relaykit/go.sum`（依赖）、`Dockerfile`（基础镜像安全升级，见「十七」）。
+> 那不是定制，不计入上面的文件数。108 个被改文件里有 29 个是 `web/`、7 个不是功能
+> 代码：`AGENTS.md`（写明部门表只支持 PG 的既定例外）、`docs/authentication.md`、`go.mod` / `go.sum`、`relaykit/go.mod` / `relaykit/go.sum`（依赖）、`Dockerfile`（基础镜像安全升级，见「十八」）。
 
 **上游文件（merge 时唯一可能冲突的地方）**
 
@@ -1025,12 +1191,13 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `relay/responses_websocket.go` | lockedContext 白名单提成包级变量 `lockedContextKeys`（行为不变，为让白名单可被测试断言） | 低 |
 | `controller/token.go`、`model/token.go` | 令牌「使用方」`owner`：请求字段（指针区分未传）、128 字节校验、写库 | 低 |
 | `controller/token_test.go`、`controller/admin_user_verification_test.go`、`relay/responses_websocket_test.go`、`service/task_billing_test.go` | 对应测试：owner 用例、批量重置的 proof 前置断言、白名单断言、指纹断言 | 低 |
-| `web/src/i18n/locales/{en,zh,zh-TW,ja,ru,vi,fr}.json`、`web/src/i18n/static-keys.ts` | 新增错误文案的翻译键（部门、手机号、批量重置、单条优先级、令牌使用方等），`static-keys.ts` 同步白名单 | 低 |
+| `web/src/i18n/locales/{en,zh,zh-TW,ja,ru,vi,fr}.json`、`web/src/i18n/static-keys.ts` | 新增错误文案的翻译键（部门、手机号、批量重置、单条优先级、令牌使用方等），`static-keys.ts` 同步白名单；另加 `System Admin` 角色标签键（见「十六」） | 低 |
 | `web/src/features/auth/secure-verification/types.ts` | `SecurityProofScope` / `VerificationOperation` 联合类型加 `admin.user.management` 及 context | 低 |
-| `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十六」） | 中，逐请求选路热路径 |
-| `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十六」） | 低 |
-| `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十六」） | 低 |
-| `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十七」） | 低，仅基础镜像层 |
+| `web/src/features/usage-logs/audit/lib/audit-details.ts` | `AUDIT_ROLE_NAMES` 加 `1000`，并把 3 处角色 allowlist 由 `[…100]` 扩成 `[…1000]`（见「十六」） | 低 |
+| `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十七」） | 中，逐请求选路热路径 |
+| `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十七」） | 低 |
+| `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十七」） | 低 |
+| `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十八」） | 低，仅基础镜像层 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
@@ -1077,8 +1244,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `model/model_meta_fork_test.go` | `IsModelListed` 目录优先级（exact 优先、disabled、同名多行 tie-break 稳定）与无库时不报错（见「十二」） |
 | `model/model_listing_cache_fork.go` | 目录内存快照：`listed`/`retired` 映射、`InitModelListingCache`、`IsModelRetiredCached` / `IsModelListedCached`（见「十四」） |
 | `model/model_listing_cache_fork_test.go` | 快照重建、与库查询优先级一致、未就绪回退库查询（见「十四」） |
-| `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十六」） |
-| `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十六」） |
+| `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十七」） |
+| `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十七」） |
 
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
@@ -1094,61 +1261,84 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-当前共 240 处、80 个文件（含本分支新增，见「十二」「十三」「十四」「十六」；口径见文末 `grep`）：
+**Go**：当前共 293 处、89 个文件（含本分支新增，见「十二」～「十八」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
-| `model/user.go` | 17 |
-| `controller/user.go` | 16 |
+| `controller/user.go` | 24 |
+| `model/user.go` | 20 |
 | `model/channel_priority_cache_fork_test.go` | 13 |
+| `model/role_migration_fork_test.go` | 15 |
+| `service/security_verification.go` | 9 |
 | `model/channel_ability_fork.go` | 9 |
-| `model/channel_ability_fork_test.go` | 7 |
-| `service/security_verification.go` | 7 |
-| `controller/channel-test.go` | 4 |
-| `controller/department_fork.go` | 6 |
-| `model/department_fork.go` | 6 |
-| `model/user_last_called_fork_test.go` | 6 |
-| `model/channel_cache.go` | 5 |
-| `model/channel_priority_cache_fork.go` | 5 |
-| `model/channel.go` | 5 |
-| `model/usedata.go` | 5 |
-| `router/api-router.go` | 5 |
-| `controller/channel_ability_fork.go` | 4 |
-| `model/channel_priority_fork.go` | 4 |
-| `model/log.go` | 4 |
-| `model/model_meta.go` | 4 |
 | `relaykit/types/error.go` | 7 |
-| `constant/context_key.go` | 3 |
-| `middleware/distributor.go` | 4 |
-| `model/ability.go` | 3 |
-| `router/channel-router.go` | 3 |
-| `controller/audit.go` | 2 |
-| `controller/channel_ability_fork_test.go` | 2 |
-| `controller/channel_priority_fork_test.go` | 2 |
-| `controller/channel_priority_fork.go` | 2 |
-| `controller/model_meta.go` | 2 |
-| `controller/model_tag_fork_test.go` | 2 |
-| `controller/relay.go` | 2 |
-| `middleware/access_token_routes.go` | 2 |
-| `middleware/auth.go` | 2 |
-| `middleware/utils.go` | 2 |
-| `model/channel_priority_fork_test.go` | 2 |
-| `model/department_fork_test.go` | 2 |
-| `model/user_auth_cache.go` | 2 |
+| `model/channel_ability_fork_test.go` | 7 |
+| `model/user_last_called_fork_test.go` | 6 |
+| `model/department_fork.go` | 6 |
+| `controller/department_fork.go` | 6 |
 | `service/channel_affinity.go` | 5 |
-| `service/channel_affinity_template_test.go` | 3 |
-| `service/channel_affinity_hash_fork.go` | 2 |
-| `service/channel.go` | 2 |
-| `controller/channel.go` | 2 |
-| `service/channel_select.go` | 3 |
+| `router/api-router.go` | 5 |
+| `model/usedata.go` | 5 |
+| `model/channel.go` | 5 |
+| `model/channel_priority_cache_fork.go` | 5 |
+| `model/channel_cache.go` | 5 |
+| `controller/channel-test.go` | 5 |
+| `model/role_migration_fork.go` | 4 |
+| `model/model_meta.go` | 4 |
+| `model/log.go` | 4 |
+| `model/channel_priority_fork.go` | 4 |
+| `middleware/distributor.go` | 4 |
+| `controller/model_meta.go` | 4 |
+| `controller/channel_ability_fork.go` | 4 |
+| `service/security_verification_fork.go` | 3 |
 | `service/relay_error.go` | 3 |
-| `service/security_verification_fork.go` | 2 |
-| `main.go` | 2 |
-| `model/model_listing_cache_fork.go` | 1 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`controller/user_management_fork.go`、`controller/user_unified_update_fork_test.go`、`migrations/embed.go`、`model/goose_fork.go`、`model/main.go`、`model/model_tag_fork.go`、`model/redemption.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/channel_key_fingerprint_fork.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/violation_fee.go`、`service/channel_affinity_hash_fork_test.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `service/channel_select.go` | 3 |
+| `service/channel_affinity_template_test.go` | 3 |
+| `router/channel-router.go` | 3 |
+| `model/user_auth_cache.go` | 3 |
+| `model/redemption.go` | 3 |
+| `model/ability.go` | 3 |
+| `main.go` | 3 |
+| `controller/user_multi_root_fork_test.go` | 3 |
+| `controller/user_management_fork.go` | 3 |
+| `constant/context_key.go` | 3 |
+| `service/channel.go` | 2 |
+| `service/channel_key_fingerprint_fork.go` | 2 |
+| `service/channel_affinity_hash_fork.go` | 2 |
+| `service/channel_affinity_hash_fork_test.go` | 2 |
+| `model/department_fork_test.go` | 2 |
+| `model/channel_priority_fork_test.go` | 2 |
+| `middleware/utils.go` | 2 |
+| `middleware/auth.go` | 2 |
+| `middleware/access_token_routes.go` | 2 |
+| `controller/user_unified_update_fork_test.go` | 2 |
+| `controller/setup.go` | 2 |
+| `controller/setup_fork_test.go` | 2 |
+| `controller/relay.go` | 2 |
+| `controller/model_tag_fork_test.go` | 2 |
+| `controller/channel.go` | 2 |
+| `controller/channel_priority_fork.go` | 2 |
+| `controller/channel_priority_fork_test.go` | 2 |
+| `controller/channel_ability_fork_test.go` | 2 |
+| `controller/audit.go` | 2 |
+| `common/constants.go` | 2 |
+| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .
+```
+
+**web/（前端）**：当前共 23 处、18 个文件。上游 `web/` 原本一处标记都没有（本 fork 早先只改 i18n
+与类型联合，未标），自「十六」角色四档对齐起才首次给页面组件加标记，故单独统计：
+
+| 文件 | 处数 |
+|---|---|
+| `features/usage-logs/audit/lib/audit-details.ts` | 4 |
+| `lib/roles.ts`、`features/users/constants.ts` | 各 2 |
+| `i18n/static-keys.ts`、`lib/admin-permissions.ts`、`components/profile-dropdown.tsx`、`features/users/components/{data-table-row-actions,users-mutate-drawer}.tsx`、`features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、`features/model-pricing/api.ts`、`features/system-info/hooks/use-node-sync.ts`、`features/system-settings/request-policies/related-policy-link.tsx`、`features/usage-logs/components/usage-logs-provider.tsx`、`routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`、`routes/_authenticated/system-settings/route.tsx` | 各 1 |
+
+```bash
+grep -rn "\[FORK\]" --include="*.ts" --include="*.tsx" web/src
 ```
 
 `model/main.go` 里 `migrateDB()` 那一行、`model/user_pagination_test.go`、`model/task_cas_test.go`
@@ -1335,9 +1525,10 @@ docker build \
   （去首尾空格、转小写），与 `keyword`（`id` / `name` 前缀）和 `status` 取交集。
   不是模糊匹配，传前缀、子串或带空格的半截码都查不到；见「定制清单 · 十五」。
 
-调用约定：`grant_root` 只有 root 能调，`revoke_root` 受「至少留一个启用 root」约束；两者都要求
-目标用户存在且状态合法。部门的写操作与改归属都受 `canManageTargetRole` 约束（同级或更高角色的
-账号不可操作）。
+调用约定：`grant_root` 与 `revoke_root` 都**仅系统管理员(1000)可调**——严格越级下 `100` 与
+`1000` 同档互不操作，`100` 两者都调不动；`grant_root` 目标须低于 `100`、`revoke_root` 目标须
+恰为 `100`，两者都要求目标用户存在且状态合法。部门的写操作与改归属都受 `canManageTargetRole`
+约束（同级或更高角色的账号不可操作）。
 
 ## 测试覆盖不到的六点
 
@@ -1351,8 +1542,9 @@ docker build \
 3. **部门用量聚合的数字正确性**：测试用的是造出来的 `quota_data`/`tokens` 行，能验证 CTE 结构与
    零成员部门不丢失，但真实库里「一个用户多把秘钥」「跨部门迁移后历史流水仍记在旧账上」等
    形态要拿生产数据抽样核对。特别地，`keys` 只统计成员**当前**拥有的有效秘钥数。
-4. **前端渲染**：本 fork 对 `web/` 只改了 i18n 语言包、`static-keys.ts` 白名单与 scope 联合类型，
-   没有页面组件接线。若在自己前端展示这些字段/接口，属另一侧的验证。
+4. **前端渲染**：本 fork 对 `web/` 只改了 i18n 语言包、`static-keys.ts` 白名单、scope 联合类型，
+   以及「十六」的角色四档展示对齐；没有为本 fork 新增的管理字段（部门、手机号、使用方快照等）接线。
+   若在自己前端展示这些字段/接口，属另一侧的验证。
 5. **goose 迁移只有 PG 一份，且需要真实 PG 才能验证。** `TestForkMigrationsOnPostgres`
    验证建表、唯一索引、重复执行幂等，但它要求 `TEST_POSTGRES_DSN`，没配时 SKIP——
    **SKIP 不等于通过**。上线前必须对真实 PG 跑一次，覆盖「空库启动」与「已有 department 表
@@ -1368,17 +1560,16 @@ docker build \
 
 | 现象 | 说明 |
 |---|---|
-| root 之间可互相重置密码、互相禁用、互相撤销 root | step-up 只证明「操作者是某个 root」，不区分是哪一个。这是多 root 的固有代价，不是缺陷。全部动作进上游审计。 |
 | `grant_root` 会吊销目标会话 | role 变更走 `UpdateWithTx` 的 `authChanged` 分支，递增 auth version → `Update` 调 `RevokeAllUserSessions`。上游 `promote` 走同一路径，所以升权也会踢下线；目标用户需要重新登录。降权同理，且即时生效（鉴权读实时角色）。 |
-| 渠道测试固定取「第一个 root」当测试用户 | 多 root 下取到哪个不确定，行为可接受。 |
+| 渠道测试无登录态时取内置账号当测试用户 | `resolveChannelTestUserID` 按 `role DESC, id` 稳定取档位最高者（有 `1000` 取 `1000`，否则取 `100`），不再是「不确定取哪一个」；仅在未带用户上下文的手动/定时测试里作记账身份。 |
 | 渠道通知默认发给所有未显式配置的 root | 多 root 后收件人变多，行为可接受。 |
 | 关闭 Redis 的部署写不出部门快照 | 部门名只能从鉴权缓存带下来；`RedisEnabled=false` 时 `GetUserCache` 直接返回 `ToBaseUser()`（否则每个请求都要多查一次字典表），因此 `logs.department` / `quota_data.department` 恒为空。显示名不受影响。生产多节点部署必须开 Redis。 |
 | 已存在的 ClickHouse 日志库升级后缺快照列 | 见「数据库」→「独立日志库（ClickHouse）不在本部署范围内」：建表语句已补列保证代码自洽，但不做老库自动补列。 |
 | 部门用量聚合仍按当前归属算 | `GET /api/data/departments` 用 `users.department_id` 实时聚合（且 `deleted_at IS NULL`），用户转部门后历史用量跟着走，删掉的用户不计入。`quota_data.department` 快照已写入但尚未被该接口使用。 |
 | `CountEnabledRootUsers` 生产代码里没有调用点 | 守卫走的是加锁路径。该函数留给排查与测试用。 |
-| 新建用户的默认侧边栏配置不含 admin 区，事后 `grant_root` 不重算 | 只影响上游自带控制台；本 fork 的 `web/` 改动只有 i18n 与类型，没动侧边栏逻辑。 |
+| 新建用户的默认侧边栏配置不含 admin 区，事后 `grant_root` 不重算 | 只影响上游自带控制台；本 fork 的 `web/` 改动只涉及 i18n、类型联合与角色四档展示对齐，未动侧边栏生成逻辑（`use-sidebar-view.ts` 的 `role >= item.requiredRole` 本就兼容 `1000`）。 |
 | 模型标签筛是子串匹配、且 PG 上区分大小写 | `tag=视觉` 会连 `视觉理解` 一起筛出来；`tag=%` 等价于「`tags` 非空」（`%`/`_` 未转义）。改成逗号边界匹配又要处理库里 `a, b` 这类带空格的写入，代价大于收益；候选下拉（`GET /api/models/tags`）给的是精确标签，点选不会误中，手打才会。 |
-| 极端情况下仍可能被人工操作清空 root（手工 SQL、迁移脚本） | 事故兜底：把可信账号 `UPDATE users SET role=100, status=1`，或删除 setups 记录后重启走初始化。**仅事故时人工执行，不可当控制手段。** |
+| 极端情况下仍可能被人工操作清空系统管理员（手工 SQL、迁移脚本） | 事故兜底：把可信账号 `UPDATE users SET role=1000, status=1`；或删除 setups 记录并重启走初始化——前提是库里已无任何「管理员及以上」（`role>=10`）账号，否则 `PostSetup` 的守卫会拒绝（普通成员不算「已初始化」，因此不会挡住这条恢复路径）。**仅事故时人工执行，不可当控制手段。** |
 
 ## 许可证与合规
 

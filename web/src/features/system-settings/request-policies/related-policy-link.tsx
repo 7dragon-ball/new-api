@@ -11,8 +11,9 @@ import { policyLabel } from './policy-label'
 
 export function RelatedPolicyLink(props: { section: 'routing' | 'health' }) {
   const { t } = useTranslation()
+  // [FORK] role=1000(内置系统管理员)是超管之上的档位。
   const isRoot = useAuthStore(
-    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+    (state) => (state.auth.user?.role ?? 0) >= ROLE.SUPER_ADMIN
   )
   if (!isRoot) return null
   return (

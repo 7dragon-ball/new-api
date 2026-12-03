@@ -157,7 +157,8 @@ func TestUserAuthNeverFallsBackForRecognizedInvalidInternalJWT(t *testing.T) {
 }
 
 func TestDashboardAuthRejectsRedisRoleTampering(t *testing.T) {
-	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+	// 覆盖新增的 role=1000(内置系统管理员) 档位：它必须被 RootAuth/AdminAuth 放行。
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser, common.RoleSystemUser} {
 		t.Run(fmt.Sprintf("role_%d", role), func(t *testing.T) {
 			setupDashboardAuthMiddlewareTest(t)
 			gin.SetMode(gin.TestMode)
@@ -178,7 +179,8 @@ func TestDashboardAuthRejectsRedisRoleTampering(t *testing.T) {
 			router.GET("/api/user/self", UserAuth(), showIdentity)
 			router.GET("/api/pricing", TryUserAuth(), showIdentity)
 			rootStatus, adminStatus := http.StatusForbidden, http.StatusForbidden
-			if role == common.RoleRootUser {
+			// 1000(系统管理员) 与 100(超管) 同档放行 RootAuth，故用 >= 判定。
+			if role >= common.RoleRootUser {
 				rootStatus = http.StatusNoContent
 			}
 			if role >= common.RoleAdminUser {

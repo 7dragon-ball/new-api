@@ -45,7 +45,10 @@ func bindAdminUserManagementContext(operation VerificationOperation, fields map[
 		}
 	}
 	if hasRole {
-		if context.Role != common.RoleCommonUser && context.Role != common.RoleRootUser {
+		// [FORK] 四档角色：proof 需能表达成员/普通管理员/超级管理员/系统管理员。
+		switch context.Role {
+		case common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser, common.RoleSystemUser:
+		default:
 			return nil, invalid
 		}
 	} else if context.Role != 0 {
