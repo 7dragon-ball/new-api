@@ -48,6 +48,9 @@ const (
 	DefaultUserSessionIssuanceWindowSeconds = 24 * 60 * 60
 	DefaultUserSessionRevokedRetentionDays  = 7
 	DefaultUserSessionHourlyAlertThreshold  = 5000
+	// [FORK] 上游把 dashboard access_token 有效期硬编码为 15 分钟；这里改为
+	// 环境变量 ACCESS_TOKEN_TTL_MINUTES 可配，默认 15，可设 120（2 小时）。
+	DefaultAccessTokenTTLMinutes = 15
 )
 
 var (
@@ -56,6 +59,8 @@ var (
 	UserSessionIssuanceWindowSeconds = int64(DefaultUserSessionIssuanceWindowSeconds)
 	UserSessionRevokedRetentionDays  = DefaultUserSessionRevokedRetentionDays
 	UserSessionHourlyAlertThreshold  = DefaultUserSessionHourlyAlertThreshold
+	// [FORK] access_token 有效期（分钟），由 ACCESS_TOKEN_TTL_MINUTES 注入。
+	AccessTokenTTLMinutes = DefaultAccessTokenTTLMinutes
 )
 
 var OptionMap map[string]string

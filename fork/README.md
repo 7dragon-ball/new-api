@@ -1079,6 +1079,25 @@ bookworm 最新补丁包，因此**构建当天**的镜像会带上当时的最�
 
 **勿回退提醒**：`gorilla/websocket` 的伪版本 `v1.5.4-0.20240701034025-d67f41855da4` 形状本身即说明 `v1.5.3` 早于修复提交；OSV 页面把修复版本标为 `v1.5.3` 与实际不符，不可据此回落至 `v1.5.3`。
 
+### 十九、dashboard access_token 有效期可配置
+
+上游把 dashboard 的 access_token（`service/auth_token.go` 签发）有效期硬编码为 **15 分钟**
+（`const AccessTokenTTL = 15 * time.Minute`），没有环境变量可调。交付方需要放宽到 **120 分钟（2 小时）**，
+但默认仍要与上游一致（15 分钟）。
+
+**做法**（未配置时与上游完全一致）：
+
+- `common/constants.go`：新增常量 `DefaultAccessTokenTTLMinutes = 15` 与包级变量 `AccessTokenTTLMinutes`；
+- `common/init.go`：`initUserSessionSettings()` 用既有的 `positiveUserSessionEnv` 读 `ACCESS_TOKEN_TTL_MINUTES`
+  （非法或 ≤0 回退默认 15，与其它 `USER_SESSION_*` 环境变量共用同一套校验与告警）；
+- `service/auth_token.go`：删掉硬编码常量 `AccessTokenTTL`，`IssueAccessToken` 改用
+  `time.Duration(common.AccessTokenTTLMinutes) * time.Minute`。
+
+环境变量：`ACCESS_TOKEN_TTL_MINUTES`（单位分钟）。`120` ⇒ 2 小时。
+
+**已知缺口 / 代价**：只改服务端**签发**有效期，验签只看 JWT 自带的 `exp`，已签发的旧 token 不受影响；
+客户端或网关若硬编码了「提前刷新」阈值，需自行同步放大（刷新本身无害，只是更频繁）。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
@@ -1112,7 +1131,7 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 
 ## 改了哪些文件
 
-共 167 个文件（108 个上游文件被改、59 个新增；不含 `fork/` 目录与 `.github/`）。
+共 171 个文件（110 个上游文件被改、61 个新增；不含 `fork/` 目录与 `.github/`）。
 后端 `.go` / `.sql` 部分 +12879/−492，`web/` 部分 +254/−33（i18n、类型联合、角色四档与亲和编辑器选项）。
 （定稿修复把分支新增的 `service/relay_error_fallback.go` 并回 `service/relay_error.go` 并删除，
 故新增数比本分支初版少 1。）
@@ -1130,6 +1149,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 （「十八」增量另改 `go.mod` / `go.sum` / `relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`；
 `go.mod` / `go.sum` 本就在统计内，`relaykit/go.mod` / `relaykit/go.sum` / `Dockerfile`
 为本次新增的被改文件，已计入本统计。）
+（「十九」增量改 `common/constants.go`、`common/init.go`、`service/auth_token.go`，并新增
+`common/access_token_ttl_fork_test.go`、`service/access_token_ttl_fork_test.go`；已计入本统计。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 上游基线 `6ef123cd5` 之后还删了 6 个上游的 `.github/workflows/*.yml`、只留 `quay-publish.yml`，
@@ -1198,6 +1219,9 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十七」） | 低 |
 | `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十七」） | 低 |
 | `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十八」） | 低，仅基础镜像层 |
+| `common/constants.go` | 新增 `DefaultAccessTokenTTLMinutes` 常量与 `AccessTokenTTLMinutes` 变量（2 处 `[FORK]`，见「十九」；另有角色四档等定制见「十六」） | 低 |
+| `common/init.go` | `initUserSessionSettings()` 增加 `ACCESS_TOKEN_TTL_MINUTES` 读取（1 处 `[FORK]`，见「十九」） | 低 |
+| `service/auth_token.go` | 删除硬编码 `AccessTokenTTL` 常量，`IssueAccessToken` 签发有效期改用 `common.AccessTokenTTLMinutes`（1 处 `[FORK]`，见「十九」） | 低，仅签发路径 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
@@ -1246,6 +1270,8 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 | `model/model_listing_cache_fork_test.go` | 快照重建、与库查询优先级一致、未就绪回退库查询（见「十四」） |
 | `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十七」） |
 | `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十七」） |
+| `common/access_token_ttl_fork_test.go` | `ACCESS_TOKEN_TTL_MINUTES` 可配：`120` 生效、非法 / `0` 回退默认 `DefaultAccessTokenTTLMinutes`(15)（见「十九」） |
+| `service/access_token_ttl_fork_test.go` | `IssueAccessToken` 实际签发的 `exp` 取自 `common.AccessTokenTTLMinutes`（`5` / `120` 均生效），锁定签发路径不被回退成硬编码 15 分钟（见「十九」） |
 
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
@@ -1261,7 +1287,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 293 处、89 个文件（含本分支新增，见「十二」～「十八」；口径见文末 `grep`）：
+**Go**：当前共 299 处、93 个文件（含本分支新增，见「十二」～「十九」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -1290,6 +1316,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `middleware/distributor.go` | 4 |
 | `controller/model_meta.go` | 4 |
 | `controller/channel_ability_fork.go` | 4 |
+| `common/constants.go` | 4 |
 | `service/security_verification_fork.go` | 3 |
 | `service/relay_error.go` | 3 |
 | `service/channel_select.go` | 3 |
@@ -1321,8 +1348,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/channel_priority_fork_test.go` | 2 |
 | `controller/channel_ability_fork_test.go` | 2 |
 | `controller/audit.go` | 2 |
-| `common/constants.go` | 2 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`common/access_token_ttl_fork_test.go`、`service/access_token_ttl_fork_test.go`、`common/init.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .
