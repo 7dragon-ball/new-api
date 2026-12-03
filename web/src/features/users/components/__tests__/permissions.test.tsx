@@ -195,3 +195,12 @@ it('admin cannot edit the audit permission even when the catalog is available', 
   await screen.findByDisplayValue('Managed admin')
   expect(screen.queryByRole('button', { name: label })).not.toBeInTheDocument()
 })
+
+it('system administrator (role 1000) can edit admin permissions like a super admin', async () => {
+  renderPermissions(1000, true)
+  await screen.findByDisplayValue('Managed admin')
+  const toggle = await screen.findByRole('button', { name: label })
+  await waitFor(() =>
+    expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  )
+})

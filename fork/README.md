@@ -878,11 +878,12 @@ myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可�
 `model/user.go`、`controller/user.go`、`controller/user_management_fork.go`、
 `controller/model_meta.go`、`controller/channel-test.go`、`model/audit_log.go`、
 `model/user_quota_adjustment.go`、`service/security_verification.go`、
-`service/security_verification_fork.go`、`service/user_notify.go`，以及 6 个角色相关测试。
+`service/security_verification_fork.go`、`service/user_notify.go`，以及 6 个角色相关测试，
+外加 `middleware/auth_test.go`（补 `1000` 档位放行断言）。
 另新增存量库迁移 `model/role_migration_fork.go`（及 `model/role_migration_fork_test.go`），
-在 `model/main.go` 的 `InitDB` master-only 段调用。
-前端配套（`web/`，让上游自带控制台认第四档 `1000`）改 25 个文件（18 个带 `[FORK]` 标记的
-代码文件 + 7 个语言包）：`lib/roles.ts`、
+在 `main.go` 的 `InitResources()` 内、`common.InitRedisClient()` 之后（master-only 段）调用。
+前端配套（`web/`，让上游自带控制台认第四档 `1000`）改 26 个文件（18 个带 `[FORK]` 标记的
+代码文件 + 7 个语言包 + 1 个用例）：`lib/roles.ts`、
 `features/users/constants.ts`（角色常量与徽标）、`lib/admin-permissions.ts`、
 `i18n/static-keys.ts`（登记 `System Admin` 动态键）、`components/profile-dropdown.tsx`、4 个路由守卫 `routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`
 与 `system-settings/route.tsx`、`features/usage-logs/audit/lib/audit-details.ts`（审计角色名 +
@@ -890,7 +891,9 @@ myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可�
 `features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、
 `features/model-pricing/api.ts`、`features/system-info/hooks/use-node-sync.ts`、
 `features/system-settings/request-policies/related-policy-link.tsx`、
-`features/usage-logs/components/usage-logs-provider.tsx`，以及 7 个 `i18n/locales/{en,zh,zh-TW,fr,ru,ja,vi}.json`
+`features/usage-logs/components/usage-logs-provider.tsx`、
+`features/users/components/__tests__/permissions.test.tsx`（补 `1000` 用例），
+以及 7 个 `i18n/locales/{en,zh,zh-TW,fr,ru,ja,vi}.json`
 （加 `System Admin` 标签键）。要点是「`>= ROLE.SUPER_ADMIN` 才算超管」——上游多处用 `===` 等值，
 `1000` 会被当成普通用户而丢掉超管 UI / 被重定向到 `/403`。
 
@@ -898,8 +901,15 @@ myRole > targetRole`）；差别只在 `target=1000`：严格 `>` 下无人可�
 
 ```bash
 go build ./...
-go test ./...   # controller / model / service 全绿
+go test ./middleware/... ./controller/... ./model/... ./service/...   # 全绿（含 middleware 的 1000 档位放行）
+(cd web && bun run typecheck && bun run build)                        # 前端 1000 档位改动
+(cd web && bun run test)                                              # 前端用例全绿
 ```
+
+`middleware/auth_test.go` 的 `TestDashboardAuthRejectsRedisRoleTampering` 角色表已加入 `1000`，
+断言 `RootAuth`/`AdminAuth` 对系统管理员放行（按 `>= RoleRootUser` 判定）；前端
+`features/users/components/__tests__/permissions.test.tsx` 增补 `1000`（系统管理员）可编辑
+管理员权限的用例。这两处专门覆盖「`1000` 不能被当成普通用户」这一改动的成败点。
 
 `model/user_multi_root_fork_test.go`、`controller/user_multi_root_fork_test.go`、
 `controller/user_unified_update_fork_test.go`、`controller/user_manage_test.go`、
