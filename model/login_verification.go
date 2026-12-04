@@ -76,7 +76,7 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 				return err
 			}
 			if existing != nil && existing.UserAuthVersion == session.UserAuthVersion {
-				err := reuseUserSessionWithTx(tx, existing, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt)
+				err := reuseUserSessionWithTx(tx, existing, session.LoginMethod, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt)
 				if err == nil {
 					*session = *existing
 					return nil

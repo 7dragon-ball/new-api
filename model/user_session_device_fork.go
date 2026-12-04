@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -52,24 +53,29 @@ func findReusableUserSession(db *gorm.DB, userID int, deviceID string, now int64
 	return &session, nil
 }
 
-// ReuseUserSession 复用会话：轮换 refresh 凭证、滑动有效期并刷新缓存快照。
-func ReuseUserSession(session *UserSession, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64) error {
-	if err := reuseUserSessionWithTx(DB, session, refreshHash, ip, userAgent, deviceID, lastActiveAt, expiresAt); err != nil {
+// ReuseUserSession 复用会话：轮换 refresh 凭证、滑动有效期、记录本次登录方式并刷新缓存快照。
+func ReuseUserSession(session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64) error {
+	if err := reuseUserSessionWithTx(DB, session, loginMethod, refreshHash, ip, userAgent, deviceID, lastActiveAt, expiresAt); err != nil {
 		return err
 	}
 	return publishCreatedUserSession(session, userSessionCacheDeadline())
 }
 
 // reuseUserSessionWithTx 只写库；缓存由事务提交后的 publishCreatedUserSession 统一刷新。
-func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64) error {
+func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64) error {
 	if session == nil || session.SID == "" || refreshHash == "" || lastActiveAt <= 0 || expiresAt <= lastActiveAt {
 		return ErrUserSessionInvalid
+	}
+	loginMethod = strings.TrimSpace(loginMethod)
+	if loginMethod == "" {
+		loginMethod = "unknown"
 	}
 	updates := map[string]any{
 		"device_id":             deviceID,
 		"refresh_hash":          refreshHash,
 		"previous_refresh_hash": "",
 		"previous_valid_until":  0,
+		"login_method":          loginMethod,
 		"ip":                    ip,
 		"user_agent":            userAgent,
 		"last_active_at":        lastActiveAt,
@@ -88,6 +94,7 @@ func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, refreshHash, ip, 
 	session.RefreshHash = refreshHash
 	session.PreviousRefreshHash = ""
 	session.PreviousValidUntil = 0
+	session.LoginMethod = loginMethod
 	session.IP = ip
 	session.UserAgent = userAgent
 	session.LastActiveAt = lastActiveAt

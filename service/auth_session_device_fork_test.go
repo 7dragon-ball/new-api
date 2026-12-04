@@ -23,10 +23,11 @@ func TestCreateLoginSessionWithDeviceReusesSession(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.UserSession{}).Count(&count).Error)
 	require.Equal(t, int64(1), count)
 
-	second, err := CreateLoginSessionWithDevice(user.Id, "password", "1.2.3.5", "agent-b", "device-a")
+	second, err := CreateLoginSessionWithDevice(user.Id, "passkey", "1.2.3.5", "agent-b", "device-a")
 	require.NoError(t, err)
 	assert.Equal(t, sid, second.Session.SID, "同设备应复用同一会话行")
 	assert.NotEqual(t, first.RefreshToken, second.RefreshToken, "复用时应轮换 refresh 凭证")
+	assert.Equal(t, "passkey", second.Session.LoginMethod, "复用应记录本次登录方式，供登录审计使用")
 
 	require.NoError(t, model.DB.Model(&model.UserSession{}).Count(&count).Error)
 	assert.Equal(t, int64(1), count, "复用不应新增会话行")
@@ -35,6 +36,7 @@ func TestCreateLoginSessionWithDeviceReusesSession(t *testing.T) {
 	require.NoError(t, model.DB.Where("sid = ?", sid).First(&row).Error)
 	assert.Equal(t, "device-a", row.DeviceID)
 	assert.Equal(t, "1.2.3.5", row.IP, "复用应刷新最近一次登录的 IP")
+	assert.Equal(t, "passkey", row.LoginMethod, "复用应把行内登录方式更新为本次方式")
 }
 
 // [FORK] 超过列宽的 device_id 必须归一后再查询，否则查询值与入库截断值不一致，复用永远命中不了。

@@ -94,7 +94,7 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 			return nil, err
 		}
 		if existing != nil && existing.UserAuthVersion == user.AuthVersion {
-			bundle, reused, err := reuseLoginSession(existing, ip, userAgent, deviceID, now)
+			bundle, reused, err := reuseLoginSession(existing, loginMethod, ip, userAgent, deviceID, now)
 			if err != nil {
 				return nil, err
 			}
@@ -132,9 +132,9 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 	return bundle, nil
 }
 
-// [FORK] 复用旧会话：轮换 refresh 凭证并滑动有效期。旧行若在两次查询之间失效，
+// [FORK] 复用旧会话：轮换 refresh 凭证、记录本次登录方式并滑动有效期。旧行若在两次查询之间失效，
 // 返回 reused=false 交给调用方走正常新建流程。
-func reuseLoginSession(session *model.UserSession, ip, userAgent, deviceID string, now int64) (*AuthBundle, bool, error) {
+func reuseLoginSession(session *model.UserSession, loginMethod, ip, userAgent, deviceID string, now int64) (*AuthBundle, bool, error) {
 	refreshSecret, err := common.GenerateRandomCharsKey(64)
 	if err != nil {
 		return nil, false, err
@@ -142,6 +142,7 @@ func reuseLoginSession(session *model.UserSession, ip, userAgent, deviceID strin
 	expiresAt := time.Unix(now, 0).Add(LoginSessionTTL).Unix()
 	if err := model.ReuseUserSession(
 		session,
+		loginMethod,
 		hashRefreshSecret(refreshSecret),
 		truncateAuthMetadata(ip, 64),
 		truncateAuthMetadata(userAgent, 512),

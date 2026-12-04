@@ -12,6 +12,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -255,10 +256,84 @@ func TestUserSessionDeviceIDUpgradeOnPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, found)
 	require.Equal(t, "new-sid", found.SID)
-	require.NoError(t, ReuseUserSession(found, strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-pg", now+20, now+86400))
+	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-pg", now+20, now+86400))
 
 	var after UserSession
 	require.NoError(t, db.Where("sid = ?", "new-sid").First(&after).Error)
 	require.Equal(t, strings.Repeat("c", 64), after.RefreshHash)
 	require.Equal(t, "2.2.2.2", after.IP)
+	require.Equal(t, "passkey", after.LoginMethod, "复用应记录本次登录方式")
+}
+
+// [FORK] MySQL 升级路径：真实 MySQL 上验证旧表升级、字段/索引、存量数据与复用 SQL。
+func TestUserSessionDeviceIDUpgradeOnMySQL(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_MYSQL_DSN not set")
+	}
+	previousDB := DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+	})
+
+	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	database := fmt.Sprintf("device_upgrade_%d", time.Now().UnixNano())
+	require.NoError(t, db.Exec("CREATE DATABASE IF NOT EXISTS "+database).Error)
+	require.NoError(t, db.Exec("USE "+database).Error)
+	t.Cleanup(func() { _ = db.Exec("DROP DATABASE " + database).Error })
+
+	require.NoError(t, db.AutoMigrate(&legacyUserSession{}))
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&legacyUserSession{
+		SID: "legacy-sid", UserID: 7, Version: 1, UserAuthVersion: 1, Status: "active",
+		RefreshHash: strings.Repeat("a", 64), LoginMethod: "password", IP: "1.1.1.1",
+		UserAgent: "old-agent", CreatedAt: now, LastActiveAt: now, ExpiresAt: now + 86400,
+	}).Error)
+
+	DB = db
+	common.SetDatabaseTypes(common.DatabaseTypeMySQL, common.DatabaseTypeMySQL)
+	require.NoError(t, DB.AutoMigrate(&UserSession{}))
+	require.NoError(t, DB.AutoMigrate(&UserSession{}))
+
+	var columnType string
+	require.NoError(t, db.Raw(`SELECT column_type FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND table_name = 'user_sessions' AND column_name = 'device_id'`).
+		Row().Scan(&columnType))
+	require.Equal(t, "varchar(64)", columnType)
+
+	var indexCount int64
+	require.NoError(t, db.Raw(`SELECT count(DISTINCT index_name) FROM information_schema.statistics
+		WHERE table_schema = DATABASE() AND table_name = 'user_sessions' AND index_name = 'idx_user_sessions_device_id'`).
+		Scan(&indexCount).Error)
+	require.Equal(t, int64(1), indexCount)
+
+	var legacy UserSession
+	require.NoError(t, db.Where("sid = ?", "legacy-sid").First(&legacy).Error)
+	require.Equal(t, int64(now), legacy.CreatedAt)
+	require.Equal(t, "", legacy.DeviceID)
+
+	require.NoError(t, db.Create(&UserSession{
+		SID: "new-sid", UserID: 7, Version: 1, UserAuthVersion: 1, Status: UserSessionStatusActive,
+		RefreshHash: strings.Repeat("b", 64), LoginMethod: "password", DeviceID: "dev-mysql",
+		CreatedAt: now, LastActiveAt: now, ExpiresAt: now + 86400,
+	}).Error)
+	found, err := FindReusableUserSession(7, "dev-mysql", now+10)
+	require.NoError(t, err)
+	require.NotNil(t, found)
+	require.Equal(t, "new-sid", found.SID)
+	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-mysql", now+20, now+86400))
+
+	var after UserSession
+	require.NoError(t, db.Where("sid = ?", "new-sid").First(&after).Error)
+	require.Equal(t, strings.Repeat("c", 64), after.RefreshHash)
+	require.Equal(t, "2.2.2.2", after.IP)
+	require.Equal(t, "passkey", after.LoginMethod)
 }

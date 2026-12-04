@@ -91,6 +91,7 @@ func LoginPasskeyFinish(c *gin.Context) {
 		FlowToken        string          `json:"flow_token"`
 		PasskeyFlowToken string          `json:"passkey_flow_token"`
 		Credential       json.RawMessage `json:"credential"`
+		DeviceID         string          `json:"device_id"`
 	}
 	if common.DecodeJson(c.Request.Body, &request) != nil || request.FlowToken == "" || request.PasskeyFlowToken == "" || len(request.Credential) == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -140,7 +141,7 @@ func LoginPasskeyFinish(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
-	bundle, migration, err := service.CompleteLoginVerification(request.FlowToken, verification, service.VerificationMethodPasskey, c.ClientIP(), c.Request.UserAgent())
+	bundle, migration, err := service.CompleteLoginVerificationWithDevice(request.FlowToken, verification, service.VerificationMethodPasskey, c.ClientIP(), c.Request.UserAgent(), request.DeviceID)
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return

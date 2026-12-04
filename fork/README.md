@@ -1121,8 +1121,13 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 - `service/login_verification.go` + `model/login_verification.go`：2FA 验证与 passkey 共用的
   `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建。
 - `controller/user.go`、`controller/login_verification.go`、`controller/passkey.go`：分别从
-  `/api/user/login`、`/api/user/login/verify`、`/api/user/passkey/login/finish` 的请求体读取 `device_id`；
-  passkey + 2FA 时仍需在 `/api/user/login/verify` 一并回传，OAuth/微信等跳转型登录不带该字段。
+  `/api/user/login`、`/api/user/login/verify`、`/api/user/login/passkey/finish`、
+  `/api/user/passkey/login/finish` 的请求体读取 `device_id`；OAuth/微信等跳转型登录不带该字段。
+- 复用旧行时同时把 `login_method` 更新为本次认证方式，否则登录审计会沿用首次登录的方法。
+
+**验证**：`go test ./model/ ./service/` 全绿。设备列升级用例覆盖 SQLite（默认）、PostgreSQL
+（`TEST_POSTGRES_DSN`）、MySQL（`TEST_MYSQL_DSN`）：旧表加列 + 索引、存量行保留、重复 AutoMigrate
+幂等、复用写入可用。
 
 **不加联合唯一索引**：SQLite / MySQL / PostgreSQL 的部分唯一索引不可移植；同设备并发登录的极端情况仍可能
 各插一条，由服务端 `USER_SESSION_ACTIVE_LIMIT` 兜底。存量无 `device_id` 的会话无法归并，等 30 天自然过期，
@@ -1266,7 +1271,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `service/auth_session.go` | 新增带 `device_id` 的登录入口，复用优先于上限检查；旧函数转调空设备（见「二十」） | 中，登录发会话主路径 |
 | `service/login_verification.go` | 新增 `VerifyLoginCodeWithDevice` / `CompleteLoginVerificationWithDevice`，旧函数转调（见「二十」） | 低 |
 | `controller/user.go` | `LoginRequest` 加 `device_id`；按设备选择复用分支（见「二十」，另有多 root / 部门 / 手机号定制） | 高 |
-| `controller/login_verification.go` | `/api/user/login/verify` 请求体加 `device_id` 并透传（见「二十」） | 低 |
+| `controller/login_verification.go` | `/api/user/login/verify`、`/api/user/login/passkey/finish` 请求体加 `device_id` 并透传（见「二十」） | 低 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
@@ -1316,8 +1321,8 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十七」） |
 | `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十七」） |
 | `model/user_session_device_fork.go` | 同用户同设备会话查找与复用（DB + 事务内），含缓存刷新（见「二十」） |
-| `model/user_session_device_fork_test.go` | 二次验证登录流程复用旧行、跳过上限与新建（见「二十」） |
-| `service/auth_session_device_fork_test.go` | 同设备复用、轮换凭证、复用跳过上限、不同设备仍受限、旧入口仍每次新建（见「二十」） |
+| `model/user_session_device_fork_test.go` | 二次验证登录流程复用旧行、跳过上限与新建；SQLite / PostgreSQL / MySQL 升级路径（加列、索引、幂等、存量行、复用写入）（见「二十」） |
+| `service/auth_session_device_fork_test.go` | 同设备复用、轮换凭证、更新登录方式、复用跳过上限、不同设备仍受限、旧入口仍每次新建（见「二十」） |
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 
