@@ -3,7 +3,7 @@
 本仓库是 [New API](https://github.com/QuantumNous/new-api)（AI API 网关）的 fork，在上面做了多组
 后端定制：支持多个超级管理员（root）、在 `users` 表记录真实的最近调用时刻、把部门归属从业务库
 搬到 `new_api` 库、把手机号也搬进 `new_api.users`、日志记录上游密钥指纹、批量重置用户密码、
-按供应关系设优先级。各组细节见下方「定制清单」。
+按供应关系设优先级、创建 Token 时回带 id 与明文 key。各组细节见下方「定制清单」。
 
 **定制直接写在源码里，以 `// [FORK]` 标记。** 没有补丁目录，也没有 `git am` 重放步骤。
 本文件是唯一的定制登记册：哪几处与上游不同、为什么不同、merge 上游时怎么保住它们。
@@ -1103,7 +1103,89 @@ bookworm 最新补丁包，因此**构建当天**的镜像会带上当时的最�
 本仓库前端刷新阈值取自服务端下发的 `access_expires_at`，不硬编码 15 分钟，无需同步。将来若接入其它客户端或网关，
 其自身硬编码的「提前刷新」阈值需自行核对（刷新本身无害，只是更频繁）。
 
-### 二十、同用户同设备登录复用会话（`feat/session-device-reuse`）
+### 二十、创建 Token 的响应回带 id 与明文 key（`feat/token-create-returns-key`）
+
+**上游行为**：`POST /api/token/` 成功时只回 `{"success": true, "message": ""}` —— **`data` 都没有**，
+既不给新建令牌的 `id`，也不给 `key`。要拿明文得再调 `POST /api/token/:id/key`，而前端连 id 都不知道，
+只能重拉列表取第一条（`GetAllUserTokens` 按 `id desc`）。
+
+**需求**：`token-master` 的管理端与个人端改成「密钥一律不可揭示」后，创建成功那一屏是用户唯一能拿到
+自己 key 的地方。原先的重拉列表方案有两个问题：① 依赖上游排序（虽然 `Order("id desc")` 是原生写法、
+不是 fork 加的，但仍是跨仓隐性契约）；② **同用户并发创建会取错** —— 多标签页或双击保存时，两个请求
+各自重拉都看到同一个「最新」令牌，A 的弹窗展示的是 B 建的那把。用户按「用途 A / 额度 100」点的保存，
+拿到却是另一把，用途额度全对不上。
+
+**做法**：`AddToken` 末尾把裸 `c.JSON` 换成 `common.ApiSuccess`，响应带 `{"id": cleanToken.Id, "key": cleanToken.Key}`。
+`cleanToken.Id` 在上一行 `params["id"] = cleanToken.Id` 里本来就已经有，不需要额外查库。
+
+- **必须是 `common.ApiSuccess`，不能继续用裸 `c.JSON`**：前端 `request<T>` 解的是 `data` 字段，
+  平铺在顶层的 `id` / `key` 取不到。
+- **`key` 是 48 位裸值、不带 `sk-`**：与 `POST /api/token/:id/key` 的 `data.key` 同口径，
+  `tokens.key` 存的就是裸值（`common.GenerateKey()` = `GenerateRandomCharsKey(48)`，字符集 `0-9a-zA-Z`）。
+- **失败路径一律不带 `data`**：`AddToken` 前面每个 `return` 走的都是 `ApiErrorT` / `ApiError`，
+  响应体只有 `success` / `message`，不会让前端拿到空 id 去查一个不存在的令牌。有测试钉住。
+- **明文按调用方分流**：`id` 给所有调用方，`key` 只给「浏览器会话 / legacy 令牌 /
+  显式带 `api_key:reveal` 的访问令牌」。三者都没有、但带着 `api_key:write` 的 scoped 令牌只回 `id`。
+  不这样做就是进一级权限提升：`POST /api/token/` 只要 `api_key:write`，而 `POST /api/token/:id/key`、
+  `POST /api/token/batch/keys` 都要 `api_key:reveal`——write-only 令牌可以靠创建响应拿到一把能直接
+  消耗本人额度的明文，等于绕过 reveal 要求。判断依据是 `middleware/auth.go` 写进 context 的三个 key：
+  `use_access_token` / `access_token_legacy` / `access_token_scopes`。
+
+**为什么不选「只回 id、前端再调 `/:id/key`」**：多一次往返；且 `/api/token/:id/key` 挂着
+`CriticalRateLimit`（`router/api-router.go`），多消耗一次紧的限流额度；还会多一条 `token.key_view`
+审计——而创建者就是本人、同一个请求内，那条审计没有信息增量。直接回明文更短也更准。
+
+**为什么敢把明文放进创建响应**：核实过响应体不落任何地方。
+
+- `middleware/audit.go` 的 `TokenOperationAudit` 只把 body 缓存在内存（≤64KB）里解析 `success`
+  字段，注释明写 "neither bodies nor raw errors are persisted"；`auditResponseSuccess` 之外没有任何
+  把 body 写进 `entry.Content` / `entry.Other` 的路径（`grep 'writer\.body' middleware/audit.go` 可复核）。
+- BFF 透传代理（`token-master/bff/src/modules/newapi/newapi-proxy.controller.ts`）不记响应体。
+- nginx `access_log` 只记 URL 与方法，POST body 默认不记。
+
+**已知取舍**：创建路由只补了 `middleware.DisableCache()`（CR R2），没补 `CriticalRateLimit()`。
+
+- **限流不能直接加**：`CT` 桶是 20 次/20 分钟、**按 IP 全局计**（`common/constants.go`
+  `CriticalRateLimitNum`），而控制台批量创建是循环发请求（`web/src/features/keys/components/api-keys-mutate-drawer.tsx`
+  的 `for i < tokenCount`），加上去会打断批量创建。限流若要加，得另设按用户的独立桶。
+- **`DisableCache` 已补**：`router/api-router.go` 的 `POST /api/token/` 现在与 `/:id/key`、`/batch/keys`
+  一致地带 `Cache-Control: no-store`。含密响应不该有两种口径；这一行没有批量创建的副作用。
+
+**风险**：这是本 fork 唯一一处**批量下发到创建响应**的明文。任何人给 `AddToken` 附近加 body 日志
+都会泄全站密钥，代码里已加 `[FORK]` 注释声明。真出事时先查 `AddToken` 附近有没有新增 logger。
+
+**改动**：`controller/token.go`（2 处 `[FORK]`，`AddToken` 响应体与明文分流）；
+`controller/token_test.go` 新增三条（3 处 `[FORK]`）：
+`TestAddTokenReturnsIdAndPlaintextKey`（响应 id = 库里 id、key 为 48 位明文、不含 `****`、不带 `sk-`）、
+`TestAddTokenFailureHasNoData`（超长 name 命中第一道校验时响应不带 `data`）、
+`TestAddTokenKeyOnlyForCallersAllowedToReveal`（经真实路由 + `UserAuth`：write-only 令牌只回 `id`，
+带 `api_key:reveal` 才回 `key`）；
+`router/api-router.go`（创建路由补 `middleware.DisableCache()`）。
+
+**验证**：
+
+```bash
+export PATH="/opt/homebrew/bin:$PATH"
+GOWORK=off go test ./controller -run 'TestAddToken' -count=1 -v
+GOWORK=off go test ./controller -count=1                     # 全包，含既有 AddToken 调用
+GOWORK=off go test ./router -count=1
+GOWORK=off go build ./... && GOWORK=off go vet ./controller ./router
+grep -n 'writer\.body' middleware/audit.go                    # 只应出现在 auditResponseSuccess 与长度判断处
+```
+
+变异验证（临时改完即还原，工作树无残留）：
+
+- 把 `key` 换成 `GetMaskedKey()` → `TestAddTokenReturnsIdAndPlaintextKey` 的 4 条断言同时变红；
+- 把超长 name 分支改回 `ApiSuccess` → `TestAddTokenFailureHasNoData` 变红；
+- 把分流改成无条件 `data["key"] = cleanToken.Key` → `TestAddTokenKeyOnlyForCallersAllowedToReveal`
+  的 `write-only` 子用例变红（响应里出现了 48 位明文）。
+
+**部署**：不改表、不改 AutoMigrate，**但必须重新构建并替换网关镜像**。旧镜像仍只回 `success`，
+前端 `createToken` 拿到的 `data` 是 `undefined`；`token-master/web` 的 `createdKeyFromCreateResult`
+对它返回 null、不打开「创建成功」弹窗（不崩，但用户看不到 key）。人工冒烟：在个人端创建一把密钥，
+响应 `data` 应有正整数 `id` 与 48 位 `key`、不含 `****`、不带 `sk-`。
+
+### 二十一、同用户同设备登录复用会话（`feat/session-device-reuse`）
 
 **问题**：上游每次登录成功都 INSERT 一条 `user_sessions`，只有主动登出或 30 天到期才释放；默认单用户
 活跃上限 `USER_SESSION_ACTIVE_LIMIT=50`，且超限是**拒绝登录（409 `AUTH_SESSION_LIMIT`）**而非踢最旧。
@@ -1293,12 +1375,12 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `docs/authentication.md` | Access Token 有效期说明改为「默认 15 分钟、可经 `ACCESS_TOKEN_TTL_MINUTES` 配置」（见「十九」；该文件早前已因登录会话定制被改） | 低 |
 | `common/user_session_test.go` | 上游测试文件：新增 `TestAccessTokenTTLMinutesFromEnv`，覆盖 `ACCESS_TOKEN_TTL_MINUTES` 的正值 / 非法 / `0` / 上界 / 超上限回退（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
 | `service/auth_token_test.go` | 上游测试文件：新增 `TestIssueAccessTokenUsesConfiguredTTLMinutes`，锁定签发 `exp` 取自 `common.AccessTokenTTLMinutes`（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
-| `model/user_session.go` | `UserSession` 加 `DeviceID` 字段与普通索引（1 处 `[FORK]`，见「二十」） | 低，AutoMigrate 加列 |
-| `model/login_verification.go` | `CreateUserSessionFromLoginFlow` 事务内先查同设备会话，命中则复用并跳过上限与新建，回传 `reused`（2 处 `[FORK]`，见「二十」） | 中，登录发会话主路径 |
-| `service/auth_session.go` | 新增带 `device_id` 的登录入口，复用优先于上限检查；旧函数转调空设备（见「二十」） | 中，登录发会话主路径 |
-| `service/login_verification.go` | 新增 `VerifyLoginCodeWithDevice` / `CompleteLoginVerificationWithDevice`，旧函数转调（见「二十」） | 低 |
-| `controller/user.go` | `LoginRequest` 加 `device_id`；按设备选择复用分支（见「二十」，另有多 root / 部门 / 手机号定制） | 高 |
-| `controller/login_verification.go` | `/api/user/login/verify`、`/api/user/login/passkey/finish` 请求体加 `device_id` 并透传（见「二十」） | 低 |
+| `model/user_session.go` | `UserSession` 加 `DeviceID` 字段与普通索引（1 处 `[FORK]`，见「二十一」） | 低，AutoMigrate 加列 |
+| `model/login_verification.go` | `CreateUserSessionFromLoginFlow` 事务内先查同设备会话，命中则复用并跳过上限与新建，回传 `reused`（2 处 `[FORK]`，见「二十一」） | 中，登录发会话主路径 |
+| `service/auth_session.go` | 新增带 `device_id` 的登录入口，复用优先于上限检查；旧函数转调空设备（见「二十一」） | 中，登录发会话主路径 |
+| `service/login_verification.go` | 新增 `VerifyLoginCodeWithDevice` / `CompleteLoginVerificationWithDevice`，旧函数转调（见「二十一」） | 低 |
+| `controller/user.go` | `LoginRequest` 加 `device_id`；按设备选择复用分支（见「二十一」，另有多 root / 部门 / 手机号定制） | 高 |
+| `controller/login_verification.go` | `/api/user/login/verify`、`/api/user/login/passkey/finish` 请求体加 `device_id` 并透传（见「二十一」） | 低 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
@@ -1347,9 +1429,9 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `model/model_listing_cache_fork_test.go` | 快照重建、与库查询优先级一致、未就绪回退库查询（见「十四」） |
 | `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十七」） |
 | `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十七」） |
-| `model/user_session_device_fork.go` | 同用户同设备会话查找与复用（DB + 事务内），含缓存刷新（见「二十」） |
-| `model/user_session_device_fork_test.go` | 二次验证登录流程复用旧行、跳过上限与新建；SQLite / PostgreSQL / MySQL 升级路径（加列、索引、幂等、存量行、复用写入）（见「二十」） |
-| `service/auth_session_device_fork_test.go` | 同设备复用、轮换凭证、更新登录方式、复用跳过上限、不同设备仍受限、旧入口仍每次新建（见「二十」） |
+| `model/user_session_device_fork.go` | 同用户同设备会话查找与复用（DB + 事务内），含缓存刷新（见「二十一」） |
+| `model/user_session_device_fork_test.go` | 二次验证登录流程复用旧行、跳过上限与新建；SQLite / PostgreSQL / MySQL 升级路径（加列、索引、幂等、存量行、复用写入）（见「二十一」） |
+| `service/auth_session_device_fork_test.go` | 同设备复用、轮换凭证、更新登录方式、复用跳过上限、不同设备仍受限、旧入口仍每次新建（见「二十一」） |
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 
@@ -1364,7 +1446,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 340 处、103 个文件（含本分支新增，见「十二」～「二十」；口径见文末 `grep`）：
+**Go**：当前共 345 处、105 个文件（含本分支新增，见「十二」～「二十一」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -1372,11 +1454,11 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `model/user.go` | 20 |
 | `model/role_migration_fork_test.go` | 15 |
 | `model/channel_priority_cache_fork_test.go` | 13 |
+| `model/user_session_device_fork_test.go` | 12 |
 | `service/security_verification.go` | 9 |
 | `model/channel_ability_fork.go` | 9 |
 | `relaykit/types/error.go` | 7 |
 | `model/channel_ability_fork_test.go` | 7 |
-| `model/user_session_device_fork_test.go` | 12 |
 | `model/user_last_called_fork_test.go` | 6 |
 | `model/department_fork.go` | 6 |
 | `controller/department_fork.go` | 6 |
@@ -1402,6 +1484,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `service/channel_select.go` | 3 |
 | `service/channel_affinity_template_test.go` | 3 |
 | `router/channel-router.go` | 3 |
+| `controller/token_test.go` | 3 |
 | `model/user_auth_cache.go` | 3 |
 | `model/redemption.go` | 3 |
 | `model/ability.go` | 3 |
@@ -1434,6 +1517,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/audit.go` | 2 |
 | `controller/auth_flow_test.go` | 2 |
 | `controller/passkey.go` | 2 |
+| `controller/token.go` | 2 |
 | `common/init.go` | 2 |
 | `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`common/user_session_test.go`、`service/auth_token_test.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
@@ -1588,10 +1672,15 @@ docker build \
 
 ## 新增接口能力
 
+- `POST /api/token/` 成功时 `data` 多了 `{"id": <新令牌 id>, "key": "<48 位明文>"}`（上游只回
+  `success`/`message`）。`key` 是裸值、不带 `sk-`，与 `POST /api/token/:id/key` 同口径；
+  **只有浏览器会话、legacy 令牌或带 `api_key:reveal` 的访问令牌能拿到 `key`**，仅有 `api_key:write`
+  的 scoped 令牌只拿到 `id`；失败路径不带 `data`。响应带 `Cache-Control: no-store`。该路由仍未加
+  `CriticalRateLimit`，原因见「定制清单 · 二十」的「已知取舍」。
 - `POST /api/user/login`、`POST /api/user/login/verify`、`POST /api/user/login/passkey/finish`、
   `POST /api/user/passkey/login/finish` 的请求体多接受可选 `device_id`（≤64 字符，服务端去首尾空白后
   截断）。同用户同设备命中未过期活跃会话时复用该会话（同 `sid`）并轮换 refresh 凭证，不再新增会话、
-  不占活跃/签发配额；不传或空值行为与上游一致（每次登录新建）。见「定制清单 · 二十」。
+  不占活跃/签发配额；不传或空值行为与上游一致（每次登录新建）。见「定制清单 · 二十一」。
 - `POST /api/user/manage` 的 `action` 多了 `grant_root`、`revoke_root`。请求体形如
   `{"id": <目标用户 id>, "action": "grant_root"}`，需带 `X-Security-Proof`
   （scope `admin.user.manage`，context `{"user_id", "action"}`）。
