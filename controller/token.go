@@ -385,10 +385,10 @@ func AddToken(c *gin.Context) {
 	}
 	params["id"] = cleanToken.Id
 	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
+	// [FORK] 回带 id 与明文 key：前端创建成功后要立刻展示一次完整密钥（列表与详情只给掩码），
+	// 靠重拉列表取最新一条在并发创建时会取错。key 是 48 位裸值，与 POST /api/token/:id/key 同口径。
+	// 明文只出现在这里：禁止把本响应体写进任何日志或审计（TokenOperationAudit 目前只读 success，不落 body）。
+	common.ApiSuccess(c, gin.H{"id": cleanToken.Id, "key": cleanToken.Key})
 }
 
 func DeleteToken(c *gin.Context) {

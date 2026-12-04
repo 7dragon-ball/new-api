@@ -1169,3 +1169,42 @@ func verifyAPITokenAudit(t *testing.T) {
 		assert.EqualValues(t, 1, count)
 	})
 }
+
+// [FORK] 创建响应回带 id 与明文 key：前端据此直接展示「创建成功」弹窗，
+// 不再重拉列表猜哪条是最新令牌（并发创建时会取错）。
+func TestAddTokenReturnsIdAndPlaintextKey(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	body := map[string]any{"name": "created-with-key", "owner": "team-a", "expired_time": -1, "unlimited_quota": true}
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, 1)
+	AddToken(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+
+	var data struct {
+		Id  int    `json:"id"`
+		Key string `json:"key"`
+	}
+	require.NoError(t, common.Unmarshal(response.Data, &data))
+
+	var saved model.Token
+	require.NoError(t, db.Where("name = ?", "created-with-key").First(&saved).Error)
+	assert.Equal(t, saved.Id, data.Id, "响应 id 必须是库里那条")
+	assert.Equal(t, saved.Key, data.Key, "响应 key 必须是明文、且与库里一致")
+	assert.Len(t, data.Key, 48, "上游 GenerateKey 固定 48 位")
+	assert.NotContains(t, data.Key, "****", "不能是掩码")
+	assert.False(t, strings.HasPrefix(data.Key, "sk-"), "与 POST /api/token/:id/key 同口径：裸值不带 sk-")
+}
+
+// [FORK] 创建失败时不得带出 data：前端拿到空 id 会去查一个不存在的令牌。
+func TestAddTokenFailureHasNoData(t *testing.T) {
+	setupTokenControllerTestDB(t)
+	// name 超 50 字节，命中 AddToken 的第一道校验
+	body := map[string]any{"name": strings.Repeat("长", 20), "expired_time": -1, "unlimited_quota": true}
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, 1)
+	AddToken(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.False(t, response.Success)
+	assert.Empty(t, response.Data, "失败响应不能带 data")
+}
