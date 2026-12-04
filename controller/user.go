@@ -35,11 +35,6 @@ type LoginRequest struct {
 	DeviceID string `json:"device_id"`
 }
 
-// [FORK] loginDeviceID 读取请求体带来的设备标识，空值表示不启用复用。
-func loginDeviceID(c *gin.Context) string {
-	return strings.TrimSpace(c.GetString("login_device_id"))
-}
-
 func GetPasswordEncryptionKey(c *gin.Context) {
 	if !common.PasswordLoginEncryptionEnabled {
 		common.ApiSuccess(c, gin.H{"enabled": false})
@@ -183,40 +178,24 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 		return
 	}
 	var bundle *service.AuthBundle
-	deviceID := loginDeviceID(c)
+	// [FORK] 设备标识来自请求体，空值表示不启用同设备复用。
+	deviceID := strings.TrimSpace(c.GetString("login_device_id"))
 	if expectedAuthVersion > 0 {
-		if deviceID != "" {
-			bundle, err = service.CreateLoginSessionAtAuthVersionWithDevice(
-				user.Id,
-				expectedAuthVersion,
-				loginMethodFromContext(c),
-				c.ClientIP(),
-				c.Request.UserAgent(),
-				deviceID,
-			)
-		} else {
-			bundle, err = service.CreateLoginSessionAtAuthVersion(
-				user.Id,
-				expectedAuthVersion,
-				loginMethodFromContext(c),
-				c.ClientIP(),
-				c.Request.UserAgent(),
-			)
-		}
-	} else if deviceID != "" {
-		bundle, err = service.CreateLoginSessionWithDevice(
+		bundle, err = service.CreateLoginSessionAtAuthVersionWithDevice(
 			user.Id,
+			expectedAuthVersion,
 			loginMethodFromContext(c),
 			c.ClientIP(),
 			c.Request.UserAgent(),
 			deviceID,
 		)
 	} else {
-		bundle, err = service.CreateLoginSession(
+		bundle, err = service.CreateLoginSessionWithDevice(
 			user.Id,
 			loginMethodFromContext(c),
 			c.ClientIP(),
 			c.Request.UserAgent(),
+			deviceID,
 		)
 	}
 	if err != nil {

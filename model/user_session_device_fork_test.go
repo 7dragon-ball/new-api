@@ -55,7 +55,7 @@ func TestCreateUserSessionFromLoginFlowReusesDeviceSession(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
 	}))
 
@@ -69,6 +69,9 @@ func TestCreateUserSessionFromLoginFlowReusesDeviceSession(t *testing.T) {
 	require.NoError(t, DB.Where("sid = ?", fresh.SID).First(&row).Error)
 	assert.Equal(t, "rotated-hash", row.RefreshHash)
 	assert.Equal(t, "10.0.0.1", row.IP)
+	// 被替换的旧 refresh 凭证必须保留轮换宽限，否则并发登录时先返回的凭证会被立即作废。
+	assert.Equal(t, existing.RefreshHash, row.PreviousRefreshHash)
+	assert.Equal(t, now+30, row.PreviousValidUntil)
 }
 
 // [FORK] 设备旧会话的认证版本与本次登录不一致（如改密后）时不得复用，必须新建会话行。
@@ -105,7 +108,7 @@ func TestCreateUserSessionFromLoginFlowSkipsStaleDeviceSession(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
 	}))
 
@@ -113,6 +116,94 @@ func TestCreateUserSessionFromLoginFlowSkipsStaleDeviceSession(t *testing.T) {
 	var count int64
 	require.NoError(t, DB.Model(&UserSession{}).Where("user_id = ?", 9102).Count(&count).Error)
 	assert.Equal(t, int64(2), count, "应新建会话行而不是复用旧行")
+}
+
+// [FORK] device_id 只在同一用户内生效：其他用户携带同一 device_id 不得命中并轮换别人的会话行。
+func TestCreateUserSessionFromLoginFlowDoesNotReuseAcrossUsers(t *testing.T) {
+	setupUserSessionTest(t)
+	createUserSessionTestUser(t, 9103, 1)
+	createUserSessionTestUser(t, 9104, 1)
+	now := time.Now().Unix()
+
+	other := newTestUserSession("other-user-existing", 9103, now)
+	other.DeviceID = "device-shared"
+	require.NoError(t, DB.Create(other).Error)
+
+	token, _, err := CreateAuthFlow(AuthFlowCreate{
+		Purpose:   AuthFlowPurposeLoginVerification,
+		UserId:    9104,
+		Payload:   `{"auth_version":1,"login_method":"password"}`,
+		ExpiresAt: time.Now().Add(time.Minute),
+	})
+	require.NoError(t, err)
+
+	fresh := &UserSession{
+		SID:             "cross-user-new",
+		UserID:          9104,
+		Version:         1,
+		UserAuthVersion: 1,
+		Status:          UserSessionStatusActive,
+		RefreshHash:     "cross-user-hash",
+		LoginMethod:     "password",
+		IP:              "10.0.0.3",
+		UserAgent:       "cross-user-agent",
+		DeviceID:        "device-shared",
+		CreatedAt:       now,
+		LastActiveAt:    now,
+		ExpiresAt:       now + 3600,
+	}
+	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+		return nil
+	}))
+
+	assert.Equal(t, "cross-user-new", fresh.SID, "不得复用其他用户的会话")
+	var otherRow UserSession
+	require.NoError(t, DB.Where("sid = ?", "other-user-existing").First(&otherRow).Error)
+	assert.Equal(t, other.RefreshHash, otherRow.RefreshHash, "其他用户的会话凭证不得被轮换")
+}
+
+// [FORK] 已退出（revoked）的同设备会话不得被复用，必须新建行。
+func TestCreateUserSessionFromLoginFlowSkipsRevokedDeviceSession(t *testing.T) {
+	setupUserSessionTest(t)
+	createUserSessionTestUser(t, 9105, 1)
+	now := time.Now().Unix()
+
+	revoked := newTestUserSession("revoked-existing", 9105, now)
+	revoked.DeviceID = "device-revoked"
+	revoked.RevokedAt = now
+	require.NoError(t, DB.Create(revoked).Error)
+
+	token, _, err := CreateAuthFlow(AuthFlowCreate{
+		Purpose:   AuthFlowPurposeLoginVerification,
+		UserId:    9105,
+		Payload:   `{"auth_version":1,"login_method":"password"}`,
+		ExpiresAt: time.Now().Add(time.Minute),
+	})
+	require.NoError(t, err)
+
+	fresh := &UserSession{
+		SID:             "revoked-new",
+		UserID:          9105,
+		Version:         1,
+		UserAuthVersion: 1,
+		Status:          UserSessionStatusActive,
+		RefreshHash:     "revoked-new-hash",
+		LoginMethod:     "password",
+		IP:              "10.0.0.4",
+		UserAgent:       "revoked-agent",
+		DeviceID:        "device-revoked",
+		CreatedAt:       now,
+		LastActiveAt:    now,
+		ExpiresAt:       now + 3600,
+	}
+	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+		return nil
+	}))
+
+	assert.Equal(t, "revoked-new", fresh.SID, "已退出的会话不得被复用")
+	var count int64
+	require.NoError(t, DB.Model(&UserSession{}).Where("user_id = ?", 9105).Count(&count).Error)
+	assert.Equal(t, int64(2), count, "应新建会话行")
 }
 
 // legacyUserSession 复制上游旧版 user_sessions 结构（不含 device_id），用于升级路径验证。
@@ -256,7 +347,7 @@ func TestUserSessionDeviceIDUpgradeOnPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, found)
 	require.Equal(t, "new-sid", found.SID)
-	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-pg", now+20, now+86400))
+	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-pg", now+20, now+86400, 30*time.Second))
 
 	var after UserSession
 	require.NoError(t, db.Where("sid = ?", "new-sid").First(&after).Error)
@@ -329,7 +420,7 @@ func TestUserSessionDeviceIDUpgradeOnMySQL(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, found)
 	require.Equal(t, "new-sid", found.SID)
-	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-mysql", now+20, now+86400))
+	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-mysql", now+20, now+86400, 30*time.Second))
 
 	var after UserSession
 	require.NoError(t, db.Where("sid = ?", "new-sid").First(&after).Error)

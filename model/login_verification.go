@@ -50,7 +50,7 @@ func getUserVerificationState(tx *gorm.DB, userID int, forUpdate bool) (*UserVer
 // the resulting session together. The user lock serializes credential changes
 // and session issuance, including the per-user session limits. validate runs
 // inside the transaction and may write through tx.
-func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate func(*gorm.DB, *AuthFlow, *UserVerificationState) error) error {
+func CreateUserSessionFromLoginFlow(token string, session *UserSession, grace time.Duration, validate func(*gorm.DB, *AuthFlow, *UserVerificationState) error) error { // [FORK] 增加 grace：同设备复用会话时的 refresh 轮换宽限
 	if session == nil || validate == nil {
 		return ErrUserSessionInvalid
 	}
@@ -76,7 +76,7 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 				return err
 			}
 			if existing != nil && existing.UserAuthVersion == session.UserAuthVersion {
-				err := reuseUserSessionWithTx(tx, existing, session.LoginMethod, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt)
+				err := reuseUserSessionWithTx(tx, existing, session.LoginMethod, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt, grace)
 				if err == nil {
 					*session = *existing
 					return nil

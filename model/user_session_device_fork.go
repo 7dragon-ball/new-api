@@ -54,50 +54,72 @@ func findReusableUserSession(db *gorm.DB, userID int, deviceID string, now int64
 }
 
 // ReuseUserSession 复用会话：轮换 refresh 凭证、滑动有效期、记录本次登录方式并刷新缓存快照。
-func ReuseUserSession(session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64) error {
-	if err := reuseUserSessionWithTx(DB, session, loginMethod, refreshHash, ip, userAgent, deviceID, lastActiveAt, expiresAt); err != nil {
+func ReuseUserSession(session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64, grace time.Duration) error {
+	if err := reuseUserSessionWithTx(DB, session, loginMethod, refreshHash, ip, userAgent, deviceID, lastActiveAt, expiresAt, grace); err != nil {
 		return err
 	}
 	return publishCreatedUserSession(session, userSessionCacheDeadline())
 }
 
 // reuseUserSessionWithTx 只写库；缓存由事务提交后的 publishCreatedUserSession 统一刷新。
-func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64) error {
+//
+// [FORK] 轮换对齐 RotateUserSessionRefresh：UPDATE 以读到的 refresh_hash 做 CAS，并把旧
+// hash 写入 previous_refresh_hash + 宽限期。否则同设备两次登录并发到达时后写者会直接作废
+// 先返回的 refresh 凭证，客户端在下一次刷新时被登出。CAS 冲突时重读该行按最新 hash 重试，
+// 重试仍失败才返回 ErrUserSessionInactive，由调用方回退新建。
+func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64, grace time.Duration) error {
 	if session == nil || session.SID == "" || refreshHash == "" || lastActiveAt <= 0 || expiresAt <= lastActiveAt {
+		return ErrUserSessionInvalid
+	}
+	graceSeconds := int64(grace / time.Second)
+	if graceSeconds < 0 {
 		return ErrUserSessionInvalid
 	}
 	loginMethod = strings.TrimSpace(loginMethod)
 	if loginMethod == "" {
 		loginMethod = "unknown"
 	}
-	updates := map[string]any{
-		"device_id":             deviceID,
-		"refresh_hash":          refreshHash,
-		"previous_refresh_hash": "",
-		"previous_valid_until":  0,
-		"login_method":          loginMethod,
-		"ip":                    ip,
-		"user_agent":            userAgent,
-		"last_active_at":        lastActiveAt,
-		"expires_at":            expiresAt,
+	for range 3 {
+		presentedHash := session.RefreshHash
+		updates := map[string]any{
+			"device_id":             deviceID,
+			"refresh_hash":          refreshHash,
+			"previous_refresh_hash": presentedHash,
+			"previous_valid_until":  lastActiveAt + graceSeconds,
+			"login_method":          loginMethod,
+			"ip":                    ip,
+			"user_agent":            userAgent,
+			"last_active_at":        lastActiveAt,
+			"expires_at":            expiresAt,
+		}
+		res := tx.Model(&UserSession{}).
+			Where("sid = ? AND status = ? AND revoked_at = 0 AND expires_at > ? AND refresh_hash = ?",
+				session.SID, UserSessionStatusActive, lastActiveAt, presentedHash).
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected > 0 {
+			session.DeviceID = deviceID
+			session.RefreshHash = refreshHash
+			session.PreviousRefreshHash = presentedHash
+			session.PreviousValidUntil = lastActiveAt + graceSeconds
+			session.LoginMethod = loginMethod
+			session.IP = ip
+			session.UserAgent = userAgent
+			session.LastActiveAt = lastActiveAt
+			session.ExpiresAt = expiresAt
+			return nil
+		}
+		// 该行在两次查询之间被并发轮换或吊销：重读后按最新 hash 再试。
+		var current UserSession
+		if err := tx.Where("sid = ?", session.SID).First(&current).Error; err != nil {
+			return err
+		}
+		if current.Status != UserSessionStatusActive || current.RevokedAt != 0 || current.ExpiresAt <= lastActiveAt {
+			return ErrUserSessionInactive
+		}
+		*session = current
 	}
-	res := tx.Model(&UserSession{}).
-		Where("sid = ? AND status = ? AND revoked_at = 0 AND expires_at > ?", session.SID, UserSessionStatusActive, lastActiveAt).
-		Updates(updates)
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return ErrUserSessionInactive
-	}
-	session.DeviceID = deviceID
-	session.RefreshHash = refreshHash
-	session.PreviousRefreshHash = ""
-	session.PreviousValidUntil = 0
-	session.LoginMethod = loginMethod
-	session.IP = ip
-	session.UserAgent = userAgent
-	session.LastActiveAt = lastActiveAt
-	session.ExpiresAt = expiresAt
-	return nil
+	return ErrUserSessionInactive
 }

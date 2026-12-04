@@ -149,6 +149,7 @@ func reuseLoginSession(session *model.UserSession, loginMethod, ip, userAgent, d
 		deviceID,
 		now,
 		expiresAt,
+		RefreshReplayWindow,
 	); err != nil {
 		if errors.Is(err, model.ErrUserSessionInactive) {
 			return nil, false, nil

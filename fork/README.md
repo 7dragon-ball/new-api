@@ -1115,22 +1115,40 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 - `model/user_session.go`：`UserSession` 新增 `DeviceID`（`varchar(64)`，普通索引 `idx_user_sessions_device_id`）。
   属 AutoMigrate 列，无需手写迁移。
 - `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内版本。
+  轮换用 `UPDATE ... WHERE refresh_hash = 读到的旧 hash` 做 CAS，并把旧 hash 写入
+  `previous_refresh_hash` + `previous_valid_until`（`service.RefreshReplayWindow`）；
+  同设备两次登录并发时，后写者不会直接作废先返回的 refresh 凭证。CAS 冲突重读该行重试，
+  3 次仍失败才回退新建。
 - `service/auth_session.go`：新增 `CreateLoginSessionWithDevice` / `CreateLoginSessionAtAuthVersionWithDevice`，
   复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。`device_id` 在服务层按 `varchar(64)`
-  归一（去空白 + 截断），保证查询值与入库值一致。
+  归一（去空白 + 截断），保证查询值与入库值一致。`controller/user.go` 只保留
+  「`expectedAuthVersion > 0` / `= 0`」二分，两条都调用带 device 的入口（空 `device_id` 等价上游行为）。
 - `service/login_verification.go` + `model/login_verification.go`：2FA 验证与 passkey 共用的
-  `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建。
+  `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建；
+  复用同样走 CAS + `RefreshReplayWindow` 宽限。
 - `controller/user.go`、`controller/login_verification.go`、`controller/passkey.go`：分别从
   `/api/user/login`、`/api/user/login/verify`、`/api/user/login/passkey/finish`、
   `/api/user/passkey/login/finish` 的请求体读取 `device_id`；OAuth/微信等跳转型登录不带该字段。
 - 复用旧行时同时把 `login_method` 更新为本次认证方式，否则登录审计会沿用首次登录的方法。
 
-**验证**：`go test ./model/ ./service/` 全绿。设备列升级用例覆盖 SQLite（默认）、PostgreSQL
-（`TEST_POSTGRES_DSN`）、MySQL（`TEST_MYSQL_DSN`）：旧表加列 + 索引、存量行保留、重复 AutoMigrate
-幂等、复用写入可用。
+**验证**（实际执行）：
+- `go test ./model/ -run 'TestCreateUserSessionFromLoginFlow|TestUserSessionDeviceIDUpgrade' -count=1` → ok
+  （SQLite）：复用旧行且写入 `previous_refresh_hash`/`previous_valid_until`、跨用户同设备不复用、
+  已吊销设备会话不复用、拒绝后仍可正常新建。
+- `go test ./service/ -run 'TestCreateLoginSession' -count=1` → ok（SQLite）：复用轮换、登录方式更新、
+  复用跳过上限、不同设备仍受限、旧入口仍每次新建。
+- `go test ./controller/ -run 'TestSetupLogin|TestSecurityLoginPasskey|TestLogin' -count=1` → ok。
+- **PostgreSQL / MySQL 真库未执行**：`TestUserSessionDeviceIDUpgrade` 的 PG / MySQL 分支在未设
+  `TEST_POSTGRES_DSN` / `TEST_MYSQL_DSN` 时 `t.Skip`，因此不构成三库验证。设备列属 AutoMigrate 列、
+  未改原始 SQL，风险限于索引创建；上线前仍需按 `AGENTS.md` 在真实 PG（本 fork 唯一生产库）和
+  MySQL 上各跑一次升级路径。
+- OWASP ASVS 5.0 参考：V3 Session Management（会话令牌轮换、重放与失效控制）。本次改动未改变
+  令牌生成、cookie 属性或鉴权判定，只影响「登录时复用哪一行、如何轮换凭证」，控制仍全部在
+  服务端执行。
 
-**不加联合唯一索引**：SQLite / MySQL / PostgreSQL 的部分唯一索引不可移植；同设备并发登录的极端情况仍可能
-各插一条，由服务端 `USER_SESSION_ACTIVE_LIMIT` 兜底。存量无 `device_id` 的会话无法归并，等 30 天自然过期，
+**不加联合唯一索引**：SQLite / MySQL / PostgreSQL 的部分唯一索引不可移植；当同设备两次登录都
+**未命中**旧行时，并发仍可能各插一条，由服务端 `USER_SESSION_ACTIVE_LIMIT` 兜底。命中旧行时由
+CAS + 30 秒宽限窗口避免互相顶掉 refresh 凭证。存量无 `device_id` 的会话无法归并，等 30 天自然过期，
 不做迁移。
 
 ## 数据库
@@ -1337,21 +1355,24 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 300 处、93 个文件（含本分支新增，见「十二」～「十九」；口径见文末 `grep`）：
+**Go**：当前共 334 处、103 个文件（含本分支新增，见「十二」～「二十」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
-| `controller/user.go` | 24 |
+| `controller/user.go` | 27 |
 | `model/user.go` | 20 |
-| `model/channel_priority_cache_fork_test.go` | 13 |
 | `model/role_migration_fork_test.go` | 15 |
+| `model/channel_priority_cache_fork_test.go` | 13 |
 | `service/security_verification.go` | 9 |
 | `model/channel_ability_fork.go` | 9 |
 | `relaykit/types/error.go` | 7 |
 | `model/channel_ability_fork_test.go` | 7 |
+| `model/user_session_device_fork_test.go` | 7 |
 | `model/user_last_called_fork_test.go` | 6 |
 | `model/department_fork.go` | 6 |
 | `controller/department_fork.go` | 6 |
+| `service/auth_session.go` | 5 |
+| `service/auth_session_device_fork_test.go` | 5 |
 | `service/channel_affinity.go` | 5 |
 | `router/api-router.go` | 5 |
 | `model/usedata.go` | 5 |
@@ -1378,13 +1399,17 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `main.go` | 3 |
 | `controller/user_multi_root_fork_test.go` | 3 |
 | `controller/user_management_fork.go` | 3 |
+| `controller/login_verification.go` | 3 |
 | `constant/context_key.go` | 3 |
 | `service/channel.go` | 2 |
 | `service/channel_key_fingerprint_fork.go` | 2 |
 | `service/channel_affinity_hash_fork.go` | 2 |
 | `service/channel_affinity_hash_fork_test.go` | 2 |
+| `service/login_verification.go` | 2 |
 | `model/department_fork_test.go` | 2 |
 | `model/channel_priority_fork_test.go` | 2 |
+| `model/user_session_device_fork.go` | 2 |
+| `model/login_verification.go` | 2 |
 | `middleware/utils.go` | 2 |
 | `middleware/auth.go` | 2 |
 | `middleware/access_token_routes.go` | 2 |
@@ -1398,8 +1423,10 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/channel_priority_fork_test.go` | 2 |
 | `controller/channel_ability_fork_test.go` | 2 |
 | `controller/audit.go` | 2 |
+| `controller/auth_flow_test.go` | 2 |
+| `controller/passkey.go` | 2 |
 | `common/init.go` | 2 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`common/user_session_test.go`、`service/auth_token_test.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`common/user_session_test.go`、`service/auth_token_test.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .
@@ -1552,6 +1579,10 @@ docker build \
 
 ## 新增接口能力
 
+- `POST /api/user/login`、`POST /api/user/login/verify`、`POST /api/user/login/passkey/finish`、
+  `POST /api/user/passkey/login/finish` 的请求体多接受可选 `device_id`（≤64 字符，服务端去首尾空白后
+  截断）。同用户同设备命中未过期活跃会话时复用该会话（同 `sid`）并轮换 refresh 凭证，不再新增会话、
+  不占活跃/签发配额；不传或空值行为与上游一致（每次登录新建）。见「定制清单 · 二十」。
 - `POST /api/user/manage` 的 `action` 多了 `grant_root`、`revoke_root`。请求体形如
   `{"id": <目标用户 id>, "action": "grant_root"}`，需带 `X-Security-Proof`
   （scope `admin.user.manage`，context `{"user_id", "action"}`）。

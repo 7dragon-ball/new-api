@@ -166,7 +166,7 @@ func CompleteLoginVerificationWithDevice(token string, verification *LoginVerifi
 		return nil, nil, err
 	}
 	var migration *LegacyGitHubMigration
-	if err := model.CreateUserSessionFromLoginFlow(token, session, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
+	if err := model.CreateUserSessionFromLoginFlow(token, session, RefreshReplayWindow, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
 		var payload loginFlowPayload
 		if flow.Id != verification.Flow.Id || common.UnmarshalJsonStr(flow.Payload, &payload) != nil || payload != verification.payload {
 			return model.ErrAuthFlowInvalid

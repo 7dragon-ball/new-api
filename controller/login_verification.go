@@ -33,7 +33,7 @@ func VerifyLogin(c *gin.Context) {
 		writeSecurityOperationError(c, service.ErrProofMethod)
 		return
 	}
-	bundle, migration, err := service.VerifyLoginCodeWithDevice(request.FlowToken, request.Code, c.ClientIP(), c.Request.UserAgent(), request.DeviceID)
+	bundle, migration, err := service.VerifyLoginCodeWithDevice(request.FlowToken, request.Code, c.ClientIP(), c.Request.UserAgent(), request.DeviceID) // [FORK] 透传设备标识
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return
@@ -91,7 +91,7 @@ func LoginPasskeyFinish(c *gin.Context) {
 		FlowToken        string          `json:"flow_token"`
 		PasskeyFlowToken string          `json:"passkey_flow_token"`
 		Credential       json.RawMessage `json:"credential"`
-		DeviceID         string          `json:"device_id"`
+		DeviceID         string          `json:"device_id"` // [FORK] 同设备会话复用
 	}
 	if common.DecodeJson(c.Request.Body, &request) != nil || request.FlowToken == "" || request.PasskeyFlowToken == "" || len(request.Credential) == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
