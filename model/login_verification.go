@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -68,6 +69,23 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 			return err
 		}
 		now := time.Now().Unix()
+		// [FORK] 同设备复用：命中该设备未过期会话时只轮换凭证、跳过新建与上限检查。
+		if session.DeviceID != "" {
+			existing, err := findReusableUserSessionWithTx(tx, session.UserID, session.DeviceID, now)
+			if err != nil {
+				return err
+			}
+			if existing != nil && existing.UserAuthVersion == session.UserAuthVersion {
+				err := reuseUserSessionWithTx(tx, existing, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt)
+				if err == nil {
+					*session = *existing
+					return nil
+				}
+				if !errors.Is(err, ErrUserSessionInactive) {
+					return err
+				}
+			}
+		}
 		var activeCount, issuanceCount int64
 		if err := tx.Model(&UserSession{}).Where("user_id = ? AND status = ? AND expires_at > ?", session.UserID, UserSessionStatusActive, now).Count(&activeCount).Error; err != nil {
 			return err

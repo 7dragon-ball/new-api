@@ -1103,6 +1103,28 @@ bookworm 最新补丁包，因此**构建当天**的镜像会带上当时的最�
 本仓库前端刷新阈值取自服务端下发的 `access_expires_at`，不硬编码 15 分钟，无需同步。将来若接入其它客户端或网关，
 其自身硬编码的「提前刷新」阈值需自行核对（刷新本身无害，只是更频繁）。
 
+### 二十、同用户同设备登录复用会话（`feat/session-device-reuse`）
+
+**问题**：上游每次登录成功都 INSERT 一条 `user_sessions`，只有主动登出或 30 天到期才释放；默认单用户
+活跃上限 `USER_SESSION_ACTIVE_LIMIT=50`，且超限是**拒绝登录（409 `AUTH_SESSION_LIMIT`）**而非踢最旧。
+BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后同一账号的所有人都登不上去。
+
+**做法**：登录请求接受可选的 `device_id`（BFF 从 `tm_device` cookie 透传），命中同用户同设备仍在有效期
+内的活跃会话时，复用旧行、只轮换 refresh 凭证并滑动有效期，不再新增行、不占用活跃/签发配额。
+
+- `model/user_session.go`：`UserSession` 新增 `DeviceID`（`varchar(64)`，普通索引 `idx_user_sessions_device_id`）。
+  属 AutoMigrate 列，无需手写迁移。
+- `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内版本。
+- `service/auth_session.go`：新增 `CreateLoginSessionWithDevice` / `CreateLoginSessionAtAuthVersionWithDevice`，
+  复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。
+- `service/login_verification.go` + `model/login_verification.go`：2FA/passkey 共用的
+  `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建。
+- `controller/user.go`、`controller/login_verification.go`：分别从 `/api/user/login`、
+  `/api/user/login/verify` 的请求体读取 `device_id`。
+
+**不加联合唯一索引**：SQLite / MySQL / PostgreSQL 的部分唯一索引不可移植；同设备并发登录的极端情况仍可能
+各插一条，由 BFF 侧单用户会话上限兜底。存量无 `device_id` 的会话无法归并，等 30 天自然过期，不做迁移。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
@@ -1236,6 +1258,12 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `docs/authentication.md` | Access Token 有效期说明改为「默认 15 分钟、可经 `ACCESS_TOKEN_TTL_MINUTES` 配置」（见「十九」；该文件早前已因登录会话定制被改） | 低 |
 | `common/user_session_test.go` | 上游测试文件：新增 `TestAccessTokenTTLMinutesFromEnv`，覆盖 `ACCESS_TOKEN_TTL_MINUTES` 的正值 / 非法 / `0` / 上界 / 超上限回退（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
 | `service/auth_token_test.go` | 上游测试文件：新增 `TestIssueAccessTokenUsesConfiguredTTLMinutes`，锁定签发 `exp` 取自 `common.AccessTokenTTLMinutes`（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
+| `model/user_session.go` | `UserSession` 加 `DeviceID` 字段与普通索引（1 处 `[FORK]`，见「二十」） | 低，AutoMigrate 加列 |
+| `model/login_verification.go` | `CreateUserSessionFromLoginFlow` 事务内先查同设备会话，命中则复用并跳过上限与新建（1 处 `[FORK]`，见「二十」） | 中，登录发会话主路径 |
+| `service/auth_session.go` | 新增带 `device_id` 的登录入口，复用优先于上限检查；旧函数转调空设备（见「二十」） | 中，登录发会话主路径 |
+| `service/login_verification.go` | 新增 `VerifyLoginCodeWithDevice` / `CompleteLoginVerificationWithDevice`，旧函数转调（见「二十」） | 低 |
+| `controller/user.go` | `LoginRequest` 加 `device_id`；按设备选择复用分支（见「二十」，另有多 root / 部门 / 手机号定制） | 高 |
+| `controller/login_verification.go` | `/api/user/login/verify` 请求体加 `device_id` 并透传（见「二十」） | 低 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
@@ -1284,6 +1312,9 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `model/model_listing_cache_fork_test.go` | 快照重建、与库查询优先级一致、未就绪回退库查询（见「十四」） |
 | `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十七」） |
 | `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十七」） |
+| `model/user_session_device_fork.go` | 同用户同设备会话查找与复用（DB + 事务内），含缓存刷新（见「二十」） |
+| `model/user_session_device_fork_test.go` | 二次验证登录流程复用旧行、跳过上限与新建（见「二十」） |
+| `service/auth_session_device_fork_test.go` | 同设备复用、轮换凭证、复用跳过上限、不同设备仍受限、旧入口仍每次新建（见「二十」） |
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 

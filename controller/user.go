@@ -31,6 +31,13 @@ type LoginRequest struct {
 	Password          string `json:"password"`
 	PasswordEncrypted string `json:"password_encrypted"`
 	EncryptionKeyID   string `json:"encryption_key_id"`
+	// [FORK] 浏览器设备标识（BFF 的 tm_device），用于同设备登录复用会话。
+	DeviceID string `json:"device_id"`
+}
+
+// [FORK] loginDeviceID 读取请求体带来的设备标识，空值表示不启用复用。
+func loginDeviceID(c *gin.Context) string {
+	return strings.TrimSpace(c.GetString("login_device_id"))
 }
 
 func GetPasswordEncryptionKey(c *gin.Context) {
@@ -77,6 +84,10 @@ func Login(c *gin.Context) {
 	if username == "" || password == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
+	}
+	// [FORK] 记录设备标识，供 setupLoginAtAuthVersion 选择复用逻辑。
+	if deviceID := strings.TrimSpace(loginRequest.DeviceID); deviceID != "" {
+		c.Set("login_device_id", deviceID)
 	}
 	user := model.User{
 		Username: username,
@@ -172,13 +183,33 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 		return
 	}
 	var bundle *service.AuthBundle
+	deviceID := loginDeviceID(c)
 	if expectedAuthVersion > 0 {
-		bundle, err = service.CreateLoginSessionAtAuthVersion(
+		if deviceID != "" {
+			bundle, err = service.CreateLoginSessionAtAuthVersionWithDevice(
+				user.Id,
+				expectedAuthVersion,
+				loginMethodFromContext(c),
+				c.ClientIP(),
+				c.Request.UserAgent(),
+				deviceID,
+			)
+		} else {
+			bundle, err = service.CreateLoginSessionAtAuthVersion(
+				user.Id,
+				expectedAuthVersion,
+				loginMethodFromContext(c),
+				c.ClientIP(),
+				c.Request.UserAgent(),
+			)
+		}
+	} else if deviceID != "" {
+		bundle, err = service.CreateLoginSessionWithDevice(
 			user.Id,
-			expectedAuthVersion,
 			loginMethodFromContext(c),
 			c.ClientIP(),
 			c.Request.UserAgent(),
+			deviceID,
 		)
 	} else {
 		bundle, err = service.CreateLoginSession(
