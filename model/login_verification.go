@@ -55,6 +55,16 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 	if session == nil || validate == nil {
 		return false, ErrUserSessionInvalid
 	}
+	// [FORK] 复用候选必须在进入事务前读取。事务内重读拿到的是并发登录已提交的新
+	// refresh_hash，用它做 CAS 必然成功，两个并发登录会共用同一 SID 并互相覆盖 refresh
+	// 凭证；以事务外快照做 CAS 时，后提交者的 refresh_hash 条件不成立，回退新建会话。
+	var reuseCandidate *UserSession
+	if session.DeviceID != "" {
+		reuseCandidate, err = findReusableUserSession(DB, session.UserID, session.DeviceID, time.Now().Unix())
+		if err != nil {
+			return false, err
+		}
+	}
 	cacheDeadline := userSessionCacheDeadline()
 	_, err = ConsumeAuthFlowWithAction(token, AuthFlowMatch{
 		Purpose: AuthFlowPurposeLoginVerification, UserId: session.UserID,
@@ -71,21 +81,17 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 		}
 		now := time.Now().Unix()
 		// [FORK] 同设备复用：命中该设备未过期会话时只轮换凭证、跳过新建与上限检查。
-		if session.DeviceID != "" {
-			existing, err := findReusableUserSessionWithTx(tx, session.UserID, session.DeviceID, now)
-			if err != nil {
-				return err
+		// 这里用事务外读到的快照做 CAS，不重读：CAS 失败说明该行已被并发登录轮换或吊销，
+		// 回退新建会话，两条并发登录各自持有独立 SID。
+		if reuseCandidate != nil && reuseCandidate.UserAuthVersion == session.UserAuthVersion {
+			err := reuseUserSessionWithTx(tx, reuseCandidate, session.LoginMethod, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt)
+			if err == nil {
+				*session = *reuseCandidate
+				reused = true
+				return nil
 			}
-			if existing != nil && existing.UserAuthVersion == session.UserAuthVersion {
-				err := reuseUserSessionWithTx(tx, existing, session.LoginMethod, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt)
-				if err == nil {
-					*session = *existing
-					reused = true
-					return nil
-				}
-				if !errors.Is(err, ErrUserSessionInactive) {
-					return err
-				}
+			if !errors.Is(err, ErrUserSessionInactive) {
+				return err
 			}
 		}
 		var activeCount, issuanceCount int64

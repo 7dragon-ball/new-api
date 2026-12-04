@@ -245,6 +245,65 @@ func TestCreateUserSessionFromLoginFlowSkipsRevokedDeviceSession(t *testing.T) {
 	assert.Equal(t, int64(2), count, "应新建会话行")
 }
 
+// [FORK] 登录验证期间该设备的会话行已被另一条并发登录轮换时，本事务不得覆盖对方的 refresh 凭证。
+// 回归 R1：复用必须基于进入事务前读到的快照做 CAS；若在事务内重读，读到的是并发登录已提交的
+// 新 refresh_hash，CAS 必然成功，两条并发登录共用同一 SID，先返回者的凭证被后提交者覆盖。
+func TestCreateUserSessionFromLoginFlowDoesNotOverwriteConcurrentReuse(t *testing.T) {
+	setupUserSessionTest(t)
+	createUserSessionTestUser(t, 9109, 1)
+	now := time.Now().Unix()
+
+	existing := newTestUserSession("device-race-existing", 9109, now)
+	existing.DeviceID = "device-race"
+	require.NoError(t, DB.Create(existing).Error)
+	concurrentHash := strings.Repeat("e", 64)
+
+	token, _, err := CreateAuthFlow(AuthFlowCreate{
+		Purpose:   AuthFlowPurposeLoginVerification,
+		UserId:    9109,
+		Payload:   `{"auth_version":1,"login_method":"password"}`,
+		ExpiresAt: time.Now().Add(time.Minute),
+	})
+	require.NoError(t, err)
+
+	fresh := &UserSession{
+		SID:             "device-race-new",
+		UserID:          9109,
+		Version:         1,
+		UserAuthVersion: 1,
+		Status:          UserSessionStatusActive,
+		RefreshHash:     "race-rotated-hash",
+		LoginMethod:     "password",
+		IP:              "10.0.0.5",
+		UserAgent:       "race-agent",
+		DeviceID:        "device-race",
+		CreatedAt:       now,
+		LastActiveAt:    now,
+		ExpiresAt:       now + 3600,
+	}
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, func(tx *gorm.DB, _ *AuthFlow, _ *UserVerificationState) error {
+		// 模拟另一条并发登录在本事务提交前已提交对同一行的轮换：事务外快照的 hash 已过期。
+		return tx.Model(&UserSession{}).Where("sid = ?", existing.SID).
+			Update("refresh_hash", concurrentHash).Error
+	})
+	require.NoError(t, err)
+	require.False(t, reused, "会话行已被并发登录轮换时必须回退新建")
+	require.Equal(t, "device-race-new", fresh.SID, "冲突方应拿到属于自己的新 SID")
+
+	var stored UserSession
+	require.NoError(t, DB.Where("sid = ?", existing.SID).First(&stored).Error)
+	require.Equal(t, concurrentHash, stored.RefreshHash, "不得覆盖并发登录下发的 refresh 凭证")
+
+	nextHash := strings.Repeat("f", 64)
+	rotated, err := RotateUserSessionRefresh(9109, existing.SID, concurrentHash, nextHash, now+1, 30*time.Second)
+	require.NoError(t, err, "并发登录的 refresh 凭证必须仍能正常轮换")
+	require.Equal(t, nextHash, rotated.RefreshHash)
+
+	var count int64
+	require.NoError(t, DB.Model(&UserSession{}).Where("user_id = ?", 9109).Count(&count).Error)
+	require.Equal(t, int64(2), count, "冲突方应新建会话行而不是共用对方的 SID")
+}
+
 // [FORK] 并发复用 CAS 冲突不得二次轮换：失败方回退新建，先完成者的 refresh 凭证必须仍能正常轮换。
 // 回归 R1：二次轮换会把先返回的凭证改写成 previous，宽限期内只能拿到 AUTH_REFRESH_RACE、
 // 窗口外被当成重放吊销，浏览器保存到该凭证时整条会话被登出。

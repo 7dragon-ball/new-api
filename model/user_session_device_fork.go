@@ -25,13 +25,6 @@ func FindReusableUserSession(userID int, deviceID string, now int64) (*UserSessi
 	return findReusableUserSession(DB, userID, deviceID, now)
 }
 
-func findReusableUserSessionWithTx(tx *gorm.DB, userID int, deviceID string, now int64) (*UserSession, error) {
-	if tx == nil {
-		tx = DB
-	}
-	return findReusableUserSession(tx, userID, deviceID, now)
-}
-
 func findReusableUserSession(db *gorm.DB, userID int, deviceID string, now int64) (*UserSession, error) {
 	if db == nil || userID <= 0 || deviceID == "" {
 		return nil, nil

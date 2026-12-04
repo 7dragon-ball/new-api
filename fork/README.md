@@ -1196,7 +1196,8 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 
 - `model/user_session.go`：`UserSession` 新增 `DeviceID`（`varchar(64)`，普通索引 `idx_user_sessions_device_id`）。
   属 AutoMigrate 列，无需手写迁移。
-- `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内版本。
+- `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内复用版本
+  `reuseUserSessionWithTx`。
   轮换用 `UPDATE ... WHERE refresh_hash = 读到的旧 hash` 做 CAS，并**清空** `previous_refresh_hash` /
   `previous_valid_until`，不再保留 30 秒宽限：复用与旧会话共用同一行，旧凭证若留在 previous，
   宽限期外重放会被 `RotateUserSessionRefresh` 判定为重放并吊销整行，把刚登录成功的会话一起登出。
@@ -1208,10 +1209,12 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
   归一（去空白 + 截断），保证查询值与入库值一致。`controller/user.go` 只保留
   「`expectedAuthVersion > 0` / `= 0`」二分，两条都调用带 device 的入口（空 `device_id` 等价上游行为）。
 - `service/login_verification.go` + `model/login_verification.go`：2FA 验证与 passkey 共用的
-  `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建；
-  复用同样走 CAS，并清空 previous 宽限。该函数现在回传 `reused`：复用既有会话时
-  token 签发失败**不得**吊销该设备原本有效的会话（与 refresh 轮换路径一致），只有新建的
-  会话行才在签发失败时回收。
+  `CreateUserSessionFromLoginFlow` 在**进入事务前**先查同设备会话快照，命中则用该快照的 `refresh_hash`
+  在事务内做 CAS 完成复用、跳过上限与新建。不在事务内重读：同一用户的 2FA 事务被 `users` 行锁串行化，
+  重读拿到的是前一个并发登录已提交的新 hash，CAS 必然成功，两个请求会共用同一 SID、先返回者的 refresh
+  凭证被后提交者覆盖；以事务外快照做 CAS 时后提交者条件不成立，回退新建会话，两条并发登录各自持有
+  独立 SID。复用同样清空 previous 宽限。该函数回传 `reused`：复用既有会话时 token 签发失败**不得**
+  吊销该设备原本有效的会话（与 refresh 轮换路径一致），只有新建的会话行才在签发失败时回收。
 - **对外契约变更声明**：`model.CreateUserSessionFromLoginFlow` 返回值由 `error` 改为
   `(reused bool, error)`，并移除不再使用的 `grace` 参数。这是本 fork 的内部 Go API，HTTP 请求/响应与状态码均未改变。
 - `controller/user.go`、`controller/login_verification.go`、`controller/passkey.go`：分别从
@@ -1223,7 +1226,9 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 - `go test ./model/ -run 'TestReuseUserSession|TestCreateUserSessionFromLoginFlow|TestUserSessionDeviceIDUpgrade' -count=1` → ok
   （SQLite）：复用旧行且清空 `previous_refresh_hash`/`previous_valid_until`（旧凭证重放只判无效、
   不吊销整行）、跨用户同设备不复用、已吊销设备会话不复用、拒绝后仍可正常新建；CAS 冲突时放弃复用且
-  先完成者的 refresh 凭证仍可继续轮换；会话行被并发删除时返回 `ErrUserSessionInactive` 交给调用方回退新建。
+  先完成者的 refresh 凭证仍可继续轮换；会话行被并发删除时返回 `ErrUserSessionInactive` 交给调用方回退新建；
+  2FA/passkey 登录期间该设备会话已被并发登录轮换时，复用基于事务外快照做 CAS 冲突判定、回退新建且不覆盖
+  对方凭证（`TestCreateUserSessionFromLoginFlowDoesNotOverwriteConcurrentReuse`，已确认修复前失败、修复后通过）。
 - **真实 PostgreSQL 18.7 + MySQL 8.0.46（本机容器）各跑两遍**：
   `TEST_POSTGRES_DSN='host=127.0.0.1 port=15432 user=tm password=*** dbname=postgres sslmode=disable' \
    TEST_MYSQL_DSN='root:***@tcp(127.0.0.1:13306)/newapi_test?charset=utf8mb4&parseTime=True&loc=Local' \
@@ -1377,7 +1382,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `common/user_session_test.go` | 上游测试文件：新增 `TestAccessTokenTTLMinutesFromEnv`，覆盖 `ACCESS_TOKEN_TTL_MINUTES` 的正值 / 非法 / `0` / 上界 / 超上限回退（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
 | `service/auth_token_test.go` | 上游测试文件：新增 `TestIssueAccessTokenUsesConfiguredTTLMinutes`，锁定签发 `exp` 取自 `common.AccessTokenTTLMinutes`（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
 | `model/user_session.go` | `UserSession` 加 `DeviceID` 字段与普通索引（1 处 `[FORK]`，见「二十一」） | 低，AutoMigrate 加列 |
-| `model/login_verification.go` | `CreateUserSessionFromLoginFlow` 事务内先查同设备会话，命中则复用并跳过上限与新建，回传 `reused`（2 处 `[FORK]`，见「二十一」） | 中，登录发会话主路径 |
+| `model/login_verification.go` | `CreateUserSessionFromLoginFlow` 进入事务前查同设备会话快照，事务内用该快照做 CAS 复用并跳过上限与新建，冲突回退新建，回传 `reused`（2 处 `[FORK]`，见「二十一」） | 中，登录发会话主路径 |
 | `service/auth_session.go` | 新增带 `device_id` 的登录入口，复用优先于上限检查；旧函数转调空设备（见「二十一」） | 中，登录发会话主路径 |
 | `service/login_verification.go` | 新增 `VerifyLoginCodeWithDevice` / `CompleteLoginVerificationWithDevice`，旧函数转调（见「二十一」） | 低 |
 | `controller/user.go` | `LoginRequest` 加 `device_id`；按设备选择复用分支（见「二十一」，另有多 root / 部门 / 手机号定制） | 高 |
