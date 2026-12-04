@@ -385,10 +385,18 @@ func AddToken(c *gin.Context) {
 	}
 	params["id"] = cleanToken.Id
 	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
+	// [FORK] 回带 id 与明文 key：前端创建成功后要立刻展示一次完整密钥（列表与详情只给掩码），
+	// 靠重拉列表取最新一条在并发创建时会取错。key 是 48 位裸值，与 POST /api/token/:id/key 同口径。
+	// 明文只出现在这里：禁止把本响应体写进任何日志或审计（TokenOperationAudit 目前只读 success，不落 body）。
+	data := gin.H{"id": cleanToken.Id}
+	// [FORK] 明文只回给可信调用方：浏览器会话、legacy 令牌，或显式带 api_key:reveal 的访问令牌。
+	// 仅有 api_key:write 的 scoped 令牌只回 id，否则等于用创建响应绕过 /api/token/:id/key 的 reveal 要求，
+	// 拿到可直接消耗本人额度的明文。三个 context key 由 middleware/auth.go 写入。
+	if !c.GetBool("use_access_token") || c.GetBool("access_token_legacy") ||
+		service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), "api_key:reveal") {
+		data["key"] = cleanToken.Key
+	}
+	common.ApiSuccess(c, data)
 }
 
 func DeleteToken(c *gin.Context) {

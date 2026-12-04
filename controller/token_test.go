@@ -1169,3 +1169,92 @@ func verifyAPITokenAudit(t *testing.T) {
 		assert.EqualValues(t, 1, count)
 	})
 }
+
+// [FORK] 创建响应回带 id 与明文 key：前端据此直接展示「创建成功」弹窗，
+// 不再重拉列表猜哪条是最新令牌（并发创建时会取错）。
+func TestAddTokenReturnsIdAndPlaintextKey(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	body := map[string]any{"name": "created-with-key", "owner": "team-a", "expired_time": -1, "unlimited_quota": true}
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, 1)
+	AddToken(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+
+	var data struct {
+		Id  int    `json:"id"`
+		Key string `json:"key"`
+	}
+	require.NoError(t, common.Unmarshal(response.Data, &data))
+
+	var saved model.Token
+	require.NoError(t, db.Where("name = ?", "created-with-key").First(&saved).Error)
+	assert.Equal(t, saved.Id, data.Id, "响应 id 必须是库里那条")
+	assert.Equal(t, saved.Key, data.Key, "响应 key 必须是明文、且与库里一致")
+	assert.Len(t, data.Key, 48, "上游 GenerateKey 固定 48 位")
+	assert.NotContains(t, data.Key, "****", "不能是掩码")
+	assert.False(t, strings.HasPrefix(data.Key, "sk-"), "与 POST /api/token/:id/key 同口径：裸值不带 sk-")
+}
+
+// [FORK] 创建失败时不得带出 data：前端拿到空 id 会去查一个不存在的令牌。
+func TestAddTokenFailureHasNoData(t *testing.T) {
+	setupTokenControllerTestDB(t)
+	// name 超 50 字节，命中 AddToken 的第一道校验
+	body := map[string]any{"name": strings.Repeat("长", 20), "expired_time": -1, "unlimited_quota": true}
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, 1)
+	AddToken(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.False(t, response.Success)
+	assert.Empty(t, response.Data, "失败响应不能带 data")
+}
+
+// [FORK] 创建响应里的明文只回给可信调用方：只有 api_key:write 的访问令牌不能在创建成功后拿到
+// 完整密钥——那等于绕过 /api/token/:id/key 的 api_key:reveal 要求，直接得到一把能消耗本人额度的
+// 令牌。这里经过真实路由与 UserAuth 中间件，覆盖 scope 边界（直接调用 AddToken 覆盖不到）。
+func TestAddTokenKeyOnlyForCallersAllowedToReveal(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserAccessToken{}, &model.AuditLog{}))
+	user := &model.User{Username: "pat-owner", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "pat-owner"}
+	require.NoError(t, db.Create(user).Error)
+
+	router := gin.New()
+	router.Use(middleware.RequestId(), middleware.AccessTokenAudit())
+	router.POST("/api/token/", middleware.UserAuth(), AddToken)
+
+	cases := []struct {
+		name    string
+		scopes  []string
+		wantKey bool
+	}{
+		{name: "write-only access token", scopes: []string{"api_key:write"}},
+		{name: "access token with reveal", scopes: []string{"api_key:write", "api_key:reveal"}, wantKey: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := createScopedAccessToken(t, user.Id, 0, tc.scopes...)
+			payload, err := common.Marshal(map[string]any{"name": tc.name, "expired_time": -1, "unlimited_quota": true})
+			require.NoError(t, err)
+			request := httptest.NewRequest(http.MethodPost, "/api/token/", bytes.NewReader(payload))
+			request.Header.Set("Authorization", "Bearer "+raw)
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+
+			response := decodeAPIResponse(t, recorder)
+			require.True(t, response.Success, response.Message)
+			var data struct {
+				Id  int    `json:"id"`
+				Key string `json:"key"`
+			}
+			require.NoError(t, common.Unmarshal(response.Data, &data))
+			require.Positive(t, data.Id, "两种调用方都要拿到 id")
+			if tc.wantKey {
+				assert.Len(t, data.Key, 48)
+			} else {
+				assert.Empty(t, data.Key, "write-only 令牌不能拿到明文")
+				assert.NotContains(t, string(response.Data), `"key"`, "响应体里不应出现 key 字段")
+			}
+		})
+	}
+}
