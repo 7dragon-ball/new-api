@@ -16,8 +16,8 @@ import (
 // refresh 凭证并滑动有效期，不再新增行，也不占用活跃配额。
 //
 // 未加联合唯一索引：new-api 同时支持 SQLite/MySQL/PostgreSQL，部分唯一索引
-// 不可移植；两个同设备登录并发到达的极端情况仍可能各插一条，由 BFF 侧的
-// 单用户会话上限兜底。
+// 不可移植；两个同设备登录并发到达的极端情况仍可能各插一条，由服务端
+// USER_SESSION_ACTIVE_LIMIT 兜底。
 
 // FindReusableUserSession 查找该设备仍在有效期内的活跃会话，没有时返回 nil, nil。
 func FindReusableUserSession(userID int, deviceID string, now int64) (*UserSession, error) {

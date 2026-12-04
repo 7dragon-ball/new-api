@@ -1,12 +1,18 @@
 package model
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -62,4 +68,197 @@ func TestCreateUserSessionFromLoginFlowReusesDeviceSession(t *testing.T) {
 	require.NoError(t, DB.Where("sid = ?", fresh.SID).First(&row).Error)
 	assert.Equal(t, "rotated-hash", row.RefreshHash)
 	assert.Equal(t, "10.0.0.1", row.IP)
+}
+
+// [FORK] 设备旧会话的认证版本与本次登录不一致（如改密后）时不得复用，必须新建会话行。
+func TestCreateUserSessionFromLoginFlowSkipsStaleDeviceSession(t *testing.T) {
+	setupUserSessionTest(t)
+	createUserSessionTestUser(t, 9102, 2)
+	now := time.Now().Unix()
+
+	existing := newTestUserSession("stale-device-existing", 9102, now)
+	existing.DeviceID = "device-y"
+	existing.UserAuthVersion = 1
+	require.NoError(t, DB.Create(existing).Error)
+
+	token, _, err := CreateAuthFlow(AuthFlowCreate{
+		Purpose:   AuthFlowPurposeLoginVerification,
+		UserId:    9102,
+		Payload:   `{"auth_version":2,"login_method":"password"}`,
+		ExpiresAt: time.Now().Add(time.Minute),
+	})
+	require.NoError(t, err)
+
+	fresh := &UserSession{
+		SID:             "stale-device-new",
+		UserID:          9102,
+		Version:         1,
+		UserAuthVersion: 2,
+		Status:          UserSessionStatusActive,
+		RefreshHash:     "fresh-hash",
+		LoginMethod:     "password",
+		IP:              "10.0.0.2",
+		UserAgent:       "stale-agent",
+		DeviceID:        "device-y",
+		CreatedAt:       now,
+		LastActiveAt:    now,
+		ExpiresAt:       now + 3600,
+	}
+	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+		return nil
+	}))
+
+	assert.Equal(t, "stale-device-new", fresh.SID, "认证版本不一致的旧设备会话不得复用")
+	var count int64
+	require.NoError(t, DB.Model(&UserSession{}).Where("user_id = ?", 9102).Count(&count).Error)
+	assert.Equal(t, int64(2), count, "应新建会话行而不是复用旧行")
+}
+
+// legacyUserSession 复制上游旧版 user_sessions 结构（不含 device_id），用于升级路径验证。
+type legacyUserSession struct {
+	SID                 string `gorm:"column:sid;type:varchar(64);primaryKey"`
+	UserID              int    `gorm:"column:user_id;not null"`
+	Version             int64  `gorm:"type:bigint;not null;default:1"`
+	UserAuthVersion     int64  `gorm:"type:bigint;not null"`
+	Status              string `gorm:"type:varchar(16);not null"`
+	RefreshHash         string `gorm:"type:char(64);not null"`
+	PreviousRefreshHash string `gorm:"type:varchar(64)"`
+	PreviousValidUntil  int64  `gorm:"type:bigint;not null;default:0"`
+	LoginMethod         string `gorm:"type:varchar(32);not null"`
+	IP                  string `gorm:"type:varchar(64)"`
+	UserAgent           string `gorm:"type:text"`
+	CreatedAt           int64  `gorm:"column:created_at"`
+	LastActiveAt        int64  `gorm:"type:bigint;not null;column:last_active_at"`
+	ExpiresAt           int64  `gorm:"type:bigint;not null;column:expires_at"`
+	RevokedAt           int64  `gorm:"type:bigint;not null;default:0;column:revoked_at"`
+	RevokedReason       string `gorm:"type:varchar(64);column:revoked_reason"`
+}
+
+func (legacyUserSession) TableName() string { return "user_sessions" }
+
+// [FORK] SQLite 升级路径：旧表 AutoMigrate 应新增 device_id 列与索引、保留存量数据，且重复迁移幂等。
+func TestUserSessionDeviceIDUpgradeOnSQLite(t *testing.T) {
+	previousDB := DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+	})
+
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "device-upgrade.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	require.NoError(t, db.AutoMigrate(&legacyUserSession{}))
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&legacyUserSession{
+		SID: "legacy-sid", UserID: 7, Version: 1, UserAuthVersion: 1, Status: "active",
+		RefreshHash: strings.Repeat("a", 64), LoginMethod: "password", IP: "1.1.1.1",
+		UserAgent: "old-agent", CreatedAt: now, LastActiveAt: now, ExpiresAt: now + 86400,
+	}).Error)
+
+	DB = db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, DB.AutoMigrate(&UserSession{}))
+	require.NoError(t, DB.AutoMigrate(&UserSession{}))
+
+	var columns []struct {
+		Name string `gorm:"column:name"`
+		Type string `gorm:"column:type"`
+	}
+	require.NoError(t, db.Raw(`PRAGMA table_info(user_sessions)`).Scan(&columns).Error)
+	deviceType := ""
+	for _, column := range columns {
+		if column.Name == "device_id" {
+			deviceType = column.Type
+		}
+	}
+	require.Equal(t, "varchar(64)", deviceType)
+
+	var indexes []struct {
+		Name string `gorm:"column:name"`
+	}
+	require.NoError(t, db.Raw(`PRAGMA index_list(user_sessions)`).Scan(&indexes).Error)
+	indexNames := make([]string, 0, len(indexes))
+	for _, index := range indexes {
+		indexNames = append(indexNames, index.Name)
+	}
+	require.Contains(t, indexNames, "idx_user_sessions_device_id")
+
+	var legacy UserSession
+	require.NoError(t, db.Where("sid = ?", "legacy-sid").First(&legacy).Error)
+	require.Equal(t, int64(now), legacy.CreatedAt)
+}
+
+// [FORK] PostgreSQL 升级路径：真实 PG 上验证旧表升级、字段/索引、存量数据与复用 SQL。
+func TestUserSessionDeviceIDUpgradeOnPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN not set")
+	}
+	previousDB := DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+	})
+
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	schema := fmt.Sprintf("device_upgrade_%d", time.Now().UnixNano())
+	require.NoError(t, db.Exec("CREATE SCHEMA IF NOT EXISTS "+schema).Error)
+	require.NoError(t, db.Exec("SET search_path TO "+schema).Error)
+	t.Cleanup(func() { _ = db.Exec("DROP SCHEMA " + schema + " CASCADE").Error })
+
+	require.NoError(t, db.AutoMigrate(&legacyUserSession{}))
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&legacyUserSession{
+		SID: "legacy-sid", UserID: 7, Version: 1, UserAuthVersion: 1, Status: "active",
+		RefreshHash: strings.Repeat("a", 64), LoginMethod: "password", IP: "1.1.1.1",
+		UserAgent: "old-agent", CreatedAt: now, LastActiveAt: now, ExpiresAt: now + 86400,
+	}).Error)
+
+	DB = db
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+	require.NoError(t, DB.AutoMigrate(&UserSession{}))
+	require.NoError(t, DB.AutoMigrate(&UserSession{}))
+
+	var dataType, maxLength string
+	require.NoError(t, db.Raw(`SELECT data_type, character_maximum_length::text FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = 'user_sessions' AND column_name = 'device_id'`, schema).
+		Row().Scan(&dataType, &maxLength))
+	require.Equal(t, "character varying", dataType)
+	require.Equal(t, "64", maxLength)
+
+	var indexCount int64
+	require.NoError(t, db.Raw(`SELECT count(*) FROM pg_indexes WHERE schemaname = ? AND tablename = 'user_sessions' AND indexname = 'idx_user_sessions_device_id'`, schema).Scan(&indexCount).Error)
+	require.Equal(t, int64(1), indexCount)
+
+	var legacy UserSession
+	require.NoError(t, db.Where("sid = ?", "legacy-sid").First(&legacy).Error)
+	require.Equal(t, int64(now), legacy.CreatedAt)
+	require.Equal(t, "", legacy.DeviceID)
+
+	require.NoError(t, db.Create(&UserSession{
+		SID: "new-sid", UserID: 7, Version: 1, UserAuthVersion: 1, Status: UserSessionStatusActive,
+		RefreshHash: strings.Repeat("b", 64), LoginMethod: "password", DeviceID: "dev-pg",
+		CreatedAt: now, LastActiveAt: now, ExpiresAt: now + 86400,
+	}).Error)
+	found, err := FindReusableUserSession(7, "dev-pg", now+10)
+	require.NoError(t, err)
+	require.NotNil(t, found)
+	require.Equal(t, "new-sid", found.SID)
+	require.NoError(t, ReuseUserSession(found, strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-pg", now+20, now+86400))
+
+	var after UserSession
+	require.NoError(t, db.Where("sid = ?", "new-sid").First(&after).Error)
+	require.Equal(t, strings.Repeat("c", 64), after.RefreshHash)
+	require.Equal(t, "2.2.2.2", after.IP)
 }

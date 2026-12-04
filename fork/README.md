@@ -1118,13 +1118,15 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 - `service/auth_session.go`：新增 `CreateLoginSessionWithDevice` / `CreateLoginSessionAtAuthVersionWithDevice`，
   复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。`device_id` 在服务层按 `varchar(64)`
   归一（去空白 + 截断），保证查询值与入库值一致。
-- `service/login_verification.go` + `model/login_verification.go`：2FA/passkey 共用的
+- `service/login_verification.go` + `model/login_verification.go`：2FA 验证与 passkey 共用的
   `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建。
-- `controller/user.go`、`controller/login_verification.go`：分别从 `/api/user/login`、
-  `/api/user/login/verify` 的请求体读取 `device_id`。
+- `controller/user.go`、`controller/login_verification.go`、`controller/passkey.go`：分别从
+  `/api/user/login`、`/api/user/login/verify`、`/api/user/passkey/login/finish` 的请求体读取 `device_id`；
+  passkey + 2FA 时仍需在 `/api/user/login/verify` 一并回传，OAuth/微信等跳转型登录不带该字段。
 
 **不加联合唯一索引**：SQLite / MySQL / PostgreSQL 的部分唯一索引不可移植；同设备并发登录的极端情况仍可能
-各插一条，由 BFF 侧单用户会话上限兜底。存量无 `device_id` 的会话无法归并，等 30 天自然过期，不做迁移。
+各插一条，由服务端 `USER_SESSION_ACTIVE_LIMIT` 兜底。存量无 `device_id` 的会话无法归并，等 30 天自然过期，
+不做迁移。
 
 ## 数据库
 

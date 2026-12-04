@@ -58,6 +58,26 @@ func TestCreateLoginSessionWithDeviceNormalizesLongDeviceID(t *testing.T) {
 	assert.Equal(t, strings.Repeat("d", 64), row.DeviceID, "device_id 应按 varchar(64) 截断入库")
 }
 
+// [FORK] 认证版本变化（改密、强制下线）后，旧设备会话不得被复用，必须新建。
+func TestCreateLoginSessionWithDeviceIgnoresStaleAuthVersion(t *testing.T) {
+	useTestSessionSecret(t)
+	user := setupAuthSessionTestDB(t)
+
+	first, err := CreateLoginSessionWithDevice(user.Id, "password", "127.0.0.1", "agent", "device-a")
+	require.NoError(t, err)
+
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).
+		Update("auth_version", user.AuthVersion+1).Error)
+
+	second, err := CreateLoginSessionWithDevice(user.Id, "password", "127.0.0.1", "agent", "device-a")
+	require.NoError(t, err)
+
+	assert.NotEqual(t, first.Session.SID, second.Session.SID, "认证版本不一致的旧会话不得复用")
+	var count int64
+	require.NoError(t, model.DB.Model(&model.UserSession{}).Count(&count).Error)
+	assert.Equal(t, int64(2), count, "认证版本变化后应新建会话行")
+}
+
 // [FORK] 复用不占配额：上限已满时同设备仍能登录，换设备才会被拒。
 func TestCreateLoginSessionWithDeviceReuseSkipsLimits(t *testing.T) {
 	useTestSessionSecret(t)

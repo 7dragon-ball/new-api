@@ -54,12 +54,12 @@ type UserSession struct {
 	// [FORK] 浏览器设备标识（BFF 的 tm_device），用于同设备登录复用。
 	// 上游原生每次登录都插新行，同一浏览器反复登录会把单用户 50 条活跃上限占满；
 	// 命中同一 device_id 时复用旧行、只轮换凭证。AutoMigrate 自动加列。
-	DeviceID     string `json:"device_id,omitempty" gorm:"type:varchar(64);column:device_id;index:idx_user_sessions_device_id"`
-	CreatedAt    int64  `json:"created_at" gorm:"autoCreateTime;column:created_at;index:idx_user_sessions_user_created,priority:2"`
-	LastActiveAt        int64  `json:"last_active_at" gorm:"type:bigint;not null;column:last_active_at"`
-	ExpiresAt           int64  `json:"expires_at" gorm:"type:bigint;not null;column:expires_at;index:idx_user_sessions_user_status_expiry,priority:3;index:idx_user_sessions_expires_at"`
-	RevokedAt           int64  `json:"revoked_at,omitempty" gorm:"type:bigint;not null;default:0;column:revoked_at;index:idx_user_sessions_status_revoked,priority:2"`
-	RevokedReason       string `json:"revoked_reason,omitempty" gorm:"type:varchar(64);column:revoked_reason"`
+	DeviceID      string `json:"device_id,omitempty" gorm:"type:varchar(64);column:device_id;index:idx_user_sessions_device_id"`
+	CreatedAt     int64  `json:"created_at" gorm:"autoCreateTime;column:created_at;index:idx_user_sessions_user_created,priority:2"`
+	LastActiveAt  int64  `json:"last_active_at" gorm:"type:bigint;not null;column:last_active_at"`
+	ExpiresAt     int64  `json:"expires_at" gorm:"type:bigint;not null;column:expires_at;index:idx_user_sessions_user_status_expiry,priority:3;index:idx_user_sessions_expires_at"`
+	RevokedAt     int64  `json:"revoked_at,omitempty" gorm:"type:bigint;not null;default:0;column:revoked_at;index:idx_user_sessions_status_revoked,priority:2"`
+	RevokedReason string `json:"revoked_reason,omitempty" gorm:"type:varchar(64);column:revoked_reason"`
 }
 
 func (UserSession) TableName() string {
