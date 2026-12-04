@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -34,6 +35,27 @@ func TestCreateLoginSessionWithDeviceReusesSession(t *testing.T) {
 	require.NoError(t, model.DB.Where("sid = ?", sid).First(&row).Error)
 	assert.Equal(t, "device-a", row.DeviceID)
 	assert.Equal(t, "1.2.3.5", row.IP, "复用应刷新最近一次登录的 IP")
+}
+
+// [FORK] 超过列宽的 device_id 必须归一后再查询，否则查询值与入库截断值不一致，复用永远命中不了。
+func TestCreateLoginSessionWithDeviceNormalizesLongDeviceID(t *testing.T) {
+	useTestSessionSecret(t)
+	user := setupAuthSessionTestDB(t)
+	deviceID := strings.Repeat("d", 80)
+
+	first, err := CreateLoginSessionWithDevice(user.Id, "password", "127.0.0.1", "agent", deviceID)
+	require.NoError(t, err)
+	second, err := CreateLoginSessionWithDevice(user.Id, "password", "127.0.0.1", "agent", deviceID)
+	require.NoError(t, err)
+
+	assert.Equal(t, first.Session.SID, second.Session.SID, "超长 device_id 归一后仍应复用同一会话行")
+	var count int64
+	require.NoError(t, model.DB.Model(&model.UserSession{}).Count(&count).Error)
+	assert.Equal(t, int64(1), count, "归一后不应重复插入会话行")
+
+	var row model.UserSession
+	require.NoError(t, model.DB.Where("sid = ?", first.Session.SID).First(&row).Error)
+	assert.Equal(t, strings.Repeat("d", 64), row.DeviceID, "device_id 应按 varchar(64) 截断入库")
 }
 
 // [FORK] 复用不占配额：上限已满时同设备仍能登录，换设备才会被拒。

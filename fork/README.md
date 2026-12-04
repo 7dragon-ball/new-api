@@ -1116,7 +1116,8 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
   属 AutoMigrate 列，无需手写迁移。
 - `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内版本。
 - `service/auth_session.go`：新增 `CreateLoginSessionWithDevice` / `CreateLoginSessionAtAuthVersionWithDevice`，
-  复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。
+  复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。`device_id` 在服务层按 `varchar(64)`
+  归一（去空白 + 截断），保证查询值与入库值一致。
 - `service/login_verification.go` + `model/login_verification.go`：2FA/passkey 共用的
   `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建。
 - `controller/user.go`、`controller/login_verification.go`：分别从 `/api/user/login`、

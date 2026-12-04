@@ -85,6 +85,8 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 		return nil, ErrLoginSessionRevoked
 	}
 	now := time.Now().Unix()
+	// [FORK] device_id 是客户端输入，先按列宽归一；否则查询用原值、入库用截断值，超长时复用永远命中不了。
+	deviceID = truncateAuthMetadata(deviceID, 64)
 	// [FORK] 同设备复用优先于会话上限：命中则只轮换凭证，不新增行、不占配额。
 	if deviceID != "" {
 		existing, err := model.FindReusableUserSession(userID, deviceID, now)
