@@ -54,8 +54,8 @@ func findReusableUserSession(db *gorm.DB, userID int, deviceID string, now int64
 }
 
 // ReuseUserSession 复用会话：轮换 refresh 凭证、滑动有效期、记录本次登录方式并刷新缓存快照。
-func ReuseUserSession(session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64, grace time.Duration) error {
-	if err := reuseUserSessionWithTx(DB, session, loginMethod, refreshHash, ip, userAgent, deviceID, lastActiveAt, expiresAt, grace); err != nil {
+func ReuseUserSession(session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64) error {
+	if err := reuseUserSessionWithTx(DB, session, loginMethod, refreshHash, ip, userAgent, deviceID, lastActiveAt, expiresAt); err != nil {
 		return err
 	}
 	return publishCreatedUserSession(session, userSessionCacheDeadline())
@@ -63,20 +63,15 @@ func ReuseUserSession(session *UserSession, loginMethod, refreshHash, ip, userAg
 
 // reuseUserSessionWithTx 只写库；缓存由事务提交后的 publishCreatedUserSession 统一刷新。
 //
-// [FORK] 轮换对齐 RotateUserSessionRefresh：UPDATE 以读到的 refresh_hash 做 CAS，并把旧
-// hash 写入 previous_refresh_hash + 宽限期，让先返回的 refresh 凭证不会立即作废。
+// [FORK] 轮换用 CAS，同时清空 previous_refresh_hash/previous_valid_until：
+// 复用与旧会话共用同一行，若把旧凭据保留为 previous 并给宽限期，旧凭据在宽限期外重放会被
+// RotateUserSessionRefresh 判定为重放并吊销整行，连带登出刚登录成功的会话。清空后旧凭据
+// 只会得到 ErrUserSessionRefreshInvalid，不会触发整个 family 吊销。
 //
-// CAS 冲突说明该行已被另一个并发登录或刷新轮换/吊销，这里不再二次轮换：第二次轮换会把
-// 先完成者刚下发的 refresh 凭证改写成 previous_refresh_hash，而 previous 在宽限期内只会
-// 收到 ErrUserSessionRefreshRace、宽限期结束后被判定为重放并吊销整个会话；浏览器若最后
-// 保存的是先返回的凭证就会被登出。改为返回 ErrUserSessionInactive，由调用方回退新建会话，
-// 两个并发登录各自持有独立 SID，最终 cookie 一定与数据库一致。
-func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64, grace time.Duration) error {
+// CAS 冲突说明该行已被另一个并发登录或刷新轮换/吊销，这里不再二次轮换，返回
+// ErrUserSessionInactive 由调用方回退新建会话，两个并发登录各自持有独立 SID。
+func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64) error {
 	if session == nil || session.SID == "" || refreshHash == "" || lastActiveAt <= 0 || expiresAt <= lastActiveAt {
-		return ErrUserSessionInvalid
-	}
-	graceSeconds := int64(grace / time.Second)
-	if graceSeconds < 0 {
 		return ErrUserSessionInvalid
 	}
 	loginMethod = strings.TrimSpace(loginMethod)
@@ -90,8 +85,8 @@ func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refr
 		Updates(map[string]any{
 			"device_id":             deviceID,
 			"refresh_hash":          refreshHash,
-			"previous_refresh_hash": presentedHash,
-			"previous_valid_until":  lastActiveAt + graceSeconds,
+			"previous_refresh_hash": "",
+			"previous_valid_until":  0,
 			"login_method":          loginMethod,
 			"ip":                    ip,
 			"user_agent":            userAgent,
@@ -106,8 +101,8 @@ func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refr
 	}
 	session.DeviceID = deviceID
 	session.RefreshHash = refreshHash
-	session.PreviousRefreshHash = presentedHash
-	session.PreviousValidUntil = lastActiveAt + graceSeconds
+	session.PreviousRefreshHash = ""
+	session.PreviousValidUntil = 0
 	session.LoginMethod = loginMethod
 	session.IP = ip
 	session.UserAgent = userAgent

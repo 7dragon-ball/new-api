@@ -55,7 +55,7 @@ func TestCreateUserSessionFromLoginFlowReusesDeviceSession(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	reused, err := CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
 	})
 	require.NoError(t, err)
@@ -71,9 +71,40 @@ func TestCreateUserSessionFromLoginFlowReusesDeviceSession(t *testing.T) {
 	require.NoError(t, DB.Where("sid = ?", fresh.SID).First(&row).Error)
 	assert.Equal(t, "rotated-hash", row.RefreshHash)
 	assert.Equal(t, "10.0.0.1", row.IP)
-	// 被替换的旧 refresh 凭证必须保留轮换宽限，否则并发登录时先返回的凭证会被立即作废。
-	assert.Equal(t, existing.RefreshHash, row.PreviousRefreshHash)
-	assert.Equal(t, now+30, row.PreviousValidUntil)
+	// 复用不得保留 previous 宽限：旧凭证重放只能判为无效，不能按重放吊销整行。
+	assert.Empty(t, row.PreviousRefreshHash)
+	assert.Zero(t, row.PreviousValidUntil)
+}
+
+// [FORK] 复用登录后，登录前的 refresh 凭证无论何时重放都只能判为无效，不得按重放吊销复用后的会话。
+// 回归：复用与旧会话共用同一行，若保留 previous 宽限，旧凭证在宽限期外重放会把刚登录成功的会话一起登出。
+func TestReuseUserSessionClearsPreviousRefreshCredential(t *testing.T) {
+	setupUserSessionTest(t)
+	createUserSessionTestUser(t, 9108, 1)
+	now := time.Now().Unix()
+
+	row := newTestUserSession("reuse-clears-previous", 9108, now)
+	row.DeviceID = "device-cleared"
+	require.NoError(t, DB.Create(row).Error)
+	staleHash := row.RefreshHash
+	session := *row
+
+	firstHash := strings.Repeat("f", 64)
+	require.NoError(t, ReuseUserSession(&session, "password", firstHash, "10.0.0.11", "clear-agent", "device-cleared", now+1, now+3600))
+	secondHash := strings.Repeat("a", 64)
+	require.NoError(t, ReuseUserSession(&session, "password", secondHash, "10.0.0.12", "clear-agent", "device-cleared", now+2, now+3600))
+
+	var stored UserSession
+	require.NoError(t, DB.Where("sid = ?", row.SID).First(&stored).Error)
+	require.Empty(t, stored.PreviousRefreshHash)
+	require.Zero(t, stored.PreviousValidUntil)
+
+	_, err := RotateUserSessionRefresh(9108, row.SID, staleHash, strings.Repeat("b", 64), now+120, 30*time.Second)
+	require.ErrorIs(t, err, ErrUserSessionRefreshInvalid)
+
+	require.NoError(t, DB.Where("sid = ?", row.SID).First(&stored).Error)
+	require.Equal(t, UserSessionStatusActive, stored.Status)
+	require.Equal(t, secondHash, stored.RefreshHash)
 }
 
 // [FORK] 设备旧会话的认证版本与本次登录不一致（如改密后）时不得复用，必须新建会话行。
@@ -110,7 +141,7 @@ func TestCreateUserSessionFromLoginFlowSkipsStaleDeviceSession(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	reused, err := CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
 	})
 	require.NoError(t, err)
@@ -156,7 +187,7 @@ func TestCreateUserSessionFromLoginFlowDoesNotReuseAcrossUsers(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	reused, err := CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
 	})
 	require.NoError(t, err)
@@ -202,7 +233,7 @@ func TestCreateUserSessionFromLoginFlowSkipsRevokedDeviceSession(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	reused, err := CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
 	})
 	require.NoError(t, err)
@@ -230,16 +261,16 @@ func TestReuseUserSessionDoesNotRotateTwiceOnConcurrentLogin(t *testing.T) {
 	winner := *row
 	loser := *row
 	winnerHash := strings.Repeat("b", 64)
-	require.NoError(t, ReuseUserSession(&winner, "password", winnerHash, "10.0.0.9", "cas-agent", "device-cas", now+1, now+3600, 30*time.Second))
+	require.NoError(t, ReuseUserSession(&winner, "password", winnerHash, "10.0.0.9", "cas-agent", "device-cas", now+1, now+3600))
 
 	loserHash := strings.Repeat("c", 64)
-	err := ReuseUserSession(&loser, "passkey", loserHash, "10.0.0.10", "cas-agent", "device-cas", now+2, now+3600, 30*time.Second)
+	err := ReuseUserSession(&loser, "passkey", loserHash, "10.0.0.10", "cas-agent", "device-cas", now+2, now+3600)
 	require.ErrorIs(t, err, ErrUserSessionInactive, "CAS 冲突应回退新建，而不是二次轮换")
 
 	var stored UserSession
 	require.NoError(t, DB.Where("sid = ?", row.SID).First(&stored).Error)
 	assert.Equal(t, winnerHash, stored.RefreshHash, "失败方不得覆盖先完成者下发的 refresh 凭证")
-	assert.Equal(t, row.RefreshHash, stored.PreviousRefreshHash)
+	assert.Empty(t, stored.PreviousRefreshHash, "复用登录不保留 previous 宽限")
 
 	// 先完成者的凭证必须能继续刷新，而不是只能收到 race。
 	nextHash := strings.Repeat("d", 64)
@@ -259,7 +290,7 @@ func TestReuseUserSessionTreatsDeletedRowAsInactive(t *testing.T) {
 	stale := *row
 	require.NoError(t, DB.Where("sid = ?", row.SID).Delete(&UserSession{}).Error)
 
-	err := ReuseUserSession(&stale, "password", strings.Repeat("d", 64), "10.0.0.10", "cas-agent", "device-cas", now+5, now+3600, 30*time.Second)
+	err := ReuseUserSession(&stale, "password", strings.Repeat("d", 64), "10.0.0.10", "cas-agent", "device-cas", now+5, now+3600)
 	require.ErrorIs(t, err, ErrUserSessionInactive)
 }
 
@@ -353,7 +384,7 @@ func assertReuseRejectsStaleHash(t *testing.T, db *gorm.DB, sid string, now int6
 		Updates(map[string]any{"refresh_hash": concurrentHash}).Error)
 
 	nextHash := strings.Repeat("e", 64)
-	err := ReuseUserSession(&stale, "password", nextHash, "3.3.3.3", "retry-agent", stored.DeviceID, now+30, now+86400, 30*time.Second)
+	err := ReuseUserSession(&stale, "password", nextHash, "3.3.3.3", "retry-agent", stored.DeviceID, now+30, now+86400)
 	require.ErrorIs(t, err, ErrUserSessionInactive)
 
 	var after UserSession
@@ -447,7 +478,7 @@ func TestUserSessionDeviceIDUpgradeOnPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, found)
 	require.Equal(t, "new-sid", found.SID)
-	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-pg", now+20, now+86400, 30*time.Second))
+	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-pg", now+20, now+86400))
 
 	var after UserSession
 	require.NoError(t, db.Where("sid = ?", "new-sid").First(&after).Error)
@@ -546,7 +577,7 @@ func TestUserSessionDeviceIDUpgradeOnMySQL(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, found)
 	require.Equal(t, "new-sid", found.SID)
-	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-mysql", now+20, now+86400, 30*time.Second))
+	require.NoError(t, ReuseUserSession(found, "passkey", strings.Repeat("c", 64), "2.2.2.2", "new-agent", "dev-mysql", now+20, now+86400))
 
 	var after UserSession
 	require.NoError(t, db.Where("sid = ?", "new-sid").First(&after).Error)

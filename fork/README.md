@@ -1197,24 +1197,23 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 - `model/user_session.go`：`UserSession` 新增 `DeviceID`（`varchar(64)`，普通索引 `idx_user_sessions_device_id`）。
   属 AutoMigrate 列，无需手写迁移。
 - `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内版本。
-  轮换用 `UPDATE ... WHERE refresh_hash = 读到的旧 hash` 做 CAS，并把旧 hash 写入
-  `previous_refresh_hash` + `previous_valid_until`（`service.RefreshReplayWindow`），让先返回的
-  refresh 凭证不会立即作废。CAS 冲突说明该行已被另一个并发登录或刷新轮换，**不再二次轮换**：
-  第二次轮换会把先完成者刚下发的凭证改写成 previous，而 previous 在宽限期内只会得到
-  `AUTH_REFRESH_RACE`、宽限期结束后被判定为重放并吊销整个会话，浏览器若最后保存的是先返回的
-  凭证就会被登出。冲突方直接返回 `ErrUserSessionInactive`，由调用方回退新建会话；两条并发登录
-  因此各自持有独立 SID，最终 cookie 一定与数据库一致。
+  轮换用 `UPDATE ... WHERE refresh_hash = 读到的旧 hash` 做 CAS，并**清空** `previous_refresh_hash` /
+  `previous_valid_until`，不再保留 30 秒宽限：复用与旧会话共用同一行，旧凭证若留在 previous，
+  宽限期外重放会被 `RotateUserSessionRefresh` 判定为重放并吊销整行，把刚登录成功的会话一起登出。
+  清空后旧凭证只会得到 `ErrUserSessionRefreshInvalid`，影响范围回到旧凭证自身。CAS 冲突说明该行
+  已被另一个并发登录或刷新轮换，**不再二次轮换**，冲突方直接返回 `ErrUserSessionInactive`，由
+  调用方回退新建会话；两条并发登录因此各自持有独立 SID，最终 cookie 一定与数据库一致。
 - `service/auth_session.go`：新增 `CreateLoginSessionWithDevice` / `CreateLoginSessionAtAuthVersionWithDevice`，
   复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。`device_id` 在服务层按 `varchar(64)`
   归一（去空白 + 截断），保证查询值与入库值一致。`controller/user.go` 只保留
   「`expectedAuthVersion > 0` / `= 0`」二分，两条都调用带 device 的入口（空 `device_id` 等价上游行为）。
 - `service/login_verification.go` + `model/login_verification.go`：2FA 验证与 passkey 共用的
   `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建；
-  复用同样走 CAS + `RefreshReplayWindow` 宽限。该函数现在回传 `reused`：复用既有会话时
+  复用同样走 CAS，并清空 previous 宽限。该函数现在回传 `reused`：复用既有会话时
   token 签发失败**不得**吊销该设备原本有效的会话（与 refresh 轮换路径一致），只有新建的
   会话行才在签发失败时回收。
 - **对外契约变更声明**：`model.CreateUserSessionFromLoginFlow` 返回值由 `error` 改为
-  `(reused bool, error)`。这是本 fork 的内部 Go API，HTTP 请求/响应与状态码均未改变。
+  `(reused bool, error)`，并移除不再使用的 `grace` 参数。这是本 fork 的内部 Go API，HTTP 请求/响应与状态码均未改变。
 - `controller/user.go`、`controller/login_verification.go`、`controller/passkey.go`：分别从
   `/api/user/login`、`/api/user/login/verify`、`/api/user/login/passkey/finish`、
   `/api/user/passkey/login/finish` 的请求体读取 `device_id`；OAuth/微信等跳转型登录不带该字段。
@@ -1222,9 +1221,9 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 
 **验证**（实际执行，2026-12-04）：
 - `go test ./model/ -run 'TestReuseUserSession|TestCreateUserSessionFromLoginFlow|TestUserSessionDeviceIDUpgrade' -count=1` → ok
-  （SQLite）：复用旧行且写入 `previous_refresh_hash`/`previous_valid_until`、跨用户同设备不复用、
-  已吊销设备会话不复用、拒绝后仍可正常新建；CAS 冲突时放弃复用且先完成者的 refresh 凭证仍可继续轮换；
-  会话行被并发删除时返回 `ErrUserSessionInactive` 交给调用方回退新建。
+  （SQLite）：复用旧行且清空 `previous_refresh_hash`/`previous_valid_until`（旧凭证重放只判无效、
+  不吊销整行）、跨用户同设备不复用、已吊销设备会话不复用、拒绝后仍可正常新建；CAS 冲突时放弃复用且
+  先完成者的 refresh 凭证仍可继续轮换；会话行被并发删除时返回 `ErrUserSessionInactive` 交给调用方回退新建。
 - **真实 PostgreSQL 18.7 + MySQL 8.0.46（本机容器）各跑两遍**：
   `TEST_POSTGRES_DSN='host=127.0.0.1 port=15432 user=tm password=*** dbname=postgres sslmode=disable' \
    TEST_MYSQL_DSN='root:***@tcp(127.0.0.1:13306)/newapi_test?charset=utf8mb4&parseTime=True&loc=Local' \

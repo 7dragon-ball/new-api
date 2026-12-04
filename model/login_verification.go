@@ -51,7 +51,7 @@ func getUserVerificationState(tx *gorm.DB, userID int, forUpdate bool) (*UserVer
 // and session issuance. validate runs inside the transaction and may write
 // through tx. The returned reused reports that a same-device session was
 // rotated instead of a new row being created.
-func CreateUserSessionFromLoginFlow(token string, session *UserSession, grace time.Duration, validate func(*gorm.DB, *AuthFlow, *UserVerificationState) error) (reused bool, err error) { // [FORK] 增加 grace 与 reused：同设备复用会话时轮换 refresh 且跳过上限，调用方据此决定是否吊销
+func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate func(*gorm.DB, *AuthFlow, *UserVerificationState) error) (reused bool, err error) { // [FORK] 增加 reused：同设备复用会话时轮换 refresh 且跳过上限，调用方据此决定是否吊销
 	if session == nil || validate == nil {
 		return false, ErrUserSessionInvalid
 	}
@@ -77,7 +77,7 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, grace ti
 				return err
 			}
 			if existing != nil && existing.UserAuthVersion == session.UserAuthVersion {
-				err := reuseUserSessionWithTx(tx, existing, session.LoginMethod, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt, grace)
+				err := reuseUserSessionWithTx(tx, existing, session.LoginMethod, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt)
 				if err == nil {
 					*session = *existing
 					reused = true
