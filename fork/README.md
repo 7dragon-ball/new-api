@@ -1124,6 +1124,12 @@ bookworm 最新补丁包，因此**构建当天**的镜像会带上当时的最�
   `tokens.key` 存的就是裸值（`common.GenerateKey()` = `GenerateRandomCharsKey(48)`，字符集 `0-9a-zA-Z`）。
 - **失败路径一律不带 `data`**：`AddToken` 前面每个 `return` 走的都是 `ApiErrorT` / `ApiError`，
   响应体只有 `success` / `message`，不会让前端拿到空 id 去查一个不存在的令牌。有测试钉住。
+- **明文按调用方分流**：`id` 给所有调用方，`key` 只给「浏览器会话 / legacy 令牌 /
+  显式带 `api_key:reveal` 的访问令牌」。三者都没有、但带着 `api_key:write` 的 scoped 令牌只回 `id`。
+  不这样做就是进一级权限提升：`POST /api/token/` 只要 `api_key:write`，而 `POST /api/token/:id/key`、
+  `POST /api/token/batch/keys` 都要 `api_key:reveal`——write-only 令牌可以靠创建响应拿到一把能直接
+  消耗本人额度的明文，等于绕过 reveal 要求。判断依据是 `middleware/auth.go` 写进 context 的三个 key：
+  `use_access_token` / `access_token_legacy` / `access_token_scopes`。
 
 **为什么不选「只回 id、前端再调 `/:id/key`」**：多一次往返；且 `/api/token/:id/key` 挂着
 `CriticalRateLimit`（`router/api-router.go`），多消耗一次紧的限流额度；还会多一条 `token.key_view`
@@ -1137,36 +1143,42 @@ bookworm 最新补丁包，因此**构建当天**的镜像会带上当时的最�
 - BFF 透传代理（`token-master/bff/src/modules/newapi/newapi-proxy.controller.ts`）不记响应体。
 - nginx `access_log` 只记 URL 与方法，POST body 默认不记。
 
-**已知取舍（CR 结论，均未改动）**：创建路由上没有 `middleware.CriticalRateLimit()` / `DisableCache()`，
-而兄弟端点 `POST /:id/key`、`POST /batch/keys` 两个都有。
+**已知取舍**：创建路由只补了 `middleware.DisableCache()`（CR R2），没补 `CriticalRateLimit()`。
 
 - **限流不能直接加**：`CT` 桶是 20 次/20 分钟、**按 IP 全局计**（`common/constants.go`
   `CriticalRateLimitNum`），而控制台批量创建是循环发请求（`web/src/features/keys/components/api-keys-mutate-drawer.tsx`
-  的 `for i < tokenCount`），加上去会打断批量创建。新增暴露面也有限：取明文的前提仍是本人会话，
-  本条只是省掉一次受限调用。
-- **`DisableCache` 也没加**：POST 响应按 RFC 9111 不会被共享缓存复用，本仓 / BFF / nginx 都不缓存
-  响应体。若要与约定对齐，一行即可：`tokenRoute.POST("/", middleware.DisableCache(), controller.AddToken)`。
+  的 `for i < tokenCount`），加上去会打断批量创建。限流若要加，得另设按用户的独立桶。
+- **`DisableCache` 已补**：`router/api-router.go` 的 `POST /api/token/` 现在与 `/:id/key`、`/batch/keys`
+  一致地带 `Cache-Control: no-store`。含密响应不该有两种口径；这一行没有批量创建的副作用。
 
 **风险**：这是本 fork 唯一一处**批量下发到创建响应**的明文。任何人给 `AddToken` 附近加 body 日志
 都会泄全站密钥，代码里已加 `[FORK]` 注释声明。真出事时先查 `AddToken` 附近有没有新增 logger。
 
-**改动**：`controller/token.go`（1 处 `[FORK]`，`AddToken` 响应体）；
-`controller/token_test.go` 新增两条（2 处 `[FORK]`）：
+**改动**：`controller/token.go`（2 处 `[FORK]`，`AddToken` 响应体与明文分流）；
+`controller/token_test.go` 新增三条（3 处 `[FORK]`）：
 `TestAddTokenReturnsIdAndPlaintextKey`（响应 id = 库里 id、key 为 48 位明文、不含 `****`、不带 `sk-`）、
-`TestAddTokenFailureHasNoData`（超长 name 命中第一道校验时响应不带 `data`）。
+`TestAddTokenFailureHasNoData`（超长 name 命中第一道校验时响应不带 `data`）、
+`TestAddTokenKeyOnlyForCallersAllowedToReveal`（经真实路由 + `UserAuth`：write-only 令牌只回 `id`，
+带 `api_key:reveal` 才回 `key`）；
+`router/api-router.go`（创建路由补 `middleware.DisableCache()`）。
 
 **验证**：
 
 ```bash
 export PATH="/opt/homebrew/bin:$PATH"
-GOWORK=off GOPROXY=off go test ./controller -run 'TestAddTokenReturnsIdAndPlaintextKey|TestAddTokenFailureHasNoData' -count=1 -v
-GOWORK=off GOPROXY=off go test ./controller -count=1        # 全包，含既有 8 处 AddToken 调用
-GOWORK=off GOPROXY=off go vet ./controller && gofmt -l controller/token.go controller/token_test.go
-grep -n 'writer\.body' middleware/audit.go                 # 只应出现在 auditResponseSuccess 与长度判断处
+GOWORK=off go test ./controller -run 'TestAddToken' -count=1 -v
+GOWORK=off go test ./controller -count=1                     # 全包，含既有 AddToken 调用
+GOWORK=off go test ./router -count=1
+GOWORK=off go build ./... && GOWORK=off go vet ./controller ./router
+grep -n 'writer\.body' middleware/audit.go                    # 只应出现在 auditResponseSuccess 与长度判断处
 ```
 
-变异验证（临时改完即还原，工作树无残留）：把响应的 `key` 换成 `GetMaskedKey()`，上面第一条用例的
-4 条断言同时变红；把超长 name 分支改回 `ApiSuccess`，第二条用例变红 —— 两条用例都不是摆设。
+变异验证（临时改完即还原，工作树无残留）：
+
+- 把 `key` 换成 `GetMaskedKey()` → `TestAddTokenReturnsIdAndPlaintextKey` 的 4 条断言同时变红；
+- 把超长 name 分支改回 `ApiSuccess` → `TestAddTokenFailureHasNoData` 变红；
+- 把分流改成无条件 `data["key"] = cleanToken.Key` → `TestAddTokenKeyOnlyForCallersAllowedToReveal`
+  的 `write-only` 子用例变红（响应里出现了 48 位明文）。
 
 **部署**：不改表、不改 AutoMigrate，**但必须重新构建并替换网关镜像**。旧镜像仍只回 `success`，
 前端 `createToken` 拿到的 `data` 是 `undefined`；`token-master/web` 的 `createdKeyFromCreateResult`
@@ -1368,7 +1380,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 303 处、95 个文件（含本分支新增，见「十二」～「二十」；口径见文末 `grep`）：
+**Go**：当前共 305 处、95 个文件（含本分支新增，见「十二」～「二十」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -1429,9 +1441,10 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/channel_priority_fork_test.go` | 2 |
 | `controller/channel_ability_fork_test.go` | 2 |
 | `controller/audit.go` | 2 |
-| `controller/token_test.go` | 2 |
+| `controller/token.go` | 2 |
+| `controller/token_test.go` | 3 |
 | `common/init.go` | 2 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/token.go`、`controller/user_batch_password_reset_fork.go`、`common/user_session_test.go`、`service/auth_token_test.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`common/user_session_test.go`、`service/auth_token_test.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .
@@ -1585,9 +1598,10 @@ docker build \
 ## 新增接口能力
 
 - `POST /api/token/` 成功时 `data` 多了 `{"id": <新令牌 id>, "key": "<48 位明文>"}`（上游只回
-  `success`/`message`）。`key` 是裸值、不带 `sk-`，与 `POST /api/token/:id/key` 同口径；失败路径不带
-  `data`。**这是全站唯一在创建响应里下发明文密钥的地方**，不要给它加响应体日志。该路由没有
-  `CriticalRateLimit` / `DisableCache`，原因见「定制清单 · 二十」的「已知取舍」。
+  `success`/`message`）。`key` 是裸值、不带 `sk-`，与 `POST /api/token/:id/key` 同口径；
+  **只有浏览器会话、legacy 令牌或带 `api_key:reveal` 的访问令牌能拿到 `key`**，仅有 `api_key:write`
+  的 scoped 令牌只拿到 `id`；失败路径不带 `data`。响应带 `Cache-Control: no-store`。该路由仍未加
+  `CriticalRateLimit`，原因见「定制清单 · 二十」的「已知取舍」。
 - `POST /api/user/manage` 的 `action` 多了 `grant_root`、`revoke_root`。请求体形如
   `{"id": <目标用户 id>, "action": "grant_root"}`，需带 `X-Security-Proof`
   （scope `admin.user.manage`，context `{"user_id", "action"}`）。
