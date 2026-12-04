@@ -1198,10 +1198,12 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
   属 AutoMigrate 列，无需手写迁移。
 - `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内版本。
   轮换用 `UPDATE ... WHERE refresh_hash = 读到的旧 hash` 做 CAS，并把旧 hash 写入
-  `previous_refresh_hash` + `previous_valid_until`（`service.RefreshReplayWindow`）；
-  同设备两次登录并发时，后写者不会直接作废先返回的 refresh 凭证。CAS 冲突后用 `lockForUpdate`
-  当前读重读该行再试（MySQL 默认 REPEATABLE READ 下普通 SELECT 会一直读事务首次快照，重试无效），
-  3 次仍失败或行已被并发删除则返回 `ErrUserSessionInactive`，由调用方回退新建。
+  `previous_refresh_hash` + `previous_valid_until`（`service.RefreshReplayWindow`），让先返回的
+  refresh 凭证不会立即作废。CAS 冲突说明该行已被另一个并发登录或刷新轮换，**不再二次轮换**：
+  第二次轮换会把先完成者刚下发的凭证改写成 previous，而 previous 在宽限期内只会得到
+  `AUTH_REFRESH_RACE`、宽限期结束后被判定为重放并吊销整个会话，浏览器若最后保存的是先返回的
+  凭证就会被登出。冲突方直接返回 `ErrUserSessionInactive`，由调用方回退新建会话；两条并发登录
+  因此各自持有独立 SID，最终 cookie 一定与数据库一致。
 - `service/auth_session.go`：新增 `CreateLoginSessionWithDevice` / `CreateLoginSessionAtAuthVersionWithDevice`，
   复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。`device_id` 在服务层按 `varchar(64)`
   归一（去空白 + 截断），保证查询值与入库值一致。`controller/user.go` 只保留
@@ -1221,14 +1223,14 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 **验证**（实际执行，2026-12-04）：
 - `go test ./model/ -run 'TestReuseUserSession|TestCreateUserSessionFromLoginFlow|TestUserSessionDeviceIDUpgrade' -count=1` → ok
   （SQLite）：复用旧行且写入 `previous_refresh_hash`/`previous_valid_until`、跨用户同设备不复用、
-  已吊销设备会话不复用、拒绝后仍可正常新建；CAS 冲突时按库中最新 hash 重试成功；
+  已吊销设备会话不复用、拒绝后仍可正常新建；CAS 冲突时放弃复用且先完成者的 refresh 凭证仍可继续轮换；
   会话行被并发删除时返回 `ErrUserSessionInactive` 交给调用方回退新建。
 - **真实 PostgreSQL 18.7 + MySQL 8.0.46（本机容器）各跑两遍**：
   `TEST_POSTGRES_DSN='host=127.0.0.1 port=15432 user=tm password=*** dbname=postgres sslmode=disable' \
    TEST_MYSQL_DSN='root:***@tcp(127.0.0.1:13306)/newapi_test?charset=utf8mb4&parseTime=True&loc=Local' \
    go test ./model/ -run 'TestUserSessionDeviceIDUpgrade' -count=2` → ok。覆盖：
   空库直接 AutoMigrate（`device_id` 列类型与 `idx_user_sessions_device_id` 索引一次建出）、
-  旧表升级、同一测试内 AutoMigrate 连跑两次幂等、存量数据保留，以及真实库上的 CAS 冲突重试。
+  旧表升级、同一测试内 AutoMigrate 连跑两次幂等、存量数据保留，以及真实库上的 CAS 冲突放弃复用。
   MySQL 仅验证到 8.0.46；本次只用 `ADD COLUMN` + 普通索引，无版本相关行为，未在最低 5.7.8 上单独跑。
 - `go test ./service/ -run 'TestCreateLoginSession' -count=1` → ok（SQLite）：复用轮换、登录方式更新、
   复用跳过上限、不同设备仍受限、旧入口仍每次新建。
@@ -1238,9 +1240,9 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
   服务端执行。
 
 **不加联合唯一索引**：SQLite / MySQL / PostgreSQL 的部分唯一索引不可移植；当同设备两次登录都
-**未命中**旧行时，并发仍可能各插一条，由服务端 `USER_SESSION_ACTIVE_LIMIT` 兜底。命中旧行时由
-CAS + 30 秒宽限窗口避免互相顶掉 refresh 凭证。存量无 `device_id` 的会话无法归并，等 30 天自然过期，
-不做迁移。
+**未命中**旧行时，并发仍可能各插一条，由服务端 `USER_SESSION_ACTIVE_LIMIT` 兜底。命中旧行时只有
+一个请求能完成复用轮换，CAS 冲突方回退新建，不会互相顶掉 refresh 凭证。存量无 `device_id` 的
+会话无法归并，等 30 天自然过期，不做迁移。
 
 ## 数据库
 

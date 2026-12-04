@@ -64,9 +64,13 @@ func ReuseUserSession(session *UserSession, loginMethod, refreshHash, ip, userAg
 // reuseUserSessionWithTx 只写库；缓存由事务提交后的 publishCreatedUserSession 统一刷新。
 //
 // [FORK] 轮换对齐 RotateUserSessionRefresh：UPDATE 以读到的 refresh_hash 做 CAS，并把旧
-// hash 写入 previous_refresh_hash + 宽限期。否则同设备两次登录并发到达时后写者会直接作废
-// 先返回的 refresh 凭证，客户端在下一次刷新时被登出。CAS 冲突时用当前读重读该行按最新 hash
-// 重试；行已被并发删除时同样视为失效，重试仍失败才返回 ErrUserSessionInactive 由调用方回退新建。
+// hash 写入 previous_refresh_hash + 宽限期，让先返回的 refresh 凭证不会立即作废。
+//
+// CAS 冲突说明该行已被另一个并发登录或刷新轮换/吊销，这里不再二次轮换：第二次轮换会把
+// 先完成者刚下发的 refresh 凭证改写成 previous_refresh_hash，而 previous 在宽限期内只会
+// 收到 ErrUserSessionRefreshRace、宽限期结束后被判定为重放并吊销整个会话；浏览器若最后
+// 保存的是先返回的凭证就会被登出。改为返回 ErrUserSessionInactive，由调用方回退新建会话，
+// 两个并发登录各自持有独立 SID，最终 cookie 一定与数据库一致。
 func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64, grace time.Duration) error {
 	if session == nil || session.SID == "" || refreshHash == "" || lastActiveAt <= 0 || expiresAt <= lastActiveAt {
 		return ErrUserSessionInvalid
@@ -79,9 +83,11 @@ func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refr
 	if loginMethod == "" {
 		loginMethod = "unknown"
 	}
-	for range 3 {
-		presentedHash := session.RefreshHash
-		updates := map[string]any{
+	presentedHash := session.RefreshHash
+	res := tx.Model(&UserSession{}).
+		Where("sid = ? AND status = ? AND revoked_at = 0 AND expires_at > ? AND refresh_hash = ?",
+			session.SID, UserSessionStatusActive, lastActiveAt, presentedHash).
+		Updates(map[string]any{
 			"device_id":             deviceID,
 			"refresh_hash":          refreshHash,
 			"previous_refresh_hash": presentedHash,
@@ -91,42 +97,21 @@ func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refr
 			"user_agent":            userAgent,
 			"last_active_at":        lastActiveAt,
 			"expires_at":            expiresAt,
-		}
-		res := tx.Model(&UserSession{}).
-			Where("sid = ? AND status = ? AND revoked_at = 0 AND expires_at > ? AND refresh_hash = ?",
-				session.SID, UserSessionStatusActive, lastActiveAt, presentedHash).
-			Updates(updates)
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected > 0 {
-			session.DeviceID = deviceID
-			session.RefreshHash = refreshHash
-			session.PreviousRefreshHash = presentedHash
-			session.PreviousValidUntil = lastActiveAt + graceSeconds
-			session.LoginMethod = loginMethod
-			session.IP = ip
-			session.UserAgent = userAgent
-			session.LastActiveAt = lastActiveAt
-			session.ExpiresAt = expiresAt
-			return nil
-		}
-		// 该行在两次查询之间被并发轮换或吊销：重读后按最新 hash 再试。
-		// 重读必须是当前读：MySQL 默认 REPEATABLE READ 下普通 SELECT 仍返回事务首次快照，
-		// 会一直拿旧 hash 重试到失败；lockForUpdate 在 MySQL/PostgreSQL 上加行锁读最新值，
-		// SQLite 无该语法、但单语句自动提交时普通读本身已是当前读。
-		var current UserSession
-		if err := lockForUpdate(tx).Where("sid = ?", session.SID).First(&current).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				// 行已被并发删除：交给调用方走新建会话兜底，而不是让登录硬失败。
-				return ErrUserSessionInactive
-			}
-			return err
-		}
-		if current.Status != UserSessionStatusActive || current.RevokedAt != 0 || current.ExpiresAt <= lastActiveAt {
-			return ErrUserSessionInactive
-		}
-		*session = current
+		})
+	if res.Error != nil {
+		return res.Error
 	}
-	return ErrUserSessionInactive
+	if res.RowsAffected == 0 {
+		return ErrUserSessionInactive
+	}
+	session.DeviceID = deviceID
+	session.RefreshHash = refreshHash
+	session.PreviousRefreshHash = presentedHash
+	session.PreviousValidUntil = lastActiveAt + graceSeconds
+	session.LoginMethod = loginMethod
+	session.IP = ip
+	session.UserAgent = userAgent
+	session.LastActiveAt = lastActiveAt
+	session.ExpiresAt = expiresAt
+	return nil
 }

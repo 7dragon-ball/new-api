@@ -132,8 +132,8 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 	return bundle, nil
 }
 
-// [FORK] 复用旧会话：轮换 refresh 凭证、记录本次登录方式并滑动有效期。旧行若在两次查询之间失效，
-// 返回 reused=false 交给调用方走正常新建流程。
+// [FORK] 复用旧会话：轮换 refresh 凭证、记录本次登录方式并滑动有效期。旧行若在两次查询之间
+// 失效或已被并发登录轮换（CAS 冲突），返回 reused=false 交给调用方走正常新建流程。
 func reuseLoginSession(session *model.UserSession, loginMethod, ip, userAgent, deviceID string, now int64) (*AuthBundle, bool, error) {
 	refreshSecret, err := common.GenerateRandomCharsKey(64)
 	if err != nil {
