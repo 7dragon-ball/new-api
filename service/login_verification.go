@@ -128,6 +128,11 @@ func requireLoginVerificationMethod(state *model.UserVerificationState, method s
 }
 
 func VerifyLoginCode(token, code, ip, userAgent string) (*AuthBundle, *LegacyGitHubMigration, error) {
+	return VerifyLoginCodeWithDevice(token, code, ip, userAgent, "")
+}
+
+// [FORK] 带设备标识的二次验证登录，同设备命中活跃会话时复用而非新增。
+func VerifyLoginCodeWithDevice(token, code, ip, userAgent, deviceID string) (*AuthBundle, *LegacyGitHubMigration, error) {
 	verification, err := RequireLoginVerification(token, VerificationMethodTwoFA)
 	if err != nil {
 		return nil, nil, err
@@ -139,7 +144,7 @@ func VerifyLoginCode(token, code, ip, userAgent string) (*AuthBundle, *LegacyGit
 	if err := VerifyTwoFactorCode(twoFA, code); err != nil {
 		return nil, nil, err
 	}
-	return CompleteLoginVerification(token, verification, VerificationMethodTwoFA, ip, userAgent)
+	return CompleteLoginVerificationWithDevice(token, verification, VerificationMethodTwoFA, ip, userAgent, deviceID)
 }
 
 // CompleteLoginVerification must only run after a concrete factor ceremony.
@@ -148,15 +153,20 @@ func VerifyLoginCode(token, code, ip, userAgent string) (*AuthBundle, *LegacyGit
 // returned migration is non-nil when the flow's pending GitHub binding rewrite
 // was written together with the session.
 func CompleteLoginVerification(token string, verification *LoginVerification, method, ip, userAgent string) (*AuthBundle, *LegacyGitHubMigration, error) {
+	return CompleteLoginVerificationWithDevice(token, verification, method, ip, userAgent, "")
+}
+
+// [FORK] deviceID 透传到会话记录，供 model 层在事务内判断是否复用同一设备会话。
+func CompleteLoginVerificationWithDevice(token string, verification *LoginVerification, method, ip, userAgent, deviceID string) (*AuthBundle, *LegacyGitHubMigration, error) {
 	if verification == nil || verification.Flow == nil || verification.State == nil {
 		return nil, nil, model.ErrAuthFlowInvalid
 	}
-	session, refreshSecret, err := newLoginSession(verification.State.UserID, verification.payload.AuthVersion, verification.payload.LoginMethod, ip, userAgent)
+	session, refreshSecret, err := newLoginSession(verification.State.UserID, verification.payload.AuthVersion, verification.payload.LoginMethod, ip, userAgent, deviceID)
 	if err != nil {
 		return nil, nil, err
 	}
 	var migration *LegacyGitHubMigration
-	if err := model.CreateUserSessionFromLoginFlow(token, session, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
+	reused, err := model.CreateUserSessionFromLoginFlow(token, session, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
 		var payload loginFlowPayload
 		if flow.Id != verification.Flow.Id || common.UnmarshalJsonStr(flow.Payload, &payload) != nil || payload != verification.payload {
 			return model.ErrAuthFlowInvalid
@@ -177,12 +187,17 @@ func CompleteLoginVerification(token string, verification *LoginVerification, me
 			migration = &LegacyGitHubMigration{GitHubID: payload.PendingGitHubID, LegacyID: payload.PendingGitHubLegacyID}
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, nil, err
 	}
 	bundle, err := issueAuthBundle(session, session.SID+"."+refreshSecret, true)
 	if err != nil {
-		_, _ = model.RevokeUserSession(session.UserID, session.SID, "token_issue_failed")
+		// [FORK] 复用既有会话时只轮换了凭证，签发失败不能吊销该设备原本有效的会话；
+		// 只有新建的会话行才需要回收。refresh 路径签发失败同样不吊销。
+		if !reused {
+			_, _ = model.RevokeUserSession(session.UserID, session.SID, "token_issue_failed")
+		}
 		return nil, nil, err
 	}
 	return bundle, migration, nil

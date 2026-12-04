@@ -199,6 +199,7 @@ func TestSecurityLoginPasskeyDoesNotRequireAdditionalTwoFA(t *testing.T) {
 				handler, path := PasskeyLoginFinish, "/api/user/passkey/login/finish"
 				if !direct {
 					payload["flow_token"], payload["passkey_flow_token"] = parentToken, flowToken
+					payload["device_id"] = "dev-passkey-2fa" // [FORK] 覆盖二步验证透传
 					handler, path = LoginPasskeyFinish, "/api/user/login/passkey/finish"
 				}
 				body, err := common.Marshal(payload)
@@ -214,6 +215,13 @@ func TestSecurityLoginPasskeyDoesNotRequireAdditionalTwoFA(t *testing.T) {
 					var bundle service.AuthBundle
 					require.NoError(t, common.Unmarshal(result.Data, &bundle))
 					assert.NotEmpty(t, bundle.AccessToken)
+					if !direct {
+						// [FORK] 二步验证完成后的会话应带上透传的 device_id。
+						var count int64
+						require.NoError(t, model.DB.Model(&model.UserSession{}).
+							Where("user_id = ? AND device_id = ?", user.Id, "dev-passkey-2fa").Count(&count).Error)
+						assert.EqualValues(t, 1, count, "passkey 二步验证完成应透传 device_id")
+					}
 				} else {
 					assert.Empty(t, response.Header().Values("Set-Cookie"))
 				}
