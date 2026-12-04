@@ -1117,31 +1117,40 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 - `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内版本。
   轮换用 `UPDATE ... WHERE refresh_hash = 读到的旧 hash` 做 CAS，并把旧 hash 写入
   `previous_refresh_hash` + `previous_valid_until`（`service.RefreshReplayWindow`）；
-  同设备两次登录并发时，后写者不会直接作废先返回的 refresh 凭证。CAS 冲突重读该行重试，
-  3 次仍失败才回退新建。
+  同设备两次登录并发时，后写者不会直接作废先返回的 refresh 凭证。CAS 冲突后用 `lockForUpdate`
+  当前读重读该行再试（MySQL 默认 REPEATABLE READ 下普通 SELECT 会一直读事务首次快照，重试无效），
+  3 次仍失败或行已被并发删除则返回 `ErrUserSessionInactive`，由调用方回退新建。
 - `service/auth_session.go`：新增 `CreateLoginSessionWithDevice` / `CreateLoginSessionAtAuthVersionWithDevice`，
   复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。`device_id` 在服务层按 `varchar(64)`
   归一（去空白 + 截断），保证查询值与入库值一致。`controller/user.go` 只保留
   「`expectedAuthVersion > 0` / `= 0`」二分，两条都调用带 device 的入口（空 `device_id` 等价上游行为）。
 - `service/login_verification.go` + `model/login_verification.go`：2FA 验证与 passkey 共用的
   `CreateUserSessionFromLoginFlow` 在事务内先查同设备会话，命中则复用并跳过上限与新建；
-  复用同样走 CAS + `RefreshReplayWindow` 宽限。
+  复用同样走 CAS + `RefreshReplayWindow` 宽限。该函数现在回传 `reused`：复用既有会话时
+  token 签发失败**不得**吊销该设备原本有效的会话（与 refresh 轮换路径一致），只有新建的
+  会话行才在签发失败时回收。
+- **对外契约变更声明**：`model.CreateUserSessionFromLoginFlow` 返回值由 `error` 改为
+  `(reused bool, error)`。这是本 fork 的内部 Go API，HTTP 请求/响应与状态码均未改变。
 - `controller/user.go`、`controller/login_verification.go`、`controller/passkey.go`：分别从
   `/api/user/login`、`/api/user/login/verify`、`/api/user/login/passkey/finish`、
   `/api/user/passkey/login/finish` 的请求体读取 `device_id`；OAuth/微信等跳转型登录不带该字段。
 - 复用旧行时同时把 `login_method` 更新为本次认证方式，否则登录审计会沿用首次登录的方法。
 
-**验证**（实际执行）：
-- `go test ./model/ -run 'TestCreateUserSessionFromLoginFlow|TestUserSessionDeviceIDUpgrade' -count=1` → ok
+**验证**（实际执行，2026-12-04）：
+- `go test ./model/ -run 'TestReuseUserSession|TestCreateUserSessionFromLoginFlow|TestUserSessionDeviceIDUpgrade' -count=1` → ok
   （SQLite）：复用旧行且写入 `previous_refresh_hash`/`previous_valid_until`、跨用户同设备不复用、
-  已吊销设备会话不复用、拒绝后仍可正常新建。
+  已吊销设备会话不复用、拒绝后仍可正常新建；CAS 冲突时按库中最新 hash 重试成功；
+  会话行被并发删除时返回 `ErrUserSessionInactive` 交给调用方回退新建。
+- **真实 PostgreSQL 18.7 + MySQL 8.0.46（本机容器）各跑两遍**：
+  `TEST_POSTGRES_DSN='host=127.0.0.1 port=15432 user=tm password=*** dbname=postgres sslmode=disable' \
+   TEST_MYSQL_DSN='root:***@tcp(127.0.0.1:13306)/newapi_test?charset=utf8mb4&parseTime=True&loc=Local' \
+   go test ./model/ -run 'TestUserSessionDeviceIDUpgrade' -count=2` → ok。覆盖：
+  空库直接 AutoMigrate（`device_id` 列类型与 `idx_user_sessions_device_id` 索引一次建出）、
+  旧表升级、同一测试内 AutoMigrate 连跑两次幂等、存量数据保留，以及真实库上的 CAS 冲突重试。
+  MySQL 仅验证到 8.0.46；本次只用 `ADD COLUMN` + 普通索引，无版本相关行为，未在最低 5.7.8 上单独跑。
 - `go test ./service/ -run 'TestCreateLoginSession' -count=1` → ok（SQLite）：复用轮换、登录方式更新、
   复用跳过上限、不同设备仍受限、旧入口仍每次新建。
 - `go test ./controller/ -run 'TestSetupLogin|TestSecurityLoginPasskey|TestLogin' -count=1` → ok。
-- **PostgreSQL / MySQL 真库未执行**：`TestUserSessionDeviceIDUpgrade` 的 PG / MySQL 分支在未设
-  `TEST_POSTGRES_DSN` / `TEST_MYSQL_DSN` 时 `t.Skip`，因此不构成三库验证。设备列属 AutoMigrate 列、
-  未改原始 SQL，风险限于索引创建；上线前仍需按 `AGENTS.md` 在真实 PG（本 fork 唯一生产库）和
-  MySQL 上各跑一次升级路径。
 - OWASP ASVS 5.0 参考：V3 Session Management（会话令牌轮换、重放与失效控制）。本次改动未改变
   令牌生成、cookie 属性或鉴权判定，只影响「登录时复用哪一行、如何轮换凭证」，控制仍全部在
   服务端执行。
@@ -1285,7 +1294,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `common/user_session_test.go` | 上游测试文件：新增 `TestAccessTokenTTLMinutesFromEnv`，覆盖 `ACCESS_TOKEN_TTL_MINUTES` 的正值 / 非法 / `0` / 上界 / 超上限回退（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
 | `service/auth_token_test.go` | 上游测试文件：新增 `TestIssueAccessTokenUsesConfiguredTTLMinutes`，锁定签发 `exp` 取自 `common.AccessTokenTTLMinutes`（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
 | `model/user_session.go` | `UserSession` 加 `DeviceID` 字段与普通索引（1 处 `[FORK]`，见「二十」） | 低，AutoMigrate 加列 |
-| `model/login_verification.go` | `CreateUserSessionFromLoginFlow` 事务内先查同设备会话，命中则复用并跳过上限与新建（1 处 `[FORK]`，见「二十」） | 中，登录发会话主路径 |
+| `model/login_verification.go` | `CreateUserSessionFromLoginFlow` 事务内先查同设备会话，命中则复用并跳过上限与新建，回传 `reused`（2 处 `[FORK]`，见「二十」） | 中，登录发会话主路径 |
 | `service/auth_session.go` | 新增带 `device_id` 的登录入口，复用优先于上限检查；旧函数转调空设备（见「二十」） | 中，登录发会话主路径 |
 | `service/login_verification.go` | 新增 `VerifyLoginCodeWithDevice` / `CompleteLoginVerificationWithDevice`，旧函数转调（见「二十」） | 低 |
 | `controller/user.go` | `LoginRequest` 加 `device_id`；按设备选择复用分支（见「二十」，另有多 root / 部门 / 手机号定制） | 高 |
@@ -1355,7 +1364,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 334 处、103 个文件（含本分支新增，见「十二」～「二十」；口径见文末 `grep`）：
+**Go**：当前共 340 处、103 个文件（含本分支新增，见「十二」～「二十」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -1367,7 +1376,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `model/channel_ability_fork.go` | 9 |
 | `relaykit/types/error.go` | 7 |
 | `model/channel_ability_fork_test.go` | 7 |
-| `model/user_session_device_fork_test.go` | 7 |
+| `model/user_session_device_fork_test.go` | 12 |
 | `model/user_last_called_fork_test.go` | 6 |
 | `model/department_fork.go` | 6 |
 | `controller/department_fork.go` | 6 |
@@ -1400,12 +1409,12 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/user_multi_root_fork_test.go` | 3 |
 | `controller/user_management_fork.go` | 3 |
 | `controller/login_verification.go` | 3 |
+| `service/login_verification.go` | 3 |
 | `constant/context_key.go` | 3 |
 | `service/channel.go` | 2 |
 | `service/channel_key_fingerprint_fork.go` | 2 |
 | `service/channel_affinity_hash_fork.go` | 2 |
 | `service/channel_affinity_hash_fork_test.go` | 2 |
-| `service/login_verification.go` | 2 |
 | `model/department_fork_test.go` | 2 |
 | `model/channel_priority_fork_test.go` | 2 |
 | `model/user_session_device_fork.go` | 2 |

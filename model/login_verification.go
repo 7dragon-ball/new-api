@@ -48,14 +48,15 @@ func getUserVerificationState(tx *gorm.DB, userID int, forUpdate bool) (*UserVer
 
 // CreateUserSessionFromLoginFlow commits the one-time login authorization and
 // the resulting session together. The user lock serializes credential changes
-// and session issuance, including the per-user session limits. validate runs
-// inside the transaction and may write through tx.
-func CreateUserSessionFromLoginFlow(token string, session *UserSession, grace time.Duration, validate func(*gorm.DB, *AuthFlow, *UserVerificationState) error) error { // [FORK] 增加 grace：同设备复用会话时的 refresh 轮换宽限
+// and session issuance. validate runs inside the transaction and may write
+// through tx. The returned reused reports that a same-device session was
+// rotated instead of a new row being created.
+func CreateUserSessionFromLoginFlow(token string, session *UserSession, grace time.Duration, validate func(*gorm.DB, *AuthFlow, *UserVerificationState) error) (reused bool, err error) { // [FORK] 增加 grace 与 reused：同设备复用会话时轮换 refresh 且跳过上限，调用方据此决定是否吊销
 	if session == nil || validate == nil {
-		return ErrUserSessionInvalid
+		return false, ErrUserSessionInvalid
 	}
 	cacheDeadline := userSessionCacheDeadline()
-	_, err := ConsumeAuthFlowWithAction(token, AuthFlowMatch{
+	_, err = ConsumeAuthFlowWithAction(token, AuthFlowMatch{
 		Purpose: AuthFlowPurposeLoginVerification, UserId: session.UserID,
 	}, func(tx *gorm.DB, flow *AuthFlow) error {
 		state, err := getUserVerificationState(tx, session.UserID, true)
@@ -79,6 +80,7 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, grace ti
 				err := reuseUserSessionWithTx(tx, existing, session.LoginMethod, session.RefreshHash, session.IP, session.UserAgent, session.DeviceID, session.LastActiveAt, session.ExpiresAt, grace)
 				if err == nil {
 					*session = *existing
+					reused = true
 					return nil
 				}
 				if !errors.Is(err, ErrUserSessionInactive) {
@@ -102,7 +104,7 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, grace ti
 		return createUserSessionWithTx(tx, session)
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	return publishCreatedUserSession(session, cacheDeadline)
+	return reused, publishCreatedUserSession(session, cacheDeadline)
 }

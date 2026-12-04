@@ -65,8 +65,8 @@ func ReuseUserSession(session *UserSession, loginMethod, refreshHash, ip, userAg
 //
 // [FORK] 轮换对齐 RotateUserSessionRefresh：UPDATE 以读到的 refresh_hash 做 CAS，并把旧
 // hash 写入 previous_refresh_hash + 宽限期。否则同设备两次登录并发到达时后写者会直接作废
-// 先返回的 refresh 凭证，客户端在下一次刷新时被登出。CAS 冲突时重读该行按最新 hash 重试，
-// 重试仍失败才返回 ErrUserSessionInactive，由调用方回退新建。
+// 先返回的 refresh 凭证，客户端在下一次刷新时被登出。CAS 冲突时用当前读重读该行按最新 hash
+// 重试；行已被并发删除时同样视为失效，重试仍失败才返回 ErrUserSessionInactive 由调用方回退新建。
 func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refreshHash, ip, userAgent, deviceID string, lastActiveAt, expiresAt int64, grace time.Duration) error {
 	if session == nil || session.SID == "" || refreshHash == "" || lastActiveAt <= 0 || expiresAt <= lastActiveAt {
 		return ErrUserSessionInvalid
@@ -112,8 +112,15 @@ func reuseUserSessionWithTx(tx *gorm.DB, session *UserSession, loginMethod, refr
 			return nil
 		}
 		// 该行在两次查询之间被并发轮换或吊销：重读后按最新 hash 再试。
+		// 重读必须是当前读：MySQL 默认 REPEATABLE READ 下普通 SELECT 仍返回事务首次快照，
+		// 会一直拿旧 hash 重试到失败；lockForUpdate 在 MySQL/PostgreSQL 上加行锁读最新值，
+		// SQLite 无该语法、但单语句自动提交时普通读本身已是当前读。
 		var current UserSession
-		if err := tx.Where("sid = ?", session.SID).First(&current).Error; err != nil {
+		if err := lockForUpdate(tx).Where("sid = ?", session.SID).First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// 行已被并发删除：交给调用方走新建会话兜底，而不是让登录硬失败。
+				return ErrUserSessionInactive
+			}
 			return err
 		}
 		if current.Status != UserSessionStatusActive || current.RevokedAt != 0 || current.ExpiresAt <= lastActiveAt {

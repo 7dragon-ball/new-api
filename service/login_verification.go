@@ -166,7 +166,7 @@ func CompleteLoginVerificationWithDevice(token string, verification *LoginVerifi
 		return nil, nil, err
 	}
 	var migration *LegacyGitHubMigration
-	if err := model.CreateUserSessionFromLoginFlow(token, session, RefreshReplayWindow, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
+	reused, err := model.CreateUserSessionFromLoginFlow(token, session, RefreshReplayWindow, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
 		var payload loginFlowPayload
 		if flow.Id != verification.Flow.Id || common.UnmarshalJsonStr(flow.Payload, &payload) != nil || payload != verification.payload {
 			return model.ErrAuthFlowInvalid
@@ -187,12 +187,17 @@ func CompleteLoginVerificationWithDevice(token string, verification *LoginVerifi
 			migration = &LegacyGitHubMigration{GitHubID: payload.PendingGitHubID, LegacyID: payload.PendingGitHubLegacyID}
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, nil, err
 	}
 	bundle, err := issueAuthBundle(session, session.SID+"."+refreshSecret, true)
 	if err != nil {
-		_, _ = model.RevokeUserSession(session.UserID, session.SID, "token_issue_failed")
+		// [FORK] 复用既有会话时只轮换了凭证，签发失败不能吊销该设备原本有效的会话；
+		// 只有新建的会话行才需要回收。refresh 路径签发失败同样不吊销。
+		if !reused {
+			_, _ = model.RevokeUserSession(session.UserID, session.SID, "token_issue_failed")
+		}
 		return nil, nil, err
 	}
 	return bundle, migration, nil

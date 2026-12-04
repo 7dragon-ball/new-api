@@ -55,9 +55,11 @@ func TestCreateUserSessionFromLoginFlowReusesDeviceSession(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
-	}))
+	})
+	require.NoError(t, err)
+	require.True(t, reused, "应命中同设备复用分支")
 
 	assert.Equal(t, "device-reuse-existing", fresh.SID, "应复用命中设备的旧会话行")
 
@@ -108,9 +110,11 @@ func TestCreateUserSessionFromLoginFlowSkipsStaleDeviceSession(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
-	}))
+	})
+	require.NoError(t, err)
+	require.False(t, reused, "认证版本不一致时不得复用")
 
 	assert.Equal(t, "stale-device-new", fresh.SID, "认证版本不一致的旧设备会话不得复用")
 	var count int64
@@ -152,9 +156,11 @@ func TestCreateUserSessionFromLoginFlowDoesNotReuseAcrossUsers(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
-	}))
+	})
+	require.NoError(t, err)
+	require.False(t, reused, "跨用户不得复用")
 
 	assert.Equal(t, "cross-user-new", fresh.SID, "不得复用其他用户的会话")
 	var otherRow UserSession
@@ -196,14 +202,64 @@ func TestCreateUserSessionFromLoginFlowSkipsRevokedDeviceSession(t *testing.T) {
 		LastActiveAt:    now,
 		ExpiresAt:       now + 3600,
 	}
-	require.NoError(t, CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
+	reused, err := CreateUserSessionFromLoginFlow(token, fresh, 30*time.Second, func(*gorm.DB, *AuthFlow, *UserVerificationState) error {
 		return nil
-	}))
+	})
+	require.NoError(t, err)
+	require.False(t, reused, "已吊销会话不得复用")
 
 	assert.Equal(t, "revoked-new", fresh.SID, "已退出的会话不得被复用")
 	var count int64
 	require.NoError(t, DB.Model(&UserSession{}).Where("user_id = ?", 9105).Count(&count).Error)
 	assert.Equal(t, int64(2), count, "应新建会话行")
+}
+
+// [FORK] CAS 冲突重试：读到会话之后、写回之前被并发轮换时，应按最新 hash 重试成功，而不是直接失败。
+func TestReuseUserSessionRetriesAfterConcurrentRotation(t *testing.T) {
+	setupUserSessionTest(t)
+	createUserSessionTestUser(t, 9106, 1)
+	now := time.Now().Unix()
+
+	row := newTestUserSession("cas-retry", 9106, now)
+	row.DeviceID = "device-cas"
+	require.NoError(t, DB.Create(row).Error)
+
+	stale := *row
+	concurrentHash := strings.Repeat("b", 64)
+	require.NoError(t, DB.Model(&UserSession{}).Where("sid = ?", row.SID).
+		Updates(map[string]any{"refresh_hash": concurrentHash}).Error)
+
+	newHash := strings.Repeat("c", 64)
+	require.NoError(t, ReuseUserSession(&stale, "passkey", newHash, "10.0.0.9", "cas-agent", "device-cas", now+5, now+3600, 30*time.Second))
+
+	assert.Equal(t, newHash, stale.RefreshHash)
+	assert.Equal(t, concurrentHash, stale.PreviousRefreshHash, "重试应基于并发轮换后的最新 hash")
+	assert.Equal(t, now+35, stale.PreviousValidUntil)
+
+	var stored UserSession
+	require.NoError(t, DB.Where("sid = ?", row.SID).First(&stored).Error)
+	assert.Equal(t, newHash, stored.RefreshHash)
+	assert.Equal(t, concurrentHash, stored.PreviousRefreshHash)
+	assert.Equal(t, "passkey", stored.LoginMethod)
+
+	var count int64
+	require.NoError(t, DB.Model(&UserSession{}).Where("user_id = ?", 9106).Count(&count).Error)
+	assert.Equal(t, int64(1), count, "重试成功后仍应复用同一行")
+}
+
+// [FORK] 会话行在读取后被并发删除时返回 ErrUserSessionInactive，由调用方回退新建，而不是让登录硬失败。
+func TestReuseUserSessionTreatsDeletedRowAsInactive(t *testing.T) {
+	setupUserSessionTest(t)
+	createUserSessionTestUser(t, 9107, 1)
+	now := time.Now().Unix()
+
+	row := newTestUserSession("cas-deleted", 9107, now)
+	require.NoError(t, DB.Create(row).Error)
+	stale := *row
+	require.NoError(t, DB.Where("sid = ?", row.SID).Delete(&UserSession{}).Error)
+
+	err := ReuseUserSession(&stale, "password", strings.Repeat("d", 64), "10.0.0.10", "cas-agent", "device-cas", now+5, now+3600, 30*time.Second)
+	require.ErrorIs(t, err, ErrUserSessionInactive)
 }
 
 // legacyUserSession 复制上游旧版 user_sessions 结构（不含 device_id），用于升级路径验证。
@@ -284,6 +340,46 @@ func TestUserSessionDeviceIDUpgradeOnSQLite(t *testing.T) {
 	require.Equal(t, int64(now), legacy.CreatedAt)
 }
 
+// [FORK] 真实库上的重试路径：传入的 refresh_hash 已被并发轮换（模拟读到旧行后写回前
+// 的另一条刷新），应按库中最新 hash 做 CAS 重试并成功。
+func assertReuseRetriesStaleHash(t *testing.T, db *gorm.DB, sid string, now int64) {
+	t.Helper()
+	var stored UserSession
+	require.NoError(t, db.Where("sid = ?", sid).First(&stored).Error)
+	stale := stored
+	concurrentHash := strings.Repeat("d", 64)
+	require.NoError(t, db.Model(&UserSession{}).Where("sid = ?", sid).
+		Updates(map[string]any{"refresh_hash": concurrentHash}).Error)
+
+	nextHash := strings.Repeat("e", 64)
+	require.NoError(t, ReuseUserSession(&stale, "password", nextHash, "3.3.3.3", "retry-agent", stored.DeviceID, now+30, now+86400, 30*time.Second))
+
+	var after UserSession
+	require.NoError(t, db.Where("sid = ?", sid).First(&after).Error)
+	require.Equal(t, nextHash, after.RefreshHash)
+	require.Equal(t, concurrentHash, after.PreviousRefreshHash, "重试应使用库中最新的 hash 做 CAS")
+}
+
+// [FORK] PostgreSQL 空库路径：没有 user_sessions 时一次 AutoMigrate 就应建出 device_id 与索引。
+func assertFreshUserSessionSchemaOnPostgres(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	schema := fmt.Sprintf("device_fresh_%d", time.Now().UnixNano())
+	require.NoError(t, db.Exec("CREATE SCHEMA "+schema).Error)
+	t.Cleanup(func() { _ = db.Exec("DROP SCHEMA " + schema + " CASCADE").Error })
+	require.NoError(t, db.Exec("SET search_path TO "+schema).Error)
+	require.NoError(t, db.AutoMigrate(&UserSession{}))
+
+	var dataType string
+	require.NoError(t, db.Raw(`SELECT data_type FROM information_schema.columns
+		WHERE table_schema = ? AND table_name = 'user_sessions' AND column_name = 'device_id'`, schema).
+		Row().Scan(&dataType))
+	require.Equal(t, "character varying", dataType)
+
+	var indexCount int64
+	require.NoError(t, db.Raw(`SELECT count(*) FROM pg_indexes WHERE schemaname = ? AND tablename = 'user_sessions' AND indexname = 'idx_user_sessions_device_id'`, schema).Scan(&indexCount).Error)
+	require.Equal(t, int64(1), indexCount)
+}
+
 // [FORK] PostgreSQL 升级路径：真实 PG 上验证旧表升级、字段/索引、存量数据与复用 SQL。
 func TestUserSessionDeviceIDUpgradeOnPostgres(t *testing.T) {
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
@@ -303,6 +399,8 @@ func TestUserSessionDeviceIDUpgradeOnPostgres(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	assertFreshUserSessionSchemaOnPostgres(t, db)
 
 	schema := fmt.Sprintf("device_upgrade_%d", time.Now().UnixNano())
 	require.NoError(t, db.Exec("CREATE SCHEMA IF NOT EXISTS "+schema).Error)
@@ -354,6 +452,30 @@ func TestUserSessionDeviceIDUpgradeOnPostgres(t *testing.T) {
 	require.Equal(t, strings.Repeat("c", 64), after.RefreshHash)
 	require.Equal(t, "2.2.2.2", after.IP)
 	require.Equal(t, "passkey", after.LoginMethod, "复用应记录本次登录方式")
+
+	assertReuseRetriesStaleHash(t, db, "new-sid", now)
+}
+
+// [FORK] MySQL 空库路径：没有 user_sessions 时一次 AutoMigrate 就应建出 device_id 与索引。
+func assertFreshUserSessionSchemaOnMySQL(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	database := fmt.Sprintf("device_fresh_%d", time.Now().UnixNano())
+	require.NoError(t, db.Exec("CREATE DATABASE "+database).Error)
+	t.Cleanup(func() { _ = db.Exec("DROP DATABASE " + database).Error })
+	require.NoError(t, db.Exec("USE "+database).Error)
+	require.NoError(t, db.AutoMigrate(&UserSession{}))
+
+	var columnType string
+	require.NoError(t, db.Raw(`SELECT column_type FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND table_name = 'user_sessions' AND column_name = 'device_id'`).
+		Row().Scan(&columnType))
+	require.Equal(t, "varchar(64)", columnType)
+
+	var indexCount int64
+	require.NoError(t, db.Raw(`SELECT count(DISTINCT index_name) FROM information_schema.statistics
+		WHERE table_schema = DATABASE() AND table_name = 'user_sessions' AND index_name = 'idx_user_sessions_device_id'`).
+		Scan(&indexCount).Error)
+	require.Equal(t, int64(1), indexCount)
 }
 
 // [FORK] MySQL 升级路径：真实 MySQL 上验证旧表升级、字段/索引、存量数据与复用 SQL。
@@ -375,6 +497,8 @@ func TestUserSessionDeviceIDUpgradeOnMySQL(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	assertFreshUserSessionSchemaOnMySQL(t, db)
 
 	database := fmt.Sprintf("device_upgrade_%d", time.Now().UnixNano())
 	require.NoError(t, db.Exec("CREATE DATABASE IF NOT EXISTS "+database).Error)
@@ -427,4 +551,6 @@ func TestUserSessionDeviceIDUpgradeOnMySQL(t *testing.T) {
 	require.Equal(t, strings.Repeat("c", 64), after.RefreshHash)
 	require.Equal(t, "2.2.2.2", after.IP)
 	require.Equal(t, "passkey", after.LoginMethod)
+
+	assertReuseRetriesStaleHash(t, db, "new-sid", now)
 }
