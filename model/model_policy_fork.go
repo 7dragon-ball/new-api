@@ -89,7 +89,8 @@ type compiledModelPolicy struct {
 	UserIDs   map[int]struct{}
 	DeptIDs   map[int]struct{}
 	Models    map[string]struct{}
-	// AllModels 为真表示动态包含 models 表全部精确行（含之后新增的），与 Models 取并集。
+	// AllModels 为真表示动态包含「全部模型」的范围（abilities 在供 ∪ models 精确行，
+	// 含之后新增的），与 Models 取并集。
 	AllModels bool
 }
 
@@ -123,13 +124,13 @@ func (p *compiledModelPolicy) matchesTarget(userId, departmentId int) bool {
 type modelPolicySnapshot struct {
 	policies      []compiledModelPolicy
 	defaultModels map[string]struct{} // 默认策略范围的精确模型名集合
-	catalogAll    map[string]struct{} // models 表全部精确行，供自定义策略的「全部模型」用
+	catalogAll    map[string]struct{} // 「全部模型」的范围：abilities 在供 ∪ models 精确行
 	// 默认策略的效果：allow 时范围内可用、范围外禁止，deny 时相反。
 	defaultDeny bool
 }
 
-// defaultAllows 只看集合。默认策略选「全部模型」时编译期把全部精确行塞进
-// defaultModels，判定不做「全部」快路径，未建档的上游模型名因此不可用。
+// defaultAllows 只看集合。默认策略选「全部模型」时编译期把整个范围
+// （abilities 在供 ∪ models 精确行）塞进 defaultModels，判定不做「全部」快路径。
 func (s *modelPolicySnapshot) defaultAllows(modelName string) bool {
 	_, ok := s.defaultModels[modelName]
 	return ok
@@ -199,8 +200,8 @@ func InitModelPolicyCache() error {
 		common.SysError("model policy: no default policy found, default scope is empty")
 	}
 
-	// 自定义策略的「全部模型」与默认策略的「全部模型」吃同一份精确名清单。
-	catalogAll, err := loadCatalogExactNames()
+	// 自定义策略的「全部模型」与默认策略的「全部模型」吃同一份范围清单。
+	catalogAll, err := loadPolicyCatalog()
 	if err != nil {
 		return err
 	}
@@ -419,12 +420,14 @@ type ModelPolicyInput struct {
 	Name        string
 	Description string
 	Effect      string
-	Enabled     bool
-	TargetAll   bool
-	AllModels   bool
-	ModelIds    []int
-	UserIds     []int
-	DeptIds     []int
+	// Enabled 为 nil 表示请求体没带这个字段：新建按 true（开箱可用），更新保留
+	// 库中现值——省略字段不能把一条停用的策略静默启用。
+	Enabled   *bool
+	TargetAll bool
+	AllModels bool
+	ModelIds  []int
+	UserIds   []int
+	DeptIds   []int
 }
 
 // ValidateModelPolicyInput 校验除「名称唯一性」之外的字段；重名由写库时的唯一索引裁决。
@@ -483,11 +486,15 @@ func SaveModelPolicy(in ModelPolicyInput, operatorId int) (int, error) {
 		}
 		if in.Id == 0 {
 			now := time.Now().Unix()
+			enabled := true
+			if in.Enabled != nil {
+				enabled = *in.Enabled
+			}
 			policy := ModelPolicy{
 				Name:        in.Name,
 				Description: in.Description,
 				Effect:      in.Effect,
-				Enabled:     in.Enabled,
+				Enabled:     enabled,
 				TargetAll:   in.TargetAll,
 				AllModels:   in.AllModels,
 				CreatedBy:   operatorId,
@@ -509,16 +516,20 @@ func SaveModelPolicy(in ModelPolicyInput, operatorId int) (int, error) {
 			if existing.IsDefault {
 				return errors.New("Default policy must be edited through its own endpoint")
 			}
-			if err := tx.Model(&ModelPolicy{}).Where("id = ?", in.Id).Updates(map[string]any{
+			fields := map[string]any{
 				"name":        in.Name,
 				"description": in.Description,
 				"effect":      in.Effect,
-				"enabled":     in.Enabled,
 				"target_all":  in.TargetAll,
 				"all_models":  in.AllModels,
 				"updated_by":  operatorId,
 				"updated_at":  time.Now().Unix(),
-			}).Error; err != nil {
+			}
+			// 请求体没带 enabled 时不动这一列，避免「编辑名称」把停用的策略重新启用。
+			if in.Enabled != nil {
+				fields["enabled"] = *in.Enabled
+			}
+			if err := tx.Model(&ModelPolicy{}).Where("id = ?", in.Id).Updates(fields).Error; err != nil {
 				return err
 			}
 			policyId = in.Id
@@ -698,14 +709,30 @@ func SaveDefaultModelPolicy(effect, mode string, modelIds []int, operatorId int)
 	})
 }
 
-// loadCatalogExactNames 返回 models 表全部未软删精确行的模型名，
-// 供自定义策略的「全部模型」动态包含新增模型。
-func loadCatalogExactNames() (map[string]struct{}, error) {
+// loadPolicyCatalog 返回「全部模型」的范围：渠道在供的模型 ∪ models 表精确行。
+//
+// 为什么必须是并集而不是只取 models 表：
+//   - 「渠道在供」（abilities.enabled）才代表**能被调用**。只取 models 表会让
+//     「渠道能服务但未建档」的模型不在策略视野里 —— 默认「允许 + 全部」时它们
+//     会被判成范围外而整体 403，升级即回归（审查 R1）。
+//   - 并上 models 精确行，是为了让「已建档但暂未配渠道」的模型也在范围内，
+//     否则切到「允许」模式会把它意外判成拒绝。
+//
+// abilities 的模型名原样收（那是渠道供的真实名字，不做 name_rule 过滤）；
+// models 侧仍只取精确行 —— 规则行展开出的具体名不受策略约束，与既有口径一致。
+func loadPolicyCatalog() (map[string]struct{}, error) {
+	names := make(map[string]struct{})
+	var abilityModels []string
+	if err := DB.Model(&Ability{}).Where("enabled = ?", true).Distinct("model").Pluck("model", &abilityModels).Error; err != nil {
+		return nil, err
+	}
+	for _, name := range abilityModels {
+		names[name] = struct{}{}
+	}
 	var rows []Model
 	if err := DB.Select("model_name").Where("name_rule = ?", NameRuleExact).Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	names := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
 		names[row.ModelName] = struct{}{}
 	}

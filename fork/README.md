@@ -1276,22 +1276,29 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 | `/api/pricing`（模型广场） | `controller/pricing.go` |
 | `/v1/models` | `controller/model.go` 的 `ListModels` |
 | `/api/user/models`（控制台 / Playground 下拉） | `controller/user.go` 的 `GetUserModels` |
+| Responses WebSocket（`GET /v1/responses`） | `relay/responses_websocket.go` 的 `runCall`，每个 `response.create` 判一次——该路由不挂 `middleware.Distribute`，必须自己判 |
 
-判定与快照在 `model/model_policy_fork.go`；策略变化经 `SyncTopicModelPolicies` 通知各节点重编快照，
-**模型目录变化（新增 / 改名 / 软删）经 `SyncTopicModels` 也会重编**——「全部模型」在快照里落成
-精确名清单，不随目录重建的话，新上架的模型对所有人都是 403。
+判定与快照在 `model/model_policy_fork.go`；策略变化经 `SyncTopicModelPolicies` 通知各节点重编快照。
+「全部模型」在快照里落成精确名清单，所以**改动了这份清单的两个 topic 也必须重编**：模型目录
+（新增 / 改名 / 软删）走 `SyncTopicModels`，供给面走 `SyncTopicChannels`（渠道新增 / 改模型 / 停用）。
+不重编的话，新上架或新渠道的模型对非管理员一直 403。`SyncTopicChannels` 的回调无条件注册——原来
+那份被 `MemoryCacheEnabled || IsMasterNode` 包着，无 Redis 的从节点会漏。
 
 **三个取舍，都是有意为之**：
 
-1. **模型范围只认精确行**（`models.name_rule = 0` 且未软删）。**后果**：未建档的上游模型名不可用；
-   **只被规则行（前缀 / 后缀 / 包含）覆盖的模型名同样不可用**——`IsModelListed` 认为它已上架，
-   策略却判为无权，用户拿到的是 403「无权使用」而不是「未上架」。之所以接受：产品里没有配置
-   `name_rule` 的入口（只有上游的模型元数据同步会写规则行），需要供给这类模型时补一条精确行即可；
-   真要支持规则行展开，得在编译期把每个规则行展开成名字集合，代价是每次重建快照都要扫一遍
-   上游模型名，且「展开成什么」这件事本身没有唯一答案。行为由
-   `model/model_policy_fork_test.go` 的 `TestDefaultScopeBoundaries` 钉住；写入时即校验
-   （`SaveModelPolicy` / `SaveDefaultModelPolicy` 按 `name_rule = 0` 且未软删查存在性），
-   填规则行或已删模型的 id 直接报错，不会留下静默空转的策略。
+1. **「全部模型」= 渠道在供（`abilities.enabled`）∪ `models` 精确行**（`name_rule = 0` 且未软删）。
+   并集而不是只取 `models` 表，是因为「能被调用」由 `abilities` 决定：只取 `models` 会让
+   「渠道能服务但未建档」的模型落在策略视野外，默认「允许 + 全部」时被判成范围外而整体 403
+   ——升级即回归。并上 `models` 精确行，是为了让「已建档但暂未配渠道」的模型也在范围内，
+   否则切到「允许」模式会把它意外判成拒绝。行为由
+   `TestDefaultAllCoversAbilityOnlyModel` / `TestDefaultAllIgnoresDisabledAbility` 钉住。
+
+   规则行（前缀 / 后缀 / 包含）**不展开**：它本身不进范围，但它覆盖的具体名只要是渠道在供，就已经
+   经 `abilities` 进入范围了——所以「被规则行覆盖、且真有渠道在供」的模型不会被策略挡下。剩下的
+   唯一空档是「只被规则行覆盖、没有任何启用渠道」的名字，它本来就调不通，策略判无权不影响结果。
+   真要支持展开，得在编译期把每个规则行展开成名字集合，代价是每次重建快照都要扫一遍上游模型名，
+   且「展开成什么」本身没有唯一答案。策略**写入**时仍按 `name_rule = 0` 且未软删校验存在性
+   （`SaveModelPolicy` / `SaveDefaultModelPolicy`），填规则行或已删模型 id 直接报错。
 2. **默认策略只能经 `PUT /api/model-policies/default` 改**。通用 `PUT /api/model-policies/` 见到
    `is_default` 的行直接报错：它的 `name` / `enabled` / `target_all` 都不参与判定（编译期只读
    `effect` / `all_models` / 关联行），从通用路径写进去会出现「列表显示已停用、实际仍然生效」的
@@ -1344,9 +1351,9 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
 - 去掉 `SaveModelPolicy` 的模型存在性校验 → `TestSaveModelPolicyRejectsInexactModel` 变红；
 - 去掉 Update / Delete 对 `gorm.ErrRecordNotFound` 的映射 → `TestMissingPolicyMapsToFriendlyMessage` 变红。
 
-**部署**：需要重新构建镜像并跑迁移。**升级即生效**：初始默认策略是「全部模型 + 允许」，与改动前
-行为等价；但如果部署里有只被规则行覆盖的模型（元数据同步写进来的前缀 / 后缀 / 包含行），那些模型
-升级后会被判为无权，需要为它们补精确行（见取舍 1）。
+**部署**：需要重新构建镜像并跑迁移。**升级即生效**：初始默认策略是「全部模型 + 允许」，范围是
+「渠道在供 ∪ `models` 精确行」，与改动前行为等价——升级不会让任何**渠道正在供给**的模型变成不可用
+（包括只被规则行覆盖的那些：只要渠道在供，就已经经 `abilities` 进入范围，见取舍 1）。
 
 ## 数据库
 

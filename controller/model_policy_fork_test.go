@@ -18,7 +18,7 @@ import (
 func setupModelPolicyControllerTest(t *testing.T) {
 	t.Helper()
 	_, _ = setupSecurityEnrollmentTest(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.Model{}, &model.ModelPolicy{}, &model.ModelPolicyModel{}, &model.ModelPolicyTarget{}, &model.SystemTask{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.Model{}, &model.ModelPolicy{}, &model.ModelPolicyModel{}, &model.ModelPolicyTarget{}, &model.SystemTask{}, &model.Ability{}))
 	require.NoError(t, model.DB.Exec("DELETE FROM model_policies").Error)
 	require.NoError(t, model.DB.Exec("DELETE FROM model_policy_models").Error)
 	require.NoError(t, model.DB.Exec("DELETE FROM model_policy_targets").Error)
@@ -587,6 +587,34 @@ func TestCreateModelPolicyPersistsDisabled(t *testing.T) {
 	var row model.ModelPolicy
 	require.NoError(t, model.DB.Where("name = ?", "born-disabled").First(&row).Error)
 	assert.False(t, row.Enabled, "新建时 enabled=false 必须落库")
+}
+
+// 更新请求省略 enabled 时必须保留库里的值：停用的策略不能被一次编辑静默启用。
+func TestUpdateModelPolicyKeepsDisabledWhenEnabledOmitted(t *testing.T) {
+	setupModelPolicyControllerTest(t)
+	modelID := seedModelRow(t, "keep-disabled-model")
+
+	body := strings.Replace(validPolicyBody(t, "stays-disabled", modelID), `"enabled":true`, `"enabled":false`, 1)
+	_, created := policyRequest(t, http.MethodPost, "/api/model-policies/", body, nil, CreateModelPolicy)
+	require.Equal(t, true, created["success"], "message=%v", created["message"])
+
+	var row model.ModelPolicy
+	require.NoError(t, model.DB.Where("name = ?", "stays-disabled").First(&row).Error)
+	require.False(t, row.Enabled)
+
+	update, err := json.Marshal(map[string]any{
+		"id": row.Id, "name": "stays-disabled-renamed", "description": "",
+		"effect": model.PolicyEffectDeny, "target_all": true, "model_ids": []int{modelID},
+		"user_ids": []int{}, "dept_ids": []int{},
+	})
+	require.NoError(t, err)
+	_, updated := policyRequest(t, http.MethodPut, "/api/model-policies/", string(update), nil, UpdateModelPolicy)
+	require.Equal(t, true, updated["success"], "message=%v", updated["message"])
+
+	var after model.ModelPolicy
+	require.NoError(t, model.DB.Where("id = ?", row.Id).First(&after).Error)
+	assert.Equal(t, "stays-disabled-renamed", after.Name)
+	assert.False(t, after.Enabled, "省略 enabled 的 PUT 不能重新启用")
 }
 
 // 默认策略（全部成员）的 target_member_count 要是真实的平台成员数，不是 0。

@@ -33,7 +33,7 @@ func setupPolicyMiddlewareDB(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(
 		&model.Model{}, &model.User{}, &model.Department{},
 		&model.ModelPolicy{}, &model.ModelPolicyModel{}, &model.ModelPolicyTarget{},
-		&model.SystemTask{},
+		&model.SystemTask{}, &model.Ability{},
 	))
 	model.DB = db
 	common.RedisEnabled = false

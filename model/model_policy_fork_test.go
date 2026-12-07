@@ -26,7 +26,7 @@ func setupModelPolicyTestDB(t *testing.T) {
 	DB = db
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	initCol()
-	require.NoError(t, db.AutoMigrate(&Model{}, &User{}, &Department{}, &ModelPolicy{}, &ModelPolicyModel{}, &ModelPolicyTarget{}, &SystemTask{}))
+	require.NoError(t, db.AutoMigrate(&Model{}, &User{}, &Department{}, &ModelPolicy{}, &ModelPolicyModel{}, &ModelPolicyTarget{}, &SystemTask{}, &Ability{}))
 
 	t.Cleanup(func() {
 		DB = previousDB
@@ -438,32 +438,34 @@ func TestSaveModelPolicyRejectsInexactModel(t *testing.T) {
 	require.NoError(t, DB.Where("model_name = ?", "gpt").First(&ruleRow).Error)
 
 	_, err := SaveModelPolicy(ModelPolicyInput{
-		Name: "rule-scoped", Effect: PolicyEffectAllow, Enabled: true,
+		Name: "rule-scoped", Effect: PolicyEffectAllow, Enabled: common.GetPointer(true),
 		ModelIds: []int{ruleRow.Id}, UserIds: []int{7},
 	}, 1)
 	assert.ErrorContains(t, err, "references a model that does not exist", "规则行不能被策略引用")
 
 	_, err = SaveModelPolicy(ModelPolicyInput{
-		Name: "ghost-scoped", Effect: PolicyEffectAllow, Enabled: true,
+		Name: "ghost-scoped", Effect: PolicyEffectAllow, Enabled: common.GetPointer(true),
 		ModelIds: []int{987654}, UserIds: []int{7},
 	}, 1)
 	assert.ErrorContains(t, err, "references a model that does not exist", "不存在的模型 id 必须被拒绕")
 }
 
-// 新增 / 改名 / 软删模型只 bump SyncTopicModels，该回调必须同时重建策略快照，
-// 否则「全部模型」的精确名清单停在旧值，新模型一直判无权。
-func TestModelCatalogSyncRebuildsPolicySnapshot(t *testing.T) {
+// 「全部模型」的范围在编译期定死，两个会改动它的 topic 回调都必须重建策略快照：
+// 模型目录（新增 / 改名 / 软删）与渠道（abilities 的供给面）。
+func TestCatalogSyncTopicsRebuildPolicySnapshot(t *testing.T) {
 	source, err := os.ReadFile(filepath.Join("..", "main.go"))
 	require.NoError(t, err)
 	src := string(source)
-	start := strings.Index(src, "RegisterSyncTopic(model.SyncTopicModels")
-	require.GreaterOrEqual(t, start, 0, "models topic 必须注册回调")
-	block := src[start:]
-	if next := strings.Index(block[1:], "RegisterSyncTopic("); next >= 0 {
-		block = block[:next+1]
+	for _, topic := range []string{"SyncTopicModels", "SyncTopicChannels"} {
+		start := strings.Index(src, "RegisterSyncTopic(model."+topic)
+		require.GreaterOrEqual(t, start, 0, "%s topic 必须注册回调", topic)
+		block := src[start:]
+		if next := strings.Index(block[1:], "RegisterSyncTopic("); next >= 0 {
+			block = block[:next+1]
+		}
+		assert.Contains(t, block, "InitModelPolicyCache()",
+			"%s 变更后必须重建策略快照，否则范围停在旧值", topic)
 	}
-	assert.Contains(t, block, "InitModelPolicyCache()",
-		"模型目录变更后必须重建策略快照，否则新上架模型对非管理员一直 403")
 }
 
 // seedDefault 写一条默认策略。f == nil 表示「全部模型」。
@@ -709,4 +711,38 @@ func modeOf(models []string) string {
 		return "all"
 	}
 	return "some"
+}
+
+// 回归（审查 R1）：默认「全部模型」的范围必须覆盖「渠道在供但未建档」的模型。
+//
+// 升级前这类模型能正常调用（策略不存在）；升级后若范围只认 models 表，
+// 它们会对所有 role < 1000 的成员返回 403 —— 大面积回归。
+func TestDefaultAllCoversAbilityOnlyModel(t *testing.T) {
+	setupModelPolicyTestDB(t)
+	// 只建 ability（渠道在供），不建 models 行（未建档）
+	require.NoError(t, DB.Create(&Ability{
+		Group: "default", Model: "upstream-only", ChannelId: 1, Enabled: true,
+	}).Error)
+	seedDefault(t, &defaultFixture{mode: "all", effect: PolicyEffectAllow})
+	require.NoError(t, InitModelPolicyCache())
+
+	assert.True(t, AllowsModelCached(1, 0, common.RoleCommonUser, "upstream-only"),
+		"默认允许+全部时，渠道在供但未建档的模型应放行")
+
+	assert.Equal(t, []string{"upstream-only"},
+		FilterModelsCached(1, 0, common.RoleCommonUser, []string{"upstream-only"}),
+		"列表出口也应保留它")
+}
+
+// 未启用的 ability 不算在供，不应被默认范围覆盖。
+func TestDefaultAllIgnoresDisabledAbility(t *testing.T) {
+	setupModelPolicyTestDB(t)
+	require.NoError(t, DB.Create(&Ability{
+		Group: "default", Model: "retired-upstream", ChannelId: 1, Enabled: false,
+	}).Error)
+	seedDefault(t, &defaultFixture{mode: "all", effect: PolicyEffectAllow})
+	require.NoError(t, InitModelPolicyCache())
+
+	assert.False(t, AllowsModelCached(1, 0, common.RoleCommonUser, "retired-upstream"),
+		"渠道已停用的模型不该被默认范围覆盖")
 }

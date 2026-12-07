@@ -282,21 +282,18 @@ func ModelPolicyOptions(c *gin.Context) {
 // savePolicyFromBody 把请求体转成 model 层入参、校验适用对象并写库。
 // 出错时已写响应，返回 err 让调用方直接 return。
 func savePolicyFromBody(c *gin.Context, body policyRequestBody, id int) (int, error) {
-	enabled := true
-	if body.Enabled != nil {
-		enabled = *body.Enabled
-	}
 	input := model.ModelPolicyInput{
 		Id:          id,
 		Name:        body.Name,
 		Description: body.Description,
 		Effect:      body.Effect,
-		Enabled:     enabled,
-		TargetAll:   body.TargetAll,
-		AllModels:   body.AllModels,
-		ModelIds:    body.ModelIds,
-		UserIds:     body.UserIds,
-		DeptIds:     body.DeptIds,
+		// 透传 nil：新建时 model 层按 true，更新时保留库中现值。
+		Enabled:   body.Enabled,
+		TargetAll: body.TargetAll,
+		AllModels: body.AllModels,
+		ModelIds:  body.ModelIds,
+		UserIds:   body.UserIds,
+		DeptIds:   body.DeptIds,
 	}
 	// 字段校验在 SaveModelPolicy 里（事务前先校验），不在这里再跑一遍。
 	if err := model.ValidatePolicySubjects(input.UserIds, input.DeptIds); err != nil {
