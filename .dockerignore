@@ -1,5 +1,8 @@
 .github
-.git
+# [FORK] 构建期从 .git/HEAD 生成版本号，保留元数据，排除大体积对象
+.git/objects
+.git/logs
+.git/index
 *.md
 .vscode
 .gitignore

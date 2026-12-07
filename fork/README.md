@@ -1248,6 +1248,18 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 一个请求能完成复用轮换，CAS 冲突方回退新建，不会互相顶掉 refresh 凭证。存量无 `device_id` 的
 会话无法归并，等 30 天自然过期，不做迁移。
 
+### 二十二、镜像版本号构建期自动生成
+
+**问题**：`/api/status` 的 `version` 只在构建参数 `VERSION` 有值时才有内容，交付流水线不注入时为空，无法核对部署的是哪个提交。
+
+**做法**：`Dockerfile` 编译前按 `--build-arg VERSION` > `VERSION` 文件 > `.git/HEAD`（分支 ref、`packed-refs`、detached 三种形态）取值，
+生成「日期-短 sha」（UTC 日期，如 `20261207-49091fa`），经 `-ldflags -X` 写入 `common.Version`；
+`.dockerignore` 保留 `.git/HEAD`、`refs`、`packed-refs`，只排除 `objects` / `logs` / `index`。
+源码包没有 `.git` 时照常构建，版本为空（与上游一致）。
+
+**验证**（2026-12-07）：本机构建镜像后二进制内为 `20261207-49091fa`，与 `git rev-parse --short=7 HEAD` 一致；
+分支 ref / detached / packed-refs 三种形态分别验证。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
@@ -1372,7 +1384,8 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十七」） | 中，逐请求选路热路径 |
 | `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十七」） | 低 |
 | `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十七」） | 低 |
-| `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十八」） | 低，仅基础镜像层 |
+| `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十八」）；编译前从 git 生成版本号写入 `common.Version`（`# [FORK]` 1 处，见「二十二」） | 低，仅构建期 |
+| `.dockerignore` | 放行 `.git/HEAD` / `refs` / `packed-refs`，仍排除 `objects` / `logs` / `index`，供构建期生成版本号（见「二十二」） | 低，仅构建上下文 |
 | `common/constants.go` | 新增 `DefaultAccessTokenTTLMinutes` 常量与 `AccessTokenTTLMinutes` 变量（2 处 `[FORK]`，见「十九」；另有角色四档等定制见「十六」） | 低 |
 | `common/init.go` | `initUserSessionSettings()` 增加 `ACCESS_TOKEN_TTL_MINUTES` 读取与 7 天上限保护（2 处 `[FORK]`，见「十九」） | 低 |
 | `service/auth_token.go` | 删除硬编码 `AccessTokenTTL` 常量，`IssueAccessToken` 签发有效期改用 `common.AccessTokenTTLMinutes`（1 处 `[FORK]`，见「十九」） | 低，仅签发路径 |
