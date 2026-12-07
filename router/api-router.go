@@ -441,6 +441,23 @@ func SetApiRouter(router *gin.Engine) {
 			modelsRoute.DELETE("/:id", controller.DeleteModelMeta)
 		}
 
+		// [FORK] 模型策略：白名单 / 黑名单。上游 AdminAuth(>=10)，产品只对 >=100 开放，
+		// 由 BFF 代理层的受限前缀在 >=100 收口。
+		modelPolicyRoute := apiRouter.Group("/model-policies")
+		modelPolicyRoute.Use(middleware.AdminAuth())
+		{
+			modelPolicyRoute.GET("/", controller.ListModelPolicies)
+			// model-options 必须注册在 :id 之前，否则会被 :id 吃掉。
+			modelPolicyRoute.GET("/model-options", controller.ModelPolicyOptions)
+			modelPolicyRoute.GET("/default", controller.GetDefaultModelPolicy)
+			modelPolicyRoute.PUT("/default", controller.UpdateDefaultModelPolicy)
+			modelPolicyRoute.GET("/:id", controller.GetModelPolicy)
+			modelPolicyRoute.POST("/", controller.CreateModelPolicy)
+			modelPolicyRoute.PUT("/", controller.UpdateModelPolicy)
+			modelPolicyRoute.PUT("/:id/enabled", controller.SetModelPolicyEnabled)
+			modelPolicyRoute.DELETE("/:id", controller.DeleteModelPolicy)
+		}
+
 		// Deployments (model deployment management)
 		deploymentsRoute := apiRouter.Group("/deployments")
 		deploymentsRoute.Use(middleware.AdminAuth())
