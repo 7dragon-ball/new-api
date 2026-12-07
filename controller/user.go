@@ -668,10 +668,14 @@ func GetUserModels(c *gin.Context) {
 			groupsToQuery = []string{group}
 		}
 	}
+	models := service.GetGroupsEnabledModels(groupsToQuery)
+	// [FORK] 模型策略：控制台/Playground 的模型候选与 /v1/models 同口径，
+	// 否则会出现「下拉里有、一调就 403」。按目标用户判，不按请求者判。
+	models = model.FilterModelsCached(user.Id, user.DepartmentId, user.Role, models)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
+		"data":    models,
 	})
 }
 

@@ -122,6 +122,12 @@ func main() {
 		common.SysError(common.LogText("InitModelListingCache failed: %s", err.Error()))
 		service.SyncTopicLoadFailed(model.SyncTopicModels, err)
 	}
+	// [FORK] 预热模型策略快照，首个推理请求不必付一次数据库读。
+	// 失败时标记 topic 未加载，由首个 node-sync tick 重试。
+	if err := model.InitModelPolicyCache(); err != nil {
+		common.SysError(common.LogText("InitModelPolicyCache failed: %s", err.Error()))
+		service.SyncTopicLoadFailed(model.SyncTopicModelPolicies, err)
+	}
 
 	// The first plugin sync finishes before the server accepts requests, so no
 	// request runs without the uploaded plugins.
@@ -130,23 +136,39 @@ func main() {
 	// Every node reloads a topic within seconds of a write to it on any node.
 	// The periodic reloads below stay for writes that do not bump a topic.
 	service.RegisterSyncTopic(model.SyncTopicOptions, func(context.Context) error { return model.LoadOptionsFromDatabase() })
-	if common.MemoryCacheEnabled || common.IsMasterNode {
-		service.RegisterSyncTopic(model.SyncTopicChannels, func(ctx context.Context) error {
+	// RegisterSyncTopic 每个 topic 只保留一个回调，策略重建因此并进渠道回调；
+	// 另注册一个会覆盖掉渠道缓存重建和插件扫描。
+	service.RegisterSyncTopic(model.SyncTopicChannels, func(ctx context.Context) error {
+		if common.MemoryCacheEnabled || common.IsMasterNode {
 			if common.MemoryCacheEnabled {
 				model.InitChannelCache()
 			}
-			return service.ScanScheduledPlugins(ctx)
-		})
-	}
+			if err := service.ScanScheduledPlugins(ctx); err != nil {
+				return err
+			}
+		}
+		// [FORK] 新增 / 改动 / 停用渠道改的是 abilities，而「全部模型」的范围是
+		// abilities 在供 ∪ models 精确行；不重建则新渠道的模型对非管理员一直 403。
+		return model.InitModelPolicyCache()
+	})
 	service.RegisterSyncTopic(model.SyncTopicAuthz, func(context.Context) error { return authz.ReloadPolicy() })
 	service.RegisterSyncTopic(model.SyncTopicPlugins, controller.SyncTaskPluginsOnceContext)
 	service.RegisterSyncTopic(model.SyncTopicOAuthProviders, func(context.Context) error { return oauth.LoadCustomProviders() })
+	// [FORK] 策略变更后重建本节点快照。
+	service.RegisterSyncTopic(model.SyncTopicModelPolicies, func(context.Context) error {
+		return model.InitModelPolicyCache()
+	})
 	service.RegisterSyncTopic(model.SyncTopicModels, func(context.Context) error {
 		model.RefreshPricing()
 		// [FORK] 重建目录快照，让上架/下架变更在一个节点同步周期内于各节点生效。
 		// Rebuild the listing snapshot so an unlist/list change takes effect on
 		// every node within a node-sync tick.
-		return model.InitModelListingCache()
+		if err := model.InitModelListingCache(); err != nil {
+			return err
+		}
+		// [FORK] 目录变了（新增 / 改名 / 软删）必须重建策略快照：「全部模型」的
+		// 精确名清单在编译期定型，不重建则新模型一直判为无权。
+		return model.InitModelPolicyCache()
 	})
 	if !common.RedisEnabled {
 		// With Redis every node shares the plan cache.

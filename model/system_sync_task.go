@@ -19,6 +19,7 @@ const (
 	SyncTopicPlugins           = "plugins"
 	SyncTopicOAuthProviders    = "oauth_providers"
 	SyncTopicModels            = "models"
+	SyncTopicModelPolicies     = "model_policies" // [FORK] 策略变更后重建本节点快照
 	SyncTopicSubscriptionPlans = "subscription_plans"
 )
 

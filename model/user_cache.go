@@ -11,7 +11,9 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const userCacheSchemaVersion = 3
+// [FORK] 3 → 4：UserBase 多了 DepartmentId，旧缓存反序列化后该字段恒为 0，
+// 部门策略会静默失效；升版本号让旧缓存一次性失效、自动重建。
+const userCacheSchemaVersion = 4
 
 type UserBase struct {
 	Id             int    `json:"id"`
@@ -27,10 +29,12 @@ type UserBase struct {
 	CacheExpiresAt int64  `json:"-"`
 	CacheMAC       string `json:"-"`
 	// [FORK] 身份快照随鉴权缓存下发，写日志/用量时不用回查库。
-	// 只放名字、不放 DepartmentId：PublishUserAuthCache 用 `*a == *b` 比较两次独立
-	// 读取的结果，指针字段会让「值相同」被判成不等，重试耗尽后误报「元数据仍在变」。
+	// 全部用值类型：PublishUserAuthCache 用 `*a == *b` 比较两次独立读取的结果，
+	// 指针字段会让「值相同」被判成不等，重试耗尽后误报「元数据仍在变」。
 	DisplayName    string `json:"display_name"`
 	DepartmentName string `json:"department_name"`
+	// [FORK] 部门 id 供模型策略判定，随鉴权缓存下发，判定时不回查库。
+	DepartmentId int `json:"department_id"`
 }
 
 func (user UserBase) cacheMAC() (string, error) {
@@ -51,6 +55,9 @@ func (user *UserBase) WriteContext(c *gin.Context) {
 	common.SetContextKey(c, constant.ContextKeyUserName, user.Username)
 	common.SetContextKey(c, constant.ContextKeyUserDisplayName, user.DisplayName)
 	common.SetContextKey(c, constant.ContextKeyUserDepartmentName, user.DepartmentName)
+	// [FORK] 模型策略判定只读上下文：部门 id 与角色，避免每次判定回查库。
+	common.SetContextKey(c, constant.ContextKeyUserDepartmentId, user.DepartmentId)
+	common.SetContextKey(c, constant.ContextKeyUserRole, user.Role)
 	common.SetContextKey(c, constant.ContextKeyUserSetting, user.GetSetting())
 }
 

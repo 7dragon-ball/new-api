@@ -68,6 +68,9 @@ const (
 	// [FORK] 写日志/用量时直接读这两个键做身份快照，不回查 users 或 department 表。
 	ContextKeyUserDisplayName    ContextKey = "user_display_name"
 	ContextKeyUserDepartmentName ContextKey = "user_department_name"
+	// [FORK] 模型策略判定用：部门 id 与角色，随鉴权缓存写入上下文。
+	ContextKeyUserDepartmentId ContextKey = "user_department_id"
+	ContextKeyUserRole         ContextKey = "user_role"
 
 	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
 

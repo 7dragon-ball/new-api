@@ -311,6 +311,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			return apiErr
 		}
 	}
+	if apiErr = checkResponsesWSModelPolicy(c, modelName); apiErr != nil {
+		return apiErr
+	}
 	if apiErr = checkResponsesWSModelAccess(c, modelName); apiErr != nil {
 		return apiErr
 	}
@@ -1068,6 +1071,26 @@ func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPI
 		StreamID: streamID,
 		Error:    &openaiErr,
 	})
+}
+
+// checkResponsesWSModelPolicy applies the model policy to this WebSocket
+// request. The route registered for GET /v1/responses never runs
+// middleware.Distribute, so the inference exit has to repeat the decision here;
+// without it a token reaches any model over a WebSocket connection regardless of
+// a deny policy, a narrowed default scope, or the user's department. The check
+// runs per response.create, so a policy change applies to the next event of an
+// already open connection.
+func checkResponsesWSModelPolicy(c *gin.Context, modelName string) *types.NewAPIError {
+	if appmodel.AllowsModelCached(
+		c.GetInt("id"),
+		common.GetContextKeyInt(c, appconstant.ContextKeyUserDepartmentId),
+		common.GetContextKeyInt(c, appconstant.ContextKeyUserRole),
+		modelName,
+	) {
+		return nil
+	}
+	message := i18n.T(c, i18n.MsgDistributorModelPolicyForbidden, map[string]any{"Model": modelName})
+	return types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 }
 
 // checkResponsesWSModelAccess applies the token model limit with the same name

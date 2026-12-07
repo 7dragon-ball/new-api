@@ -300,6 +300,17 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PUT /api/models/":       accessTokenScopeRule("model:write"),
 	"DELETE /api/models/:id": accessTokenScopeRule("model:write"),
 
+	// [FORK] router/api-router.go: /api/model-policies（模型策略）
+	"GET /api/model-policies/":              accessTokenScopeRule("model:read"),
+	"GET /api/model-policies/model-options": accessTokenScopeRule("model:read"),
+	"GET /api/model-policies/default":       accessTokenScopeRule("model:read"),
+	"PUT /api/model-policies/default":       accessTokenScopeRule("model:write"),
+	"GET /api/model-policies/:id":           accessTokenScopeRule("model:read"),
+	"POST /api/model-policies/":             accessTokenScopeRule("model:write"),
+	"PUT /api/model-policies/":              accessTokenScopeRule("model:write"),
+	"PUT /api/model-policies/:id/enabled":   accessTokenScopeRule("model:write"),
+	"DELETE /api/model-policies/:id":        accessTokenScopeRule("model:write"),
+
 	// router/api-router.go: /api/deployments
 	"GET /api/deployments/settings":                     accessTokenScopeRule("deployment:read"),
 	"POST /api/deployments/settings/test-connection":    accessTokenScopeRule("deployment:write"),

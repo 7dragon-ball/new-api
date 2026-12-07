@@ -148,6 +148,57 @@ func TestCheckResponsesWSModelAccessMatchesHTTPTokenLimits(t *testing.T) {
 	}
 }
 
+// The WebSocket route never runs middleware.Distribute, so the policy decision
+// has to happen inside runCall, before a channel is chosen. This pins the wiring
+// (not just the gate function): without the call a token reaches a denied model
+// over a WebSocket connection.
+func TestResponsesWSRunCallRejectsPolicyDeniedModel(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(
+		&model.Model{}, &model.ModelPolicy{}, &model.ModelPolicyModel{}, &model.ModelPolicyTarget{},
+		// 「全部模型」的范围是 abilities 在供 ∪ models 精确行，判定要读 abilities。
+		&model.Ability{},
+	))
+	// 快照是包级全局：不清掉会漏到同包其它用例。
+	t.Cleanup(model.ResetModelPolicyCacheForTest)
+
+	denied := model.Model{ModelName: "ws-denied-model", Status: 1}
+	opened := model.Model{ModelName: "ws-open-model", Status: 1}
+	require.NoError(t, database.Create(&denied).Error)
+	require.NoError(t, database.Create(&opened).Error)
+	// 默认策略 = 全部模型 + 允许，基线放行；禁止策略单独命中一个模型。
+	require.NoError(t, database.Create(&model.ModelPolicy{
+		Name: "默认策略", Effect: model.PolicyEffectAllow, Enabled: true,
+		TargetAll: true, AllModels: true, IsDefault: true,
+	}).Error)
+	policy := model.ModelPolicy{Name: "ws-deny", Effect: model.PolicyEffectDeny, Enabled: true, TargetAll: true}
+	require.NoError(t, database.Create(&policy).Error)
+	require.NoError(t, database.Create(&model.ModelPolicyModel{PolicyId: policy.Id, ModelId: denied.Id}).Error)
+	require.NoError(t, model.InitModelPolicyCache())
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", 77)
+	common.SetContextKey(c, constant.ContextKeyUserRole, common.RoleCommonUser)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &responsesWSSession{ctx: ctx, cancel: cancel}
+	create, _, err := normalizeResponsesWSTestMessage([]byte(`{"type":"response.create","model":"ws-denied-model","input":"hi"}`))
+	require.NoError(t, err)
+
+	apiErr := s.runCall(c, &responsesWSCallState{}, create)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	assert.Equal(t, types.ErrorCodeAccessDenied, apiErr.GetErrorCode())
+	assert.False(t, service.ShouldRetryRelayError(c, apiErr, 2))
+	assert.Nil(t, s.getTarget(), "被拒绝的请求不得建立上游连接")
+
+	assert.Nil(t, checkResponsesWSModelPolicy(c, "ws-open-model"), "默认策略范围内的模型仍要放行")
+}
+
 func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)

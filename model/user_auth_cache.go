@@ -92,7 +92,8 @@ redis.call('HSET', KEYS[1],
   'Setting', ARGV[8], 'AuthVersion', ARGV[1], 'CacheSchema', ARGV[9],
   'CacheExpiresAt', ARGV[13], 'CacheMAC', ARGV[14],
   -- [FORK] 身份快照：日志写热路径直接读这两个字段，不再回查 users/department。
-  'DisplayName', ARGV[15], 'DepartmentName', ARGV[16])
+  -- [FORK] DepartmentId 供模型策略判定（ARGV[17]，与下面 Eval 的参数顺序对应）。
+  'DisplayName', ARGV[15], 'DepartmentName', ARGV[16], 'DepartmentId', ARGV[17])
 if ARGV[10] == '1' and not string.match(redis.call('HGET', KEYS[1], 'Quota') or '', '^-?%d+$') then
   redis.call('HSET', KEYS[1], 'Quota', ARGV[11])
 end
@@ -102,7 +103,7 @@ return 1`
 		[]string{getUserCacheKey(user.Id), getUserAuthFenceKey(user.Id), getUserAuthVersionKey(user.Id)},
 		user.AuthVersion, user.Id, user.Group, user.Email, user.Status, user.Role,
 		user.Username, user.Setting, user.CacheSchema, includeQuotaArg, user.Quota, ttl,
-		user.CacheExpiresAt, mac, user.DisplayName, user.DepartmentName,
+		user.CacheExpiresAt, mac, user.DisplayName, user.DepartmentName, user.DepartmentId, // [FORK] DepartmentId = lua 的 ARGV[17]
 	).Int()
 	if err != nil {
 		return err

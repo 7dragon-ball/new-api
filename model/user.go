@@ -136,11 +136,15 @@ func (user *User) ToBaseUser() *UserBase {
 		Username:    user.Username,
 		DisplayName: user.DisplayName,
 		// 部门名不在这里取（User 只有 id），由 baseUserWithDepartment 补。
-		// 也刻意不复制 DepartmentId：UserBase 靠结构体相等判断缓存一致性，指针字段会永远判不等。
+		// [FORK] 部门 id 必须在这里落：无 Redis 部署直接返回 ToBaseUser()，模型策略的部门
+		// 判定全靠它，漏了就是部门策略静默失效。值类型，不影响缓存一致性比较。
 		Setting:     user.Setting,
 		Email:       user.Email,
 		AuthVersion: user.AuthVersion,
 		CacheSchema: userCacheSchemaVersion,
+	}
+	if user.DepartmentId != nil {
+		cache.DepartmentId = *user.DepartmentId
 	}
 	return cache
 }

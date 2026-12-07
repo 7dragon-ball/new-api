@@ -4,6 +4,7 @@ import (
 	"maps"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -37,18 +38,17 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 func GetPricing(c *gin.Context) {
 	pricing := model.GetPricing()
-	userId, exists := c.Get("id")
+	// [FORK] 用 c.GetInt 取 id：原先是 c.Get + 类型断言，下面策略过滤还要再用一次。
+	userId := c.GetInt("id")
 	usableGroup := map[string]string{}
 	groupRatio := map[string]float64{}
 	maps.Copy(groupRatio, ratio_setting.GetGroupRatioCopy())
 	var group string
-	if exists {
-		user, err := model.GetUserCache(userId.(int))
-		if err == nil {
+	if userId != 0 {
+		if user, err := model.GetUserCache(userId); err == nil {
 			group = user.Group
 			for g := range groupRatio {
-				ratio, ok := ratio_setting.GetGroupGroupRatio(group, g)
-				if ok {
+				if ratio, ok := ratio_setting.GetGroupGroupRatio(group, g); ok {
 					groupRatio[g] = ratio
 				}
 			}
@@ -57,6 +57,17 @@ func GetPricing(c *gin.Context) {
 
 	usableGroup = service.GetUserUsableGroups(group)
 	pricing = filterPricingByUsableGroups(pricing, usableGroup)
+	// [FORK] 模型策略：广场是 pricing 的唯一数据源，在这里过滤即对广场生效。
+	// 只过滤 data 数组，vendors / group_ratio 是分组维度信息。
+	userIdDepartment := common.GetContextKeyInt(c, constant.ContextKeyUserDepartmentId)
+	userIdRole := common.GetContextKeyInt(c, constant.ContextKeyUserRole)
+	allowed := make([]model.Pricing, 0, len(pricing))
+	for _, item := range pricing {
+		if model.AllowsModelCached(userId, userIdDepartment, userIdRole, item.ModelName) {
+			allowed = append(allowed, item)
+		}
+	}
+	pricing = allowed
 	// check groupRatio contains usableGroup
 	for group := range ratio_setting.GetGroupRatioCopy() {
 		if _, ok := usableGroup[group]; !ok {

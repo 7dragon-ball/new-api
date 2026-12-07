@@ -57,6 +57,18 @@ func Distribute() func(c *gin.Context) {
 		if modelRequest.Model != "" {
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, modelRequest.Model)
 		}
+		// [FORK] 模型策略：在选路（含钉渠道）之前拦截，覆盖所有挂 Distribute 的推理端点。
+		// 必须在 pinned 分支之外，否则会被 `sk-key-<channelId>` 语法绕过（只要求 role >= 10）。
+		if modelRequest.Model != "" && !model.AllowsModelCached(
+			c.GetInt("id"),
+			common.GetContextKeyInt(c, constant.ContextKeyUserDepartmentId),
+			common.GetContextKeyInt(c, constant.ContextKeyUserRole),
+			modelRequest.Model,
+		) {
+			abortWithI18nMessage(c, http.StatusForbidden, i18n.MsgDistributorModelPolicyForbidden,
+				map[string]any{"Model": modelRequest.Model}, types.ErrorCodeAccessDenied)
+			return
+		}
 		_, pinned, _ := constraints.ResolvedPin()
 		if !pinned {
 			// Select a channel for the user
