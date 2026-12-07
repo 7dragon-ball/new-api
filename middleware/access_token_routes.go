@@ -300,7 +300,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PUT /api/models/":       accessTokenScopeRule("model:write"),
 	"DELETE /api/models/:id": accessTokenScopeRule("model:write"),
 
-	// router/api-router.go: /api/model-policies（模型策略）
+	// [FORK] router/api-router.go: /api/model-policies（模型策略）
 	"GET /api/model-policies/":              accessTokenScopeRule("model:read"),
 	"GET /api/model-policies/model-options": accessTokenScopeRule("model:read"),
 	"GET /api/model-policies/default":       accessTokenScopeRule("model:read"),

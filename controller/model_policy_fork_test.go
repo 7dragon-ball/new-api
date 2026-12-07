@@ -364,6 +364,28 @@ func TestDisableDefaultPolicyRejected(t *testing.T) {
 	assert.Equal(t, false, decoded["success"], "默认策略不可停用")
 }
 
+// 通用 PUT 必须拒掉默认策略：它的 target_all / enabled / name 不参与判定，
+// 写进去会出现「列表显示已停用、实际仍然生效」的无声不一致。
+func TestUpdateDefaultPolicyRejected(t *testing.T) {
+	setupModelPolicyControllerTest(t)
+	id := seedDefaultPolicyRow(t)
+	modelID := seedModelRow(t, "default-put-model")
+
+	body, err := json.Marshal(map[string]any{
+		"id": id, "name": "改名后的默认策略", "effect": model.PolicyEffectAllow, "enabled": false,
+		"target_all": false, "model_ids": []int{modelID}, "user_ids": []int{1}, "dept_ids": []int{},
+	})
+	require.NoError(t, err)
+	_, decoded := policyRequest(t, http.MethodPut, "/api/model-policies/", string(body), nil, UpdateModelPolicy)
+	assert.Equal(t, false, decoded["success"])
+
+	stored, err := model.GetDefaultModelPolicy()
+	require.NoError(t, err)
+	assert.Equal(t, "默认策略", stored.Name, "默认策略的名字不能被通用 PUT 改掉")
+	assert.True(t, stored.Enabled)
+	assert.True(t, stored.TargetAll, "target_all 恒为 true")
+}
+
 func TestListIncludesDefaultPolicyFirst(t *testing.T) {
 	setupModelPolicyControllerTest(t)
 	modelID := seedModelRow(t, "list-order-model")
@@ -519,8 +541,7 @@ func TestPolicyTakesEffectWithoutRestart(t *testing.T) {
 
 	// 建完立即重建快照（网关由 bumpSyncTopic 触发，测试里显式调）
 	require.NoError(t, model.InitModelPolicyCache())
-	allowed, err := model.AllowsModelCached(1, 0, common.RoleCommonUser, "live-model")
-	require.NoError(t, err)
+	allowed := model.AllowsModelCached(1, 0, common.RoleCommonUser, "live-model")
 	assert.False(t, allowed, "新建的禁止策略应立即生效")
 
 	// 停用后立即恢复
@@ -531,8 +552,7 @@ func TestPolicyTakesEffectWithoutRestart(t *testing.T) {
 	require.Equal(t, true, toggled["success"])
 
 	require.NoError(t, model.InitModelPolicyCache())
-	allowed, err = model.AllowsModelCached(1, 0, common.RoleCommonUser, "live-model")
-	require.NoError(t, err)
+	allowed = model.AllowsModelCached(1, 0, common.RoleCommonUser, "live-model")
 	assert.True(t, allowed, "停用后应立即恢复可用")
 }
 
@@ -570,4 +590,59 @@ func TestDefaultPolicyReportsAllMemberCount(t *testing.T) {
 	data, _ := read["data"].(map[string]any)
 	assert.Equal(t, true, data["target_all"])
 	assert.Equal(t, float64(3), data["target_member_count"], "全部成员数应排除系统管理员")
+}
+
+// 系统管理员的 target 是历史脏数据：判定层（compileCustomPolicies）不认，
+// 展示层也不能把它算进适用对象与受影响人数。
+func TestListModelPoliciesHidesSystemAdminTarget(t *testing.T) {
+	setupModelPolicyControllerTest(t)
+	modelID := seedModelRow(t, "sysadmin-target-model")
+	require.NoError(t, model.DB.Exec("DELETE FROM users").Error)
+	require.NoError(t, model.DB.Create(&model.User{Id: 401, Username: "sysuser", Password: "password",
+		Role: common.RoleSystemUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "sys4"}).Error)
+
+	require.NoError(t, model.DB.Create(&model.ModelPolicy{
+		Name: "带管理员的历史策略", Effect: model.PolicyEffectDeny, Enabled: true, TargetAll: false,
+	}).Error)
+	var policy model.ModelPolicy
+	require.NoError(t, model.DB.Where("name = ?", "带管理员的历史策略").First(&policy).Error)
+	require.NoError(t, model.DB.Create(&model.ModelPolicyModel{PolicyId: policy.Id, ModelId: modelID}).Error)
+	require.NoError(t, model.DB.Create(&model.ModelPolicyTarget{
+		PolicyId: policy.Id, SubjectType: model.PolicySubjectUser, SubjectId: 401,
+	}).Error)
+
+	_, listed := policyRequest(t, http.MethodGet, "/api/model-policies/?p=1&page_size=10", "", nil, ListModelPolicies)
+	require.Equal(t, true, listed["success"], "message=%v", listed["message"])
+	data, _ := listed["data"].(map[string]any)
+	items, _ := data["items"].([]any)
+	require.Len(t, items, 1)
+	item, _ := items[0].(map[string]any)
+	assert.Equal(t, float64(0), item["target_user_count"], "系统管理员不是策略适用对象")
+	assert.Equal(t, float64(0), item["target_member_count"])
+}
+
+// 默认策略永远第一；其余按最新在前（新建的排最上面）。
+func TestListModelPoliciesNewestFirst(t *testing.T) {
+	setupModelPolicyControllerTest(t)
+	seedDefaultPolicyRow(t)
+	modelID := seedModelRow(t, "order-model")
+
+	var ids []float64
+	for _, name := range []string{"最早建的", "中间建的", "最新建的"} {
+		_, created := policyRequest(t, http.MethodPost, "/api/model-policies/", validPolicyBody(t, name, modelID), nil, CreateModelPolicy)
+		require.Equal(t, true, created["success"], "message=%v", created["message"])
+		ids = append(ids, created["data"].(map[string]any)["id"].(float64))
+	}
+
+	_, listed := policyRequest(t, http.MethodGet, "/api/model-policies/?p=1&page_size=10", "", nil, ListModelPolicies)
+	page, _ := listed["data"].(map[string]any)
+	items, _ := page["items"].([]any)
+	require.Len(t, items, 4)
+
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		names = append(names, it.(map[string]any)["name"].(string))
+	}
+	assert.Equal(t, []string{"默认策略", "最新建的", "中间建的", "最早建的"}, names,
+		"默认策略固定第一，其余最新在前")
 }

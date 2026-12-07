@@ -11,6 +11,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// [FORK] 3 → 4：UserBase 多了 DepartmentId，旧缓存反序列化后该字段恒为 0，
+// 部门策略会静默失效；升版本号让旧缓存一次性失效、自动重建。
 const userCacheSchemaVersion = 4
 
 type UserBase struct {
@@ -53,6 +55,7 @@ func (user *UserBase) WriteContext(c *gin.Context) {
 	common.SetContextKey(c, constant.ContextKeyUserName, user.Username)
 	common.SetContextKey(c, constant.ContextKeyUserDisplayName, user.DisplayName)
 	common.SetContextKey(c, constant.ContextKeyUserDepartmentName, user.DepartmentName)
+	// [FORK] 模型策略判定只读上下文：部门 id 与角色，避免每次判定回查库。
 	common.SetContextKey(c, constant.ContextKeyUserDepartmentId, user.DepartmentId)
 	common.SetContextKey(c, constant.ContextKeyUserRole, user.Role)
 	common.SetContextKey(c, constant.ContextKeyUserSetting, user.GetSetting())
@@ -101,8 +104,6 @@ func baseUserWithDepartment(user User) *UserBase {
 	if user.DepartmentId == nil {
 		return base
 	}
-	// 先落 id：判定按 id，不依赖部门字典是否还能查出名字。
-	base.DepartmentId = *user.DepartmentId
 	var name string
 	if err := DB.Model(&Department{}).Where("id = ?", *user.DepartmentId).
 		Select("name").Scan(&name).Error; err != nil {

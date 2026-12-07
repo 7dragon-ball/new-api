@@ -35,7 +35,8 @@ const (
 	MsgDistributorNoAvailableChannelTaskPlugin = "distributor.no_available_channel_task_plugin"
 	MsgDistributorInvalidParseModel            = "distributor.invalid_request_parse_model"
 	MsgDistributorModelNotListed               = "distributor.model_not_listed"
-	MsgDistributorModelPolicyForbidden         = "distributor.model_policy_forbidden"
+	// [FORK] 模型策略：模型被策略判为无权时的 403 文案。
+	MsgDistributorModelPolicyForbidden = "distributor.model_policy_forbidden"
 
 	MsgQuotaUserInsufficient             = "quota.user_insufficient"
 	MsgQuotaPreConsumeInsufficient       = "quota.pre_consume_insufficient"

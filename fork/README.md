@@ -55,9 +55,9 @@ model/goose_fork.go
 
 ### 数据库迁移（goose）
 
-**PostgreSQL 上需要 AutoMigrate 之外的 schema 变更统一走内嵌 goose 迁移**，当前第一份是
-`department` 表；其余表仍由 `migrateDB()` 的 AutoMigrate 建。两者在同一时点执行：
-`migrateDB()` 先跑 goose，再跑 AutoMigrate。
+**PostgreSQL 上需要 AutoMigrate 之外的 schema 变更统一走内嵌 goose 迁移**，当前有两份：
+`department` 表与模型策略三张表（`20261204120000_create_model_policies.sql`）；其余表仍由
+`migrateDB()` 的 AutoMigrate 建。两者在同一时点执行：`migrateDB()` 先跑 goose，再跑 AutoMigrate。
 
 ```
 migrations/embed.go                      # //go:embed + 暴露 migrations.Postgres
@@ -72,8 +72,8 @@ model/goose_fork.go                      # goose.NewProvider + Up()，消费上�
   直接复用 `DB.DB()` 那条连接池。本 fork 单镜像部署，外部迁移容器会让「表是否存在」
   取决于 compose 启动顺序，比 AutoMigrate 更脆弱。
 - **只写 PostgreSQL 一份 SQL。** 本 fork 只跑 PG（见「数据库」），所以不写 SQLite / MySQL
-  分支——多一份方言 SQL 就多一份要同步维护、却没人验证的东西。`department` 已从
-  `migrateDB()` 的 AutoMigrate 列表移除，非 PG 的库会缺这张表；本 fork 不承诺 PG 之外能启动。
+  分支——多一份方言 SQL 就多一份要同步维护、却没人验证的东西。`department` 与模型策略三张表
+  已从 `migrateDB()` 的 AutoMigrate 列表移除，非 PG 的库会缺这些表；本 fork 不承诺 PG 之外能启动。
   测试库是例外：各测试自己 AutoMigrate 建表，不走 goose。
 - **迁移文件名用 `YYYYMMDDHHMMSS_<动词>_<对象>.sql`**，与 `token-master2-dept/migrations/`
   一致，不用 goose 默认的 `00001_` 序号。序号的坑是两人同时加迁移会撞号，而时间戳天然有序。
@@ -1185,12 +1185,105 @@ grep -n 'writer\.body' middleware/audit.go                    # 只应出现在 
 对它返回 null、不打开「创建成功」弹窗（不崩，但用户看不到 key）。人工冒烟：在个人端创建一把密钥，
 响应 `data` 应有正整数 `id` 与 48 位 `key`、不含 `****`、不带 `sk-`。
 
+### 二十一、模型策略：按用户 / 部门控制模型的可见与可用（`feat/model-policy`）
+
+**上游行为**：没有「限制某个成员能用哪些模型」的配置。可用的近似手段只有分组倍率、令牌级模型
+限制、渠道分组——都是按「组」或「令牌」划，不能按人、不能按部门，也不能在不影响计费的前提下
+只做可见性收敛。
+
+**需求**：管理员配若干条策略，每条包含「效果（允许 / 禁止）+ 适用对象（全部成员 / 指定用户 /
+指定部门）+ 模型范围（全部模型 / 指定模型）」，并有一条兜底的默认策略。
+
+**语义**（判定只有 `modelPolicySnapshot.allows` 一份实现）：
+
+```
+可用 = 默认策略范围 ∪ 命中的允许策略 − 命中的禁止策略
+```
+
+- 同一模型被允许策略和禁止策略同时命中时**禁止优先**；都没命中才回落默认策略。
+- 默认策略是 `is_default = true` 的唯一一行（部分唯一索引 `uk_model_policy_default`），不可删、
+  不可停用，只能改效果与模型范围（`PUT /api/model-policies/default`）。
+- `role >= 1000`（系统管理员）短路放行，不进策略，也不计进「全部成员」。
+
+**四个出口共用一份判定**，避免「广场看得见、一调就 403」：
+
+| 出口 | 位置 |
+|---|---|
+| 推理请求 | `middleware/distributor.go`，在选路（含钉渠道）之前 |
+| `/api/pricing`（模型广场） | `controller/pricing.go` |
+| `/v1/models` | `controller/model.go` 的 `ListModels` |
+| `/api/user/models`（控制台 / Playground 下拉） | `controller/user.go` 的 `GetUserModels` |
+
+判定与快照在 `model/model_policy_fork.go`；策略变化经 `SyncTopicModelPolicies` 通知各节点重编快照。
+
+**三个取舍，都是有意为之**：
+
+1. **模型范围只认精确行**（`models.name_rule = 0` 且未软删）。**后果**：未建档的上游模型名不可用；
+   **只被规则行（前缀 / 后缀 / 包含）覆盖的模型名同样不可用**——`IsModelListed` 认为它已上架，
+   策略却判为无权，用户拿到的是 403「无权使用」而不是「未上架」。之所以接受：产品里没有配置
+   `name_rule` 的入口（只有上游的模型元数据同步会写规则行），需要供给这类模型时补一条精确行即可；
+   真要支持规则行展开，得在编译期把每个规则行展开成名字集合，代价是每次重建快照都要扫一遍
+   上游模型名，且「展开成什么」这件事本身没有唯一答案。行为由
+   `model/model_policy_fork_test.go` 的 `TestDefaultScopeBoundaries` 钉住。
+2. **默认策略只能经 `PUT /api/model-policies/default` 改**。通用 `PUT /api/model-policies/` 见到
+   `is_default` 的行直接报错：它的 `name` / `enabled` / `target_all` 都不参与判定（编译期只读
+   `effect` / `all_models` / 关联行），从通用路径写进去会出现「列表显示已停用、实际仍然生效」的
+   无声不一致。回归用例 `TestUpdateDefaultPolicyRejected`。
+3. **快照缺失时放行全部，缺默认策略行时禁止全部**。前者是启动期 DB 不可用（`startupSync` 由
+   `SyncTopicLoadFailed` 在首个 tick 重试，窗口很短），不把库故障当用户违规；后者是配置被删，
+   退化成全开放会让收紧配置静默失效。
+
+**部门判定依赖 `UserBase.DepartmentId`**：随鉴权缓存一起下发，判定时不回查库。
+`ToBaseUser()` 直接拷 `users.department_id`（值类型，不影响 `PublishUserAuthCache` 的
+`*a == *b` 一致性比较）；**Redis 关闭时也必须有值**——那条路径不进缓存、不查部门名，但 id
+就在 users 行上，漏了就是部门策略静默失效。`userCacheSchemaVersion` 因此从 3 升到 4，**升级后
+首次启动全量用户缓存失效一次**（自动重建，无需人工操作）。
+
+**存储**：三张表（`model_policies` / `model_policy_models` / `model_policy_targets`）+ 一条初始
+默认策略，走内嵌 goose 迁移 `migrations/postgres/20261204120000_create_model_policies.sql`，
+与 `department` 同一机制，**不进 AutoMigrate**、不建外键。因此 SQLite / MySQL 上 `/api/model-policies/*`
+会在运行期报「表不存在」——与部门接口同一取舍，见「数据库」一节。
+
+**授权边界**：8 条路由只挂 `middleware.AdminAuth()`（`role >= 10`），产品要求是 `role >= 100`，
+由 BFF 的受限前缀收口，与相邻的 `/api/models`、`/api/deployments` 同一做法。直连网关的
+`role = 10` 管理员可以自己放宽策略——与那两组接口是同一个威胁模型。访问令牌 scope 已登记在
+`middleware/access_token_routes.go`（读 `model:read`、写 `model:write`）。
+
+**改动**：`model/model_policy_fork.go`（判定、快照、写入、校验）、`model/user_cache.go` +
+`model/user.go`（`DepartmentId` 随缓存下发）、`controller/model_policy_fork.go`（管理接口）、
+`controller/model.go` / `controller/pricing.go` / `controller/user.go`（出口过滤）、
+`middleware/distributor.go`（推理拦截）、`middleware/access_token_routes.go`（scope）、
+`router/api-router.go`（路由）、`main.go`（启动加载与同步注册）、
+`migrations/postgres/20261204120000_create_model_policies.sql`、`i18n/`（403 文案）、
+`constant/context_key.go`（部门 id / 角色进上下文）。
+
+**验证**：
+
+```bash
+export PATH="/opt/homebrew/bin:$PATH"
+GOWORK=off go test ./model ./controller ./middleware -count=1
+GOWORK=off go test ./model -run 'Policy' -count=1 -v        # 判定矩阵、快照重建、迁移钉表
+GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
+```
+
+变异验证（临时改完即还原，工作树无残留）：
+
+- 删掉 `allows()` 里的 `if denied { return false }` → `TestPolicyPrecedenceMatrix` 的「允许+禁止 → 禁止优先」变红；
+- 把 distributor 的策略检查挪进 `if !pinned` → `TestDistributePolicyBlocksPinnedRequestForStaff` 变红；
+- 删掉 `SaveModelPolicy` 里的 `existing.IsDefault` 守卫 → `TestUpdateDefaultPolicyRejected` 变红；
+- 删掉 `GetUserModels` 的 `FilterModelsCached` → `TestGetUserModelsAppliesModelPolicy` 变红。
+
+**部署**：需要重新构建镜像并跑迁移。**升级即生效**：初始默认策略是「全部模型 + 允许」，与改动前
+行为等价；但如果部署里有只被规则行覆盖的模型（元数据同步写进来的前缀 / 后缀 / 包含行），那些模型
+升级后会被判为无权，需要为它们补精确行（见取舍 1）。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
 
-部门表的 goose 迁移**只写 PostgreSQL 一份**（见「数据库迁移（goose）」）。`department` 已从
-AutoMigrate 列表移除，因此用 SQLite / MySQL 跑生产启动会缺这张表——这是有意的，本 fork 不为
+部门表与模型策略三张表的 goose 迁移**只写 PostgreSQL 一份**（见「数据库迁移（goose）」）。
+`department`、`model_policies`、`model_policy_models`、`model_policy_targets` 都已从
+AutoMigrate 列表移除，因此用 SQLite / MySQL 跑生产启动会缺这些表——这是有意的，本 fork 不为
 PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrate 建表，从不调用 `migrateDB()`。
 
 需要留意的是：上游 new-api 本身支持 SQLite / MySQL ≥ 5.7.8 / PostgreSQL ≥ 9.6，仓库根的
@@ -1380,71 +1473,55 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 305 处、95 个文件（含本分支新增，见「十二」～「二十」；口径见文末 `grep`）：
+**Go**：当前共 324 处、100 个文件（含本分支新增，见「十二」～「二十一」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
-| `controller/user.go` | 24 |
-| `model/user.go` | 20 |
-| `model/channel_priority_cache_fork_test.go` | 13 |
+| `controller/user.go` | 25 |
+| `model/user.go` | 21 |
 | `model/role_migration_fork_test.go` | 15 |
+| `model/channel_priority_cache_fork_test.go` | 13 |
 | `service/security_verification.go` | 9 |
 | `model/channel_ability_fork.go` | 9 |
 | `relaykit/types/error.go` | 7 |
 | `model/channel_ability_fork_test.go` | 7 |
+| `router/api-router.go` | 6 |
 | `model/user_last_called_fork_test.go` | 6 |
 | `model/department_fork.go` | 6 |
 | `controller/department_fork.go` | 6 |
 | `service/channel_affinity.go` | 5 |
-| `router/api-router.go` | 5 |
+| `model/user_auth_cache.go` | 5 |
 | `model/usedata.go` | 5 |
-| `model/channel.go` | 5 |
 | `model/channel_priority_cache_fork.go` | 5 |
 | `model/channel_cache.go` | 5 |
+| `model/channel.go` | 5 |
+| `middleware/distributor.go` | 5 |
+| `main.go` | 5 |
 | `controller/channel-test.go` | 5 |
+| `model/user_cache.go` | 4 |
 | `model/role_migration_fork.go` | 4 |
 | `model/model_meta.go` | 4 |
 | `model/log.go` | 4 |
 | `model/channel_priority_fork.go` | 4 |
-| `middleware/distributor.go` | 4 |
 | `controller/model_meta.go` | 4 |
 | `controller/channel_ability_fork.go` | 4 |
+| `constant/context_key.go` | 4 |
 | `common/constants.go` | 4 |
 | `service/security_verification_fork.go` | 3 |
 | `service/relay_error.go` | 3 |
 | `service/channel_select.go` | 3 |
 | `service/channel_affinity_template_test.go` | 3 |
 | `router/channel-router.go` | 3 |
-| `model/user_auth_cache.go` | 3 |
 | `model/redemption.go` | 3 |
 | `model/ability.go` | 3 |
-| `main.go` | 3 |
+| `middleware/access_token_routes.go` | 3 |
 | `controller/user_multi_root_fork_test.go` | 3 |
 | `controller/user_management_fork.go` | 3 |
-| `constant/context_key.go` | 3 |
-| `service/channel.go` | 2 |
-| `service/channel_key_fingerprint_fork.go` | 2 |
-| `service/channel_affinity_hash_fork.go` | 2 |
-| `service/channel_affinity_hash_fork_test.go` | 2 |
-| `model/department_fork_test.go` | 2 |
-| `model/channel_priority_fork_test.go` | 2 |
-| `middleware/utils.go` | 2 |
-| `middleware/auth.go` | 2 |
-| `middleware/access_token_routes.go` | 2 |
-| `controller/user_unified_update_fork_test.go` | 2 |
-| `controller/setup.go` | 2 |
-| `controller/setup_fork_test.go` | 2 |
-| `controller/relay.go` | 2 |
-| `controller/model_tag_fork_test.go` | 2 |
-| `controller/channel.go` | 2 |
-| `controller/channel_priority_fork.go` | 2 |
-| `controller/channel_priority_fork_test.go` | 2 |
-| `controller/channel_ability_fork_test.go` | 2 |
-| `controller/audit.go` | 2 |
-| `controller/token.go` | 2 |
 | `controller/token_test.go` | 3 |
-| `common/init.go` | 2 |
-| `common/random_password_fork.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model_tag_fork.go`、`controller/redemption_code_fork_test.go`、`controller/redemption.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`common/user_session_test.go`、`service/auth_token_test.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/user_batch_password_fork.go`、`model/user_cache.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `common/init.go`、`controller/audit.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`controller/user_unified_update_fork_test.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
+| `common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+
+
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .

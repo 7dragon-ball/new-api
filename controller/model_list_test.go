@@ -576,3 +576,47 @@ func TestListModelsFiltersByPolicy(t *testing.T) {
 	require.NotContains(t, ids, "policy-denied-model", "被策略禁止的模型不出现在 /v1/models")
 	require.Contains(t, ids, "policy-allowed-model")
 }
+
+// [FORK] 控制台 / Playground 的模型候选也走策略判定：否则会出现「下拉里有、一调就 403」。
+func TestGetUserModelsAppliesModelPolicy(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.ModelPolicy{}, &model.ModelPolicyModel{}, &model.ModelPolicyTarget{}))
+	t.Cleanup(model.ResetModelPolicyCacheForTest)
+
+	require.NoError(t, db.Create(&model.User{
+		Id:       1003,
+		Username: "policy-model-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "zz-policy-denied", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "zz-policy-open", ChannelId: 1, Enabled: true},
+	}).Error)
+	rows := []model.Model{
+		{ModelName: "zz-policy-denied", Status: 1},
+		{ModelName: "zz-policy-open", Status: 1},
+	}
+	require.NoError(t, db.Create(&rows).Error)
+	require.NoError(t, db.Create(&model.ModelPolicy{
+		Name: "默认策略", Effect: model.PolicyEffectAllow, Enabled: true,
+		TargetAll: true, AllModels: true, IsDefault: true,
+	}).Error)
+	require.NoError(t, db.Create(&model.ModelPolicy{
+		Name: "禁掉一个", Effect: model.PolicyEffectDeny, Enabled: true, TargetAll: true,
+	}).Error)
+	var deny model.ModelPolicy
+	require.NoError(t, db.Where("name = ?", "禁掉一个").First(&deny).Error)
+	require.NoError(t, db.Create(&model.ModelPolicyModel{PolicyId: deny.Id, ModelId: rows[0].Id}).Error)
+	require.NoError(t, model.InitModelPolicyCache())
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/user/models?group=default", nil)
+	c.Set("id", 1003)
+	GetUserModels(c)
+
+	assert.Equal(t, []string{"zz-policy-open"}, decodeUserModelsResponse(t, recorder),
+		"被禁止的模型不能出现在控制台的模型候选里")
+}

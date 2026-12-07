@@ -18,6 +18,8 @@ import (
 // 必须给同一个答案，否则会出现「列表看得见、一调就 403」。
 // 这里用同一份策略数据分别驱动广场与 /v1/models 的真实 handler，
 // 再断言它们与 AllowsModelCached 的结论一致。
+// 第四个出口 /api/user/models 的夹具不同（靠 abilities 出候选列表），
+// 由 model_list_test.go 的 TestGetUserModelsAppliesModelPolicy 单独钉。
 type threeExitsCase struct {
 	name string
 	// 策略布局
@@ -191,8 +193,7 @@ func TestPolicyThreeExitsAgree(t *testing.T) {
 
 			inPricing := visibleInPricing(t, c.userID, member, c.modelName)
 			inV1 := visibleInV1Models(t, c.userID, member, c.modelName)
-			allowed, err := model.AllowsModelCached(c.userID, 0, member, c.modelName)
-			require.NoError(t, err)
+			allowed := model.AllowsModelCached(c.userID, 0, member, c.modelName)
 
 			assert.Equal(t, c.want, inPricing, "广场结论")
 			assert.Equal(t, c.want, inV1, "/v1/models 结论")

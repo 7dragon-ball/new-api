@@ -147,6 +147,7 @@ func main() {
 	service.RegisterSyncTopic(model.SyncTopicAuthz, func(context.Context) error { return authz.ReloadPolicy() })
 	service.RegisterSyncTopic(model.SyncTopicPlugins, controller.SyncTaskPluginsOnceContext)
 	service.RegisterSyncTopic(model.SyncTopicOAuthProviders, func(context.Context) error { return oauth.LoadCustomProviders() })
+	// [FORK] 策略变更后重建本节点快照。
 	service.RegisterSyncTopic(model.SyncTopicModelPolicies, func(context.Context) error {
 		return model.InitModelPolicyCache()
 	})

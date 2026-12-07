@@ -15,14 +15,21 @@ import (
 
 // 模型策略：按用户 / 部门 / 全部成员控制平台模型的可见与可用。
 //
-// 判定只有这一份实现，三个出口（Distribute 拦截、/api/pricing、/v1/models）共用，
-// 避免「广场看得见、一调就 403」的口径分叉。
+// 判定只有这一份实现，四个出口（Distribute 拦截、/api/pricing、/v1/models、
+// /api/user/models）共用，避免「广场看得见、一调就 403」的口径分叉。
 //
 // 可用范围 = 默认策略范围 + 命中的允许策略（并集） − 命中的禁止策略；
 // 同一模型被允许与禁止同时命中时禁止优先，都没命中则回落默认策略。
 //
-// 默认策略是 is_default = true 的唯一一行，只允许改模型范围。范围只认 models 表里
-// name_rule = 0 且未软删的行，未建档的上游模型名因此天然不可用。
+// 默认策略是 is_default = true 的唯一一行，只允许经 SaveDefaultModelPolicy 改效果与
+// 模型范围（通用写入路径拒绝它）。
+//
+// 范围只认 models 表里 name_rule = 0 且未软删的行：未建档的上游模型名不可用，只被
+// 规则行（前缀/后缀/包含）覆盖的模型名同样不可用——产品里没有配置 name_rule 的入口，
+// 需要供给这类模型时补一条精确行。取舍登记在 fork/README.md。
+//
+// 快照尚未发布时（启动期 DB 不可用）判定一律放行：限制是尽力而为，不把库故障当用户
+// 违规。默认策略缺行则相反，fail-closed。
 
 const (
 	// PolicyEffectAllow 所选模型只对适用对象可用；PolicyEffectDeny 只对适用对象禁用。
@@ -40,12 +47,14 @@ type ModelPolicy struct {
 	Name        string `json:"name" gorm:"type:varchar(30);not null;uniqueIndex:uk_model_policy_name"`
 	Description string `json:"description" gorm:"type:varchar(80);not null;default:''"`
 	Effect      string `json:"effect" gorm:"type:varchar(16);not null"`
-	Enabled     bool   `json:"enabled" gorm:"not null;default:true"`
-	TargetAll   bool   `json:"target_all" gorm:"not null;default:false"`
+	// 四个布尔字段刻意不带 `default:` tag：建表由 goose 迁移负责，而布尔默认值会让
+	// GORM 把 false 当零值跳过，新建「停用」策略要额外补一次 UPDATE 才落得下去。
+	Enabled   bool `json:"enabled" gorm:"not null"`
+	TargetAll bool `json:"target_all" gorm:"not null"`
 	// 默认策略标记：全局只有一行，不可删、不可停用；效果与模型范围可配。
-	IsDefault bool `json:"is_default" gorm:"not null;default:false"`
+	IsDefault bool `json:"is_default" gorm:"not null"`
 	// 模型范围「全部模型」：动态包含 models 表全部精确行，与关联行取并集。
-	AllModels bool  `json:"all_models" gorm:"not null;default:false"`
+	AllModels bool  `json:"all_models" gorm:"not null"`
 	CreatedBy int   `json:"created_by" gorm:"not null;default:0"`
 	UpdatedBy int   `json:"updated_by" gorm:"not null;default:0"`
 	CreatedAt int64 `json:"created_at" gorm:"bigint;not null;default:0"`
@@ -71,12 +80,6 @@ type ModelPolicyTarget struct {
 }
 
 func (ModelPolicyTarget) TableName() string { return "model_policy_targets" }
-
-// ModelPolicyTables 是三张策略表的零值指针清单，仅供测试夹具建表；
-// 生产由 goose 迁移建表，不进 AutoMigrate。
-func ModelPolicyTables() []any {
-	return []any{&ModelPolicy{}, &ModelPolicyModel{}, &ModelPolicyTarget{}}
-}
 
 // compiledModelPolicy 是快照里的一条策略，目标与模型集合都在编译期解析掉：
 // 已删用户/部门不进目标，规则行不进模型集合。
@@ -191,13 +194,19 @@ func InitModelPolicyCache() error {
 	if err := DB.Where("is_default = ?", true).Limit(1).Find(&defaults).Error; err != nil {
 		return err
 	}
-	defaultModels, defaultDeny, err := compileDefaultScope(defaults)
-	if err != nil {
-		return err
-	}
 	if len(defaults) == 0 {
 		// 缺默认策略时 fail-closed：退化成全开放会让收紧配置静默失效。
 		common.SysError("model policy: no default policy found, default scope is empty")
+	}
+
+	// 自定义策略的「全部模型」与默认策略的「全部模型」吃同一份精确名清单。
+	catalogAll, err := loadCatalogExactNames()
+	if err != nil {
+		return err
+	}
+	defaultModels, defaultDeny, err := compileDefaultScope(defaults, catalogAll)
+	if err != nil {
+		return err
 	}
 
 	var policies []ModelPolicy
@@ -206,11 +215,6 @@ func InitModelPolicyCache() error {
 	}
 
 	compiled, err := compileCustomPolicies(policies)
-	if err != nil {
-		return err
-	}
-
-	catalogAll, err := loadCatalogExactNames()
 	if err != nil {
 		return err
 	}
@@ -226,7 +230,7 @@ func InitModelPolicyCache() error {
 
 // compileDefaultScope 把默认策略编译成精确模型名集合。
 // 不看 status，下架由 IsModelRetiredCached 单独拦。
-func compileDefaultScope(defaults []ModelPolicy) (map[string]struct{}, bool, error) {
+func compileDefaultScope(defaults []ModelPolicy, catalogAll map[string]struct{}) (map[string]struct{}, bool, error) {
 	scope := make(map[string]struct{})
 	if len(defaults) == 0 {
 		return scope, false, nil
@@ -235,12 +239,8 @@ func compileDefaultScope(defaults []ModelPolicy) (map[string]struct{}, bool, err
 	deny := policy.Effect == PolicyEffectDeny
 
 	if policy.AllModels {
-		var rows []Model
-		if err := DB.Select("model_name").Where("name_rule = ?", NameRuleExact).Find(&rows).Error; err != nil {
-			return nil, false, err
-		}
-		for _, row := range rows {
-			scope[row.ModelName] = struct{}{}
+		for name := range catalogAll {
+			scope[name] = struct{}{}
 		}
 		return scope, deny, nil
 	}
@@ -386,23 +386,23 @@ func compileCustomPolicies(policies []ModelPolicy) ([]compiledModelPolicy, error
 }
 
 // AllowsModelCached 判定用户能否使用某个具体模型名。
-func AllowsModelCached(userId, departmentId, role int, modelName string) (bool, error) {
+// 快照未发布时（启动期 DB 不可用）放行全部：限制是尽力而为，不把库故障当用户违规。
+func AllowsModelCached(userId, departmentId, role int, modelName string) bool {
 	snapshot := modelPolicySnapshotPtr.Load()
 	if snapshot == nil {
-		// 快照还没发布（启动竞态或预热失败）：按「无策略」放行。
-		return true, nil
+		return true
 	}
-	return snapshot.allows(userId, departmentId, role, modelName), nil
+	return snapshot.allows(userId, departmentId, role, modelName)
 }
 
-// FilterModelsCached 按允许集合过滤一批模型名，保持入参顺序。
-func FilterModelsCached(userId, departmentId, role int, names []string) ([]string, error) {
+// FilterModelsCached 按允许集合过滤一批模型名，保持入参顺序。快照未发布时原样返回。
+func FilterModelsCached(userId, departmentId, role int, names []string) []string {
 	snapshot := modelPolicySnapshotPtr.Load()
 	if snapshot == nil {
-		return names, nil
+		return names
 	}
 	if role >= common.RoleSystemUser {
-		return names, nil
+		return names
 	}
 	kept := make([]string, 0, len(names))
 	for _, name := range names {
@@ -410,7 +410,7 @@ func FilterModelsCached(userId, departmentId, role int, names []string) ([]strin
 			kept = append(kept, name)
 		}
 	}
-	return kept, nil
+	return kept
 }
 
 // ModelPolicyInput 管理接口的写入载荷（id == 0 为新建）。
@@ -472,6 +472,7 @@ func SaveModelPolicy(in ModelPolicyInput, operatorId int) (int, error) {
 	var policyId int
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		if in.Id == 0 {
+			now := time.Now().Unix()
 			policy := ModelPolicy{
 				Name:        in.Name,
 				Description: in.Description,
@@ -481,25 +482,23 @@ func SaveModelPolicy(in ModelPolicyInput, operatorId int) (int, error) {
 				AllModels:   in.AllModels,
 				CreatedBy:   operatorId,
 				UpdatedBy:   operatorId,
-				CreatedAt:   time.Now().Unix(),
-				UpdatedAt:   time.Now().Unix(),
+				CreatedAt:   now,
+				UpdatedAt:   now,
 			}
 			if err := tx.Create(&policy).Error; err != nil {
 				return err
 			}
 			policyId = policy.Id
-			// enabled 带 `default:true`，Create 会把 false 当零值跳过，必须显式改。
-			if !in.Enabled {
-				if err := tx.Model(&ModelPolicy{}).Where("id = ?", policyId).Update("enabled", false).Error; err != nil {
-					return err
-				}
-			}
 		} else {
 			var existing ModelPolicy
 			if err := lockForUpdate(tx).Where("id = ?", in.Id).First(&existing).Error; err != nil {
 				return err
 			}
-			// enabled 带 default:true，用 map 写才能落 false。
+			// 默认策略只经 SaveDefaultModelPolicy 改：它的 target_all / enabled 不参与判定，
+			// 从通用路径写进来会变成「停用了但照样生效」这类无声的不一致。
+			if existing.IsDefault {
+				return errors.New("Default policy must be edited through its own endpoint")
+			}
 			if err := tx.Model(&ModelPolicy{}).Where("id = ?", in.Id).Updates(map[string]any{
 				"name":        in.Name,
 				"description": in.Description,
@@ -609,7 +608,7 @@ func SetModelPolicyEnabled(id int, enabled bool, operatorId int) error {
 		if existing.IsDefault && !enabled {
 			return errors.New("Default policy cannot be disabled")
 		}
-		// enabled 带 default:true，用 map 写才能落 false。
+		// 停用走 map 写：Updates(struct) 会把 false 当零值跳过。
 		if err := tx.Model(&ModelPolicy{}).Where("id = ?", id).Updates(map[string]any{
 			"enabled":    enabled,
 			"updated_by": operatorId,

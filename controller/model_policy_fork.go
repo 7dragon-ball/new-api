@@ -11,7 +11,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// [FORK] 模型策略管理接口。
+// 模型策略管理接口。
 // 网关不下发展示文案（“全部成员”之类由前端 i18n 组装），只返回计数与展开后的对象；
 // 写入在 model 层事务里完成，这里只做解码、校验与错误映射。
 
@@ -91,7 +91,8 @@ func ListModelPolicies(c *gin.Context) {
 	}
 
 	var policies []model.ModelPolicy
-	if err := query.Order("is_default DESC, id").Offset(pageInfo.GetStartIdx()).Limit(pageInfo.GetPageSize()).Find(&policies).Error; err != nil {
+	// 默认策略永远第一；其余按最新在前（id 降序）。
+	if err := query.Order("is_default DESC, id DESC").Offset(pageInfo.GetStartIdx()).Limit(pageInfo.GetPageSize()).Find(&policies).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -290,10 +291,7 @@ func savePolicyFromBody(c *gin.Context, body policyRequestBody, id int) (int, er
 		UserIds:     body.UserIds,
 		DeptIds:     body.DeptIds,
 	}
-	if err := model.ValidateModelPolicyInput(&input); err != nil {
-		common.ApiError(c, err)
-		return 0, err
-	}
+	// 字段校验在 SaveModelPolicy 里（事务前先校验），不在这里再跑一遍。
 	if err := model.ValidatePolicySubjects(input.UserIds, input.DeptIds); err != nil {
 		common.ApiError(c, err)
 		return 0, err
@@ -311,7 +309,8 @@ func savePolicyFromBody(c *gin.Context, body policyRequestBody, id int) (int, er
 	if id != 0 {
 		action = "model_policy.update"
 	}
-	recordManageAudit(c, action, map[string]any{"id": newId, "name": input.Name})
+	// 审计记库里实际写入的名字（模型层会去首尾空白）。
+	recordManageAudit(c, action, map[string]any{"id": newId, "name": strings.TrimSpace(body.Name)})
 	return newId, nil
 }
 
@@ -356,7 +355,8 @@ func buildPolicyViews(policies []model.ModelPolicy, ids []int) ([]policyViewMode
 	userByID := make(map[int]string, len(userIds))
 	if len(userIds) > 0 {
 		var rows []model.User
-		if err := model.DB.Select("id", "username").Where("id IN ?", userIds).Find(&rows).Error; err != nil {
+		// 系统管理员不进策略，历史数据里即使有也不展示，与 compileCustomPolicies 同口径。
+		if err := model.DB.Select("id", "username").Where("id IN ? AND role < ?", userIds, common.RoleSystemUser).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -373,7 +373,7 @@ func buildPolicyViews(policies []model.ModelPolicy, ids []int) ([]policyViewMode
 	deptMembers := make(map[int][]int, len(deptIds))
 	if len(deptIds) > 0 {
 		var rows []model.User
-		if err := model.DB.Select("id", "department_id").Where("department_id IN ?", deptIds).Find(&rows).Error; err != nil {
+		if err := model.DB.Select("id", "department_id").Where("department_id IN ? AND role < ?", deptIds, common.RoleSystemUser).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -454,10 +454,6 @@ func buildPolicyViews(policies []model.ModelPolicy, ids []int) ([]policyViewMode
 			case model.PolicySubjectUser:
 				name, ok := userByID[t.SubjectId]
 				if !ok {
-					continue
-				}
-				// 系统管理员不进策略，历史数据里即使有也当无效。
-				if name == "" {
 					continue
 				}
 				view.Targets = append(view.Targets, policyTargetRef{Type: "user", Id: t.SubjectId, Name: name})

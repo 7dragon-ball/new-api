@@ -150,6 +150,8 @@ func TestGetUserCacheWithoutRedisSkipsDepartmentLookup(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "王五", cached.DisplayName, "显示名不依赖字典表，必须照常返回")
 	assert.Equal(t, "", cached.DepartmentName, "Redis 关闭时不为部门名额外查库")
+	// 部门 id 也在 users 行上，不需额外查询：模型策略的部门判定就靠它。
+	assert.Equal(t, dept.Id, cached.DepartmentId, "Redis 关闭时部门 id 仍必须下发，否则部门策略静默失效")
 }
 
 func TestUserBaseCarriesDepartmentId(t *testing.T) {

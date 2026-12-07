@@ -183,8 +183,6 @@ func TestDistributePolicySkipsSystemAdmin(t *testing.T) {
 	assert.NotEqual(t, http.StatusForbidden, recorder.Code, "role 1000 不受策略限制")
 }
 
-// stringsReader 避免额外 import（测试只读一次 body）。
-
 // seedDefaultAll 建一条「全部模型」的默认策略。缺它时判定 fail-closed，
 // 用例会莫名其妙拿到 403。
 func seedDefaultAll(t *testing.T) {

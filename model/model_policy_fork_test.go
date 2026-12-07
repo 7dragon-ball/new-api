@@ -207,8 +207,7 @@ func TestAllowsModelTable(t *testing.T) {
 			}
 			require.NoError(t, InitModelPolicyCache())
 
-			got, err := AllowsModelCached(tc.user, tc.dept, tc.role, tc.model)
-			require.NoError(t, err)
+			got := AllowsModelCached(tc.user, tc.dept, tc.role, tc.model)
 			assert.Equal(t, tc.want, got, tc.why)
 		})
 	}
@@ -221,8 +220,7 @@ func TestDefaultScopeNarrowsAfterRebuild(t *testing.T) {
 	seedDefault(t, nil) // 全部模型
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
-	require.NoError(t, err)
+	ok := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
 	require.True(t, ok)
 
 	// 收窄成只含另一个模型：部分唯一索引只允许一条默认策略，先删旧的。
@@ -230,8 +228,7 @@ func TestDefaultScopeNarrowsAfterRebuild(t *testing.T) {
 	seedDefault(t, &defaultFixture{mode: "some", models: []string{"only-this"}})
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err = AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
-	require.NoError(t, err)
+	ok = AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
 	assert.False(t, ok, "默认范围收窄后旧模型必须被收回")
 }
 
@@ -243,13 +240,17 @@ func TestDefaultScopeBoundaries(t *testing.T) {
 	seedDefault(t, nil) // 全部模型
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err := AllowsModelCached(1, 0, common.RoleCommonUser, "off-shelf")
-	require.NoError(t, err)
+	ok := AllowsModelCached(1, 0, common.RoleCommonUser, "off-shelf")
 	assert.True(t, ok, "下架不并入策略判定，由 IsModelRetiredCached 单独拦")
 
-	ok, err = AllowsModelCached(1, 0, common.RoleCommonUser, "rule-child")
-	require.NoError(t, err)
+	ok = AllowsModelCached(1, 0, common.RoleCommonUser, "rule-child")
 	assert.False(t, ok, "默认「全部」只认精确行")
+
+	// 登记在 fork/README.md 的取舍：规则行覆盖的名字平台认为已上架，策略却判为无权。
+	// 产品里没有配置 name_rule 的入口，需要供给这类模型时补精确行。
+	listed, err := IsModelListed("rule-child")
+	require.NoError(t, err)
+	assert.True(t, listed, "规则行仍然算「已上架」（IsModelListed）——所以拒用的是策略，不是上架状态")
 }
 
 // 缺默认策略时 fail-closed：不退化成全开放。
@@ -257,8 +258,7 @@ func TestMissingDefaultPolicyFailsClosed(t *testing.T) {
 	setupModelPolicyTestDB(t)
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
-	require.NoError(t, err)
+	ok := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
 	assert.False(t, ok, "缺默认策略时 fail-closed")
 }
 
@@ -270,8 +270,7 @@ func TestFilterModelsKeepsOnlyAllowed(t *testing.T) {
 	require.NoError(t, seedPolicy(t, policyFixture{effect: PolicyEffectDeny, models: []string{"gpt-4o"}, targetAll: true}))
 	require.NoError(t, InitModelPolicyCache())
 
-	got, err := FilterModelsCached(1, 0, common.RoleCommonUser, []string{"gpt-4o", "claude-3-5-sonnet"})
-	require.NoError(t, err)
+	got := FilterModelsCached(1, 0, common.RoleCommonUser, []string{"gpt-4o", "claude-3-5-sonnet"})
 	assert.Equal(t, []string{"claude-3-5-sonnet"}, got)
 }
 
@@ -283,8 +282,7 @@ func TestFilterModelsAnonymousSeesPublicPool(t *testing.T) {
 	require.NoError(t, seedPolicy(t, policyFixture{effect: PolicyEffectAllow, models: []string{"gpt-4o"}, users: []int{7}}))
 	require.NoError(t, InitModelPolicyCache())
 
-	got, err := FilterModelsCached(0, 0, 0, []string{"gpt-4o", "claude-3-5-sonnet"})
-	require.NoError(t, err)
+	got := FilterModelsCached(0, 0, 0, []string{"gpt-4o", "claude-3-5-sonnet"})
 	// 默认「全部」包含两者；允许策略是纯加法，不影响未授权用户。
 	assert.Equal(t, []string{"gpt-4o", "claude-3-5-sonnet"}, got, "默认范围内的模型对未登录用户也可见")
 }
@@ -299,8 +297,7 @@ func TestSoftDeletedModelRowIsDropped(t *testing.T) {
 	require.NoError(t, InitModelPolicyCache())
 
 	// 模型行被软删后：策略里的关联失效，且默认「全部」也不含它
-	allowed, err := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
-	require.NoError(t, err)
+	allowed := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
 	assert.False(t, allowed, "软删模型不在任何范围内")
 }
 
@@ -314,8 +311,7 @@ func TestDeletedUserTargetIsDropped(t *testing.T) {
 	require.NoError(t, DB.Delete(&User{Id: 7}).Error)
 	require.NoError(t, InitModelPolicyCache())
 
-	allowed, err := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
-	require.NoError(t, err)
+	allowed := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
 	assert.True(t, allowed, "已删用户不再作为策略目标，导致白名单整条失效")
 }
 
@@ -404,22 +400,6 @@ func seedPolicy(t *testing.T, f policyFixture) error {
 		}
 	}
 	return nil
-}
-
-func TestModelPolicyTablesAreRegistered(t *testing.T) {
-	tables := ModelPolicyTables()
-	require.Len(t, tables, 3)
-	names := make([]string, 0, len(tables))
-	for _, table := range tables {
-		stmt := &gorm.Statement{DB: DB}
-		require.NoError(t, stmt.Parse(table))
-		names = append(names, stmt.Schema.Table)
-	}
-	assert.ElementsMatch(t,
-		[]string{"model_policies", "model_policy_models", "model_policy_targets"},
-		names,
-		"AutoMigrate 的建表清单必须与 TableName 一致",
-	)
 }
 
 func TestValidateModelPolicyInputRejectsDuplicateIds(t *testing.T) {
@@ -529,8 +509,7 @@ func TestCustomPolicyAllModels(t *testing.T) {
 			require.NoError(t, seedPolicy(t, tc.policy))
 			require.NoError(t, InitModelPolicyCache())
 
-			got, err := AllowsModelCached(tc.user, 0, member, tc.model)
-			require.NoError(t, err)
+			got := AllowsModelCached(tc.user, 0, member, tc.model)
 			assert.Equal(t, tc.want, got)
 		})
 	}
@@ -548,8 +527,7 @@ func TestCustomPolicyAllModelsIsDynamic(t *testing.T) {
 	require.NoError(t, DB.Create(&Model{ModelName: "added-later", Status: 1}).Error)
 	require.NoError(t, InitModelPolicyCache())
 
-	got, err := AllowsModelCached(5, 0, common.RoleCommonUser, "added-later")
-	require.NoError(t, err)
+	got := AllowsModelCached(5, 0, common.RoleCommonUser, "added-later")
 	assert.True(t, got, "全部模型是动态的，后加的模型也应被覆盖")
 }
 
@@ -560,8 +538,7 @@ func TestSystemAdminBypassesDefaultDeny(t *testing.T) {
 	seedDefault(t, &defaultFixture{mode: "all", effect: PolicyEffectDeny})
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err := AllowsModelCached(1, 0, common.RoleSystemUser, "gpt-4o")
-	require.NoError(t, err)
+	ok := AllowsModelCached(1, 0, common.RoleSystemUser, "gpt-4o")
 	assert.True(t, ok, "role 1000 不受任何策略（含默认禁止）限制")
 }
 
@@ -573,16 +550,14 @@ func TestDefaultAllowNarrowingRevokesModel(t *testing.T) {
 	seedDefault(t, &defaultFixture{mode: "all", effect: PolicyEffectAllow})
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
-	require.NoError(t, err)
+	ok := AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
 	require.True(t, ok)
 
 	require.NoError(t, DB.Where("is_default = ?", true).Delete(&ModelPolicy{}).Error)
 	seedDefault(t, &defaultFixture{mode: "some", models: []string{"only-this"}, effect: PolicyEffectAllow})
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err = AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
-	require.NoError(t, err)
+	ok = AllowsModelCached(1, 0, common.RoleCommonUser, "gpt-4o")
 	assert.False(t, ok, "默认允许收窄后，范围外的模型必须被收回")
 }
 
@@ -596,8 +571,7 @@ func TestDefaultAllCoversLaterAddedModel(t *testing.T) {
 	require.NoError(t, DB.Create(&Model{ModelName: "added-later", Status: 1, NameRule: NameRuleExact}).Error)
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err := AllowsModelCached(1, 0, common.RoleCommonUser, "added-later")
-	require.NoError(t, err)
+	ok := AllowsModelCached(1, 0, common.RoleCommonUser, "added-later")
 	assert.True(t, ok, "默认全部模型时，新增模型应自动可用")
 }
 
@@ -611,12 +585,10 @@ func TestDefaultSomeExcludesLaterAddedModel(t *testing.T) {
 	require.NoError(t, DB.Create(&Model{ModelName: "added-later", Status: 1, NameRule: NameRuleExact}).Error)
 	require.NoError(t, InitModelPolicyCache())
 
-	ok, err := AllowsModelCached(1, 0, common.RoleCommonUser, "added-later")
-	require.NoError(t, err)
+	ok := AllowsModelCached(1, 0, common.RoleCommonUser, "added-later")
 	assert.False(t, ok, "默认指定模型时，新增模型默认不可用")
 
-	ok, err = AllowsModelCached(1, 0, common.RoleCommonUser, "picked")
-	require.NoError(t, err)
+	ok = AllowsModelCached(1, 0, common.RoleCommonUser, "picked")
 	assert.True(t, ok, "已选的模型仍可用")
 }
 
@@ -686,8 +658,7 @@ func TestPolicyPrecedenceMatrix(t *testing.T) {
 			}
 			require.NoError(t, InitModelPolicyCache())
 
-			got, err := AllowsModelCached(c.user, 0, member, c.model)
-			require.NoError(t, err)
+			got := AllowsModelCached(c.user, 0, member, c.model)
 			assert.Equal(t, c.want, got)
 		})
 	}

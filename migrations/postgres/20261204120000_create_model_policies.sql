@@ -43,11 +43,13 @@ CREATE TABLE IF NOT EXISTS model_policy_targets (
 );
 
 -- 初始默认策略：全部模型对全部成员可用，与改动前的开箱行为等价。
+-- ON CONFLICT DO NOTHING：只对默认策略那行的部分唯一索引生效，重复执行不会撞索引。
 INSERT INTO model_policies
   (name, description, effect, enabled, target_all, is_default, created_by, updated_by, created_at, updated_at)
 VALUES
   ('默认策略', '对所有成员兜底生效的默认可用模型范围', 'allow', true, true, true, 0, 0,
-   extract(epoch from now())::bigint, extract(epoch from now())::bigint);
+   extract(epoch from now())::bigint, extract(epoch from now())::bigint)
+ON CONFLICT DO NOTHING;
 
 -- +goose Down
 -- 不回滚：删表会连带丢掉管理员配好的策略。
