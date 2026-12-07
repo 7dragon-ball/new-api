@@ -32,11 +32,12 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Resolve date tag
+      - name: Resolve version
         id: version
         run: |
-          # UTC date, e.g. 20261117. Same-day builds overwrite the same tag.
-          VERSION=$(date -u +'%Y%m%d')
+          # UTC date + short commit, e.g. 20261117-7c9d980.
+          # Same commit rebuilds overwrite the same tag; commits on the same day stay distinct.
+          VERSION="$(date -u +'%Y%m%d')-$(git rev-parse --short=7 HEAD)"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Publishing ${IMAGE}:${VERSION}"
 

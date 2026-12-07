@@ -1354,6 +1354,24 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
 **部署**：需要重新构建镜像并跑迁移。**升级即生效**：初始默认策略是「全部模型 + 允许」，范围是
 「渠道在供 ∪ `models` 精确行」，与改动前行为等价——升级不会让任何**渠道正在供给**的模型变成不可用
 （包括只被规则行覆盖的那些：只要渠道在供，就已经经 `abilities` 进入范围，见取舍 1）。
+### 二十三、镜像版本号构建期自动生成
+
+**问题**：`/api/status` 的 `version` 只在构建参数 `VERSION` 有值时才有内容，交付流水线不注入时为空，无法核对部署的是哪个提交。
+
+**做法**：`Dockerfile` 编译前按 `--build-arg VERSION` > `VERSION` 文件 > `.git/HEAD`（分支 ref、`packed-refs`、detached 三种形态）取值，
+生成「日期-短 sha」（UTC 日期，如 `20261207-7c9d980`），经 `-ldflags -X` 写入 `common.Version`；取值只保留 `[A-Za-z0-9._+-]`，含其他字符时置空。
+`.dockerignore` 用白名单 `!.git/HEAD` / `!.git/refs` / `!.git/packed-refs` 反向放行这三项，其余 `.git` 全部排除，
+避免 `.git/config`（可能含远端凭据）、`hooks`、`worktrees`、`objects` 等进入构建上下文。
+
+**边界**：
+- 仓库自带的 `quay-publish.yml` 构建前会写入 `VERSION="$(date -u +%Y%m%d)-$(git rev-parse --short=7 HEAD)"`，因此 CI 镜像同样带「日期-短 sha」；同一提交重建覆盖同名 tag，同一天的不同提交各自独立。
+- 源码包没有 `.git`、或从 linked worktree（`.git` 是文件而非目录）构建时，版本为空，按需用 `--build-arg VERSION` 显式指定。
+- 版本号取构建当天 UTC 日期，同一 commit 隔天重建会得到不同版本。
+
+**验证**（2026-12-07）：
+- 版本解析：在 `golang:1.26.10-alpine` 内对仓库真实 `.git` 执行同一段 `RUN` 逻辑，得到 `20261207-7c9d980`，与 `git rev-parse --short=7 HEAD` 一致；分支 ref / detached / packed-refs / 无 `.git` / `VERSION` 文件 / 含非法字符 6 种输入分别验证。
+- 端到端：用本仓库 `Dockerfile` 构建的镜像启动后，`/api/status` 的 `version` 返回 `20261207-49091fa`（该次构建时的 HEAD），证明 `-ldflags -X` 写入生效。
+- `.dockerignore`：scratch 构建实测，仅 `.git/HEAD`、`refs`、`packed-refs` 进入上下文。
 
 ## 数据库
 
@@ -1480,7 +1498,9 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十七」） | 中，逐请求选路热路径 |
 | `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十七」） | 低 |
 | `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十七」） | 低 |
-| `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十八」） | 低，仅基础镜像层 |
+| `Dockerfile` | 基础镜像层加 `apt-get -y upgrade`，拉 bookworm 安全补丁覆盖基础镜像自带 deb 包的 CVE（`# [FORK]` 1 处，见「十八」）；编译前从 git 生成版本号写入 `common.Version`（`# [FORK]` 1 处，见「二十三」） | 低，仅构建期 |
+| `.dockerignore` | 白名单仅放行 `.git/HEAD` / `refs` / `packed-refs`，其余 `.git` 元数据（含 `config` / `hooks` / `worktrees` / `objects`）全部排除，供构建期生成版本号（见「二十三」） | 低，仅构建上下文 |
+| `.github/workflows/quay-publish.yml` | 发布版本由纯 UTC 日期改为 `日期-短 sha`（`git rev-parse --short=7 HEAD`），同一天的不同提交不再共用 tag（见「二十三」） | 低，只影响镜像 tag |
 | `common/constants.go` | 新增 `DefaultAccessTokenTTLMinutes` 常量与 `AccessTokenTTLMinutes` 变量（2 处 `[FORK]`，见「十九」；另有角色四档等定制见「十六」） | 低 |
 | `common/init.go` | `initUserSessionSettings()` 增加 `ACCESS_TOKEN_TTL_MINUTES` 读取与 7 天上限保护（2 处 `[FORK]`，见「十九」） | 低 |
 | `service/auth_token.go` | 删除硬编码 `AccessTokenTTL` 常量，`IssueAccessToken` 签发有效期改用 `common.AccessTokenTTLMinutes`（1 处 `[FORK]`，见「十九」） | 低，仅签发路径 |
@@ -1560,7 +1580,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 368 处、110 个文件（含本分支新增，见「十二」～「二十二」；口径见文末 `grep`）：
+**Go**：当前共 368 处、110 个文件（含本分支新增，见「十二」～「二十三」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
