@@ -1185,7 +1185,70 @@ grep -n 'writer\.body' middleware/audit.go                    # 只应出现在 
 对它返回 null、不打开「创建成功」弹窗（不崩，但用户看不到 key）。人工冒烟：在个人端创建一把密钥，
 响应 `data` 应有正整数 `id` 与 48 位 `key`、不含 `****`、不带 `sk-`。
 
-### 二十一、模型策略：按用户 / 部门控制模型的可见与可用（`feat/model-policy`）
+### 二十一、同用户同设备登录复用会话（`feat/session-device-reuse`）
+
+**问题**：上游每次登录成功都 INSERT 一条 `user_sessions`，只有主动登出或 30 天到期才释放；默认单用户
+活跃上限 `USER_SESSION_ACTIVE_LIMIT=50`，且超限是**拒绝登录（409 `AUTH_SESSION_LIMIT`）**而非踢最旧。
+BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后同一账号的所有人都登不上去。
+
+**做法**：登录请求接受可选的 `device_id`（BFF 从 `tm_device` cookie 透传），命中同用户同设备仍在有效期
+内的活跃会话时，复用旧行、只轮换 refresh 凭证并滑动有效期，不再新增行、不占用活跃/签发配额。
+
+- `model/user_session.go`：`UserSession` 新增 `DeviceID`（`varchar(64)`，普通索引 `idx_user_sessions_device_id`）。
+  属 AutoMigrate 列，无需手写迁移。
+- `model/user_session_device_fork.go`：`FindReusableUserSession` / `ReuseUserSession` 及事务内复用版本
+  `reuseUserSessionWithTx`。
+  轮换用 `UPDATE ... WHERE refresh_hash = 读到的旧 hash` 做 CAS，并**清空** `previous_refresh_hash` /
+  `previous_valid_until`，不再保留 30 秒宽限：复用与旧会话共用同一行，旧凭证若留在 previous，
+  宽限期外重放会被 `RotateUserSessionRefresh` 判定为重放并吊销整行，把刚登录成功的会话一起登出。
+  清空后旧凭证只会得到 `ErrUserSessionRefreshInvalid`，影响范围回到旧凭证自身。CAS 冲突说明该行
+  已被另一个并发登录或刷新轮换，**不再二次轮换**，冲突方直接返回 `ErrUserSessionInactive`，由
+  调用方回退新建会话；两条并发登录因此各自持有独立 SID，最终 cookie 一定与数据库一致。
+- `service/auth_session.go`：新增 `CreateLoginSessionWithDevice` / `CreateLoginSessionAtAuthVersionWithDevice`，
+  复用优先于上限检查；旧函数转调空 `device_id`，行为与上游一致。`device_id` 在服务层按 `varchar(64)`
+  归一（去空白 + 截断），保证查询值与入库值一致。`controller/user.go` 只保留
+  「`expectedAuthVersion > 0` / `= 0`」二分，两条都调用带 device 的入口（空 `device_id` 等价上游行为）。
+- `service/login_verification.go` + `model/login_verification.go`：2FA 验证与 passkey 共用的
+  `CreateUserSessionFromLoginFlow` 在**进入事务前**先查同设备会话快照，命中则用该快照的 `refresh_hash`
+  在事务内做 CAS 完成复用、跳过上限与新建。不在事务内重读：同一用户的 2FA 事务被 `users` 行锁串行化，
+  重读拿到的是前一个并发登录已提交的新 hash，CAS 必然成功，两个请求会共用同一 SID、先返回者的 refresh
+  凭证被后提交者覆盖；以事务外快照做 CAS 时后提交者条件不成立，回退新建会话，两条并发登录各自持有
+  独立 SID。复用同样清空 previous 宽限。该函数回传 `reused`：复用既有会话时 token 签发失败**不得**
+  吊销该设备原本有效的会话（与 refresh 轮换路径一致），只有新建的会话行才在签发失败时回收。
+- **对外契约变更声明**：`model.CreateUserSessionFromLoginFlow` 返回值由 `error` 改为
+  `(reused bool, error)`，并移除不再使用的 `grace` 参数。这是本 fork 的内部 Go API，HTTP 请求/响应与状态码均未改变。
+- `controller/user.go`、`controller/login_verification.go`、`controller/passkey.go`：分别从
+  `/api/user/login`、`/api/user/login/verify`、`/api/user/login/passkey/finish`、
+  `/api/user/passkey/login/finish` 的请求体读取 `device_id`；OAuth/微信等跳转型登录不带该字段。
+- 复用旧行时同时把 `login_method` 更新为本次认证方式，否则登录审计会沿用首次登录的方法。
+
+**验证**（实际执行，2026-12-04）：
+- `go test ./model/ -run 'TestReuseUserSession|TestCreateUserSessionFromLoginFlow|TestUserSessionDeviceIDUpgrade' -count=1` → ok
+  （SQLite）：复用旧行且清空 `previous_refresh_hash`/`previous_valid_until`（旧凭证重放只判无效、
+  不吊销整行）、跨用户同设备不复用、已吊销设备会话不复用、拒绝后仍可正常新建；CAS 冲突时放弃复用且
+  先完成者的 refresh 凭证仍可继续轮换；会话行被并发删除时返回 `ErrUserSessionInactive` 交给调用方回退新建；
+  2FA/passkey 登录期间该设备会话已被并发登录轮换时，复用基于事务外快照做 CAS 冲突判定、回退新建且不覆盖
+  对方凭证（`TestCreateUserSessionFromLoginFlowDoesNotOverwriteConcurrentReuse`，已确认修复前失败、修复后通过）。
+- **真实 PostgreSQL 18.7 + MySQL 8.0.46（本机容器）各跑两遍**：
+  `TEST_POSTGRES_DSN='host=127.0.0.1 port=15432 user=tm password=*** dbname=postgres sslmode=disable' \
+   TEST_MYSQL_DSN='root:***@tcp(127.0.0.1:13306)/newapi_test?charset=utf8mb4&parseTime=True&loc=Local' \
+   go test ./model/ -run 'TestUserSessionDeviceIDUpgrade' -count=2` → ok。覆盖：
+  空库直接 AutoMigrate（`device_id` 列类型与 `idx_user_sessions_device_id` 索引一次建出）、
+  旧表升级、同一测试内 AutoMigrate 连跑两次幂等、存量数据保留，以及真实库上的 CAS 冲突放弃复用。
+  MySQL 仅验证到 8.0.46；本次只用 `ADD COLUMN` + 普通索引，无版本相关行为，未在最低 5.7.8 上单独跑。
+- `go test ./service/ -run 'TestCreateLoginSession' -count=1` → ok（SQLite）：复用轮换、登录方式更新、
+  复用跳过上限、不同设备仍受限、旧入口仍每次新建。
+- `go test ./controller/ -run 'TestSetupLogin|TestSecurityLoginPasskey|TestLogin' -count=1` → ok。
+- OWASP ASVS 5.0 参考：V3 Session Management（会话令牌轮换、重放与失效控制）。本次改动未改变
+  令牌生成、cookie 属性或鉴权判定，只影响「登录时复用哪一行、如何轮换凭证」，控制仍全部在
+  服务端执行。
+
+**不加联合唯一索引**：SQLite / MySQL / PostgreSQL 的部分唯一索引不可移植；当同设备两次登录都
+**未命中**旧行时，并发仍可能各插一条，由服务端 `USER_SESSION_ACTIVE_LIMIT` 兜底。命中旧行时只有
+一个请求能完成复用轮换，CAS 冲突方回退新建，不会互相顶掉 refresh 凭证。存量无 `device_id` 的
+会话无法归并，等 30 天自然过期，不做迁移。
+
+### 二十二、模型策略：按用户 / 部门控制模型的可见与可用（`feat/model-policy`）
 
 **上游行为**：没有「限制某个成员能用哪些模型」的配置。可用的近似手段只有分组倍率、令牌级模型
 限制、渠道分组——都是按「组」或「令牌」划，不能按人、不能按部门，也不能在不影响计费的前提下
@@ -1419,6 +1482,12 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `docs/authentication.md` | Access Token 有效期说明改为「默认 15 分钟、可经 `ACCESS_TOKEN_TTL_MINUTES` 配置」（见「十九」；该文件早前已因登录会话定制被改） | 低 |
 | `common/user_session_test.go` | 上游测试文件：新增 `TestAccessTokenTTLMinutesFromEnv`，覆盖 `ACCESS_TOKEN_TTL_MINUTES` 的正值 / 非法 / `0` / 上界 / 超上限回退（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
 | `service/auth_token_test.go` | 上游测试文件：新增 `TestIssueAccessTokenUsesConfiguredTTLMinutes`，锁定签发 `exp` 取自 `common.AccessTokenTTLMinutes`（1 处 `[FORK]`，见「十九」） | 低，仅测试 |
+| `model/user_session.go` | `UserSession` 加 `DeviceID` 字段与普通索引（1 处 `[FORK]`，见「二十一」） | 低，AutoMigrate 加列 |
+| `model/login_verification.go` | `CreateUserSessionFromLoginFlow` 进入事务前查同设备会话快照，事务内用该快照做 CAS 复用并跳过上限与新建，冲突回退新建，回传 `reused`（2 处 `[FORK]`，见「二十一」） | 中，登录发会话主路径 |
+| `service/auth_session.go` | 新增带 `device_id` 的登录入口，复用优先于上限检查；旧函数转调空设备（见「二十一」） | 中，登录发会话主路径 |
+| `service/login_verification.go` | 新增 `VerifyLoginCodeWithDevice` / `CompleteLoginVerificationWithDevice`，旧函数转调（见「二十一」） | 低 |
+| `controller/user.go` | `LoginRequest` 加 `device_id`；按设备选择复用分支（见「二十一」，另有多 root / 部门 / 手机号定制） | 高 |
+| `controller/login_verification.go` | `/api/user/login/verify`、`/api/user/login/passkey/finish` 请求体加 `device_id` 并透传（见「二十一」） | 低 |
 
 **本仓库新增（文件名带 `_fork` 后缀，上游不可能改，merge 时不会冲突）**
 
@@ -1467,6 +1536,9 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `model/model_listing_cache_fork_test.go` | 快照重建、与库查询优先级一致、未就绪回退库查询（见「十四」） |
 | `service/channel_affinity_hash_fork.go` | `gjson_hash` 取值：`readAffinityJSONValue`（与 gjson 共用）、`deriveAffinityKey`（首条 system+user 签名哈希，`path` 可指定消息数组）、`contentSignatureAt`（只取命中那条的 content）、`contentSignature`（多模态只取 type 占位）、`truncateSignature`（见「十七」） |
 | `service/channel_affinity_hash_fork_test.go` | `gjson_hash` 语义（稳定/区分对话/同 user 不同 system/部分消息/空 content 跳过/无消息/图片 URL 变化/自定义 path/超大盘）与 `scope_source`（键格式与长度前缀、playground 不用 token_id）（见「十七」） |
+| `model/user_session_device_fork.go` | 同用户同设备会话查找与复用（DB + 事务内），含缓存刷新（见「二十一」） |
+| `model/user_session_device_fork_test.go` | 二次验证登录流程复用旧行、跳过上限与新建；SQLite / PostgreSQL / MySQL 升级路径（加列、索引、幂等、存量行、复用写入）（见「二十一」） |
+| `service/auth_session_device_fork_test.go` | 同设备复用、轮换凭证、更新登录方式、复用跳过上限、不同设备仍受限、旧入口仍每次新建（见「二十一」） |
 （另有 12 个上游文件被改签名、补迁移或补测试，已并入上表。）上游若在这些路径放了同名文件，
 git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 
@@ -1481,13 +1553,14 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 324 处、100 个文件（含本分支新增，见「十二」～「二十一」；口径见文末 `grep`）：
+**Go**：当前共 368 处、110 个文件（含本分支新增，见「十二」～「二十二」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
-| `controller/user.go` | 25 |
+| `controller/user.go` | 28 |
 | `model/user.go` | 21 |
 | `model/role_migration_fork_test.go` | 15 |
+| `model/user_session_device_fork_test.go` | 14 |
 | `model/channel_priority_cache_fork_test.go` | 13 |
 | `service/security_verification.go` | 9 |
 | `model/channel_ability_fork.go` | 9 |
@@ -1496,15 +1569,17 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `router/api-router.go` | 6 |
 | `model/user_last_called_fork_test.go` | 6 |
 | `model/department_fork.go` | 6 |
+| `main.go` | 6 |
 | `controller/department_fork.go` | 6 |
 | `service/channel_affinity.go` | 5 |
+| `service/auth_session_device_fork_test.go` | 5 |
+| `service/auth_session.go` | 5 |
 | `model/user_auth_cache.go` | 5 |
 | `model/usedata.go` | 5 |
 | `model/channel_priority_cache_fork.go` | 5 |
 | `model/channel_cache.go` | 5 |
 | `model/channel.go` | 5 |
 | `middleware/distributor.go` | 5 |
-| `main.go` | 5 |
 | `controller/channel-test.go` | 5 |
 | `model/user_cache.go` | 4 |
 | `model/role_migration_fork.go` | 4 |
@@ -1517,18 +1592,20 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `common/constants.go` | 4 |
 | `service/security_verification_fork.go` | 3 |
 | `service/relay_error.go` | 3 |
+| `service/login_verification.go` | 3 |
 | `service/channel_select.go` | 3 |
 | `service/channel_affinity_template_test.go` | 3 |
 | `router/channel-router.go` | 3 |
 | `model/redemption.go` | 3 |
+| `model/login_verification.go` | 3 |
 | `model/ability.go` | 3 |
 | `middleware/access_token_routes.go` | 3 |
 | `controller/user_multi_root_fork_test.go` | 3 |
 | `controller/user_management_fork.go` | 3 |
 | `controller/token_test.go` | 3 |
-| `common/init.go`、`controller/audit.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`controller/user_unified_update_fork_test.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
-| `common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
-
+| `controller/login_verification.go` | 3 |
+| `common/init.go`、`controller/audit.go`、`controller/auth_flow_test.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`controller/user_unified_update_fork_test.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
+| `common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 
 ```bash
@@ -1687,6 +1764,10 @@ docker build \
   **只有浏览器会话、legacy 令牌或带 `api_key:reveal` 的访问令牌能拿到 `key`**，仅有 `api_key:write`
   的 scoped 令牌只拿到 `id`；失败路径不带 `data`。响应带 `Cache-Control: no-store`。该路由仍未加
   `CriticalRateLimit`，原因见「定制清单 · 二十」的「已知取舍」。
+- `POST /api/user/login`、`POST /api/user/login/verify`、`POST /api/user/login/passkey/finish`、
+  `POST /api/user/passkey/login/finish` 的请求体多接受可选 `device_id`（≤64 字符，服务端去首尾空白后
+  截断）。同用户同设备命中未过期活跃会话时复用该会话（同 `sid`）并轮换 refresh 凭证，不再新增会话、
+  不占活跃/签发配额；不传或空值行为与上游一致（每次登录新建）。见「定制清单 · 二十一」。
 - `POST /api/user/manage` 的 `action` 多了 `grant_root`、`revoke_root`。请求体形如
   `{"id": <目标用户 id>, "action": "grant_root"}`，需带 `X-Security-Proof`
   （scope `admin.user.manage`，context `{"user_id", "action"}`）。

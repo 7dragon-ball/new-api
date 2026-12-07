@@ -19,6 +19,8 @@ func VerifyLogin(c *gin.Context) {
 		FlowToken string `json:"flow_token"`
 		Method    string `json:"method"`
 		Code      string `json:"code"`
+		// [FORK] 浏览器设备标识，用于同设备登录复用会话。
+		DeviceID string `json:"device_id"`
 	}
 	if common.DecodeJson(c.Request.Body, &request) != nil || request.FlowToken == "" || request.Code == "" {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -31,7 +33,7 @@ func VerifyLogin(c *gin.Context) {
 		writeSecurityOperationError(c, service.ErrProofMethod)
 		return
 	}
-	bundle, migration, err := service.VerifyLoginCode(request.FlowToken, request.Code, c.ClientIP(), c.Request.UserAgent())
+	bundle, migration, err := service.VerifyLoginCodeWithDevice(request.FlowToken, request.Code, c.ClientIP(), c.Request.UserAgent(), request.DeviceID) // [FORK] 透传设备标识
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return
@@ -89,6 +91,7 @@ func LoginPasskeyFinish(c *gin.Context) {
 		FlowToken        string          `json:"flow_token"`
 		PasskeyFlowToken string          `json:"passkey_flow_token"`
 		Credential       json.RawMessage `json:"credential"`
+		DeviceID         string          `json:"device_id"` // [FORK] 同设备会话复用
 	}
 	if common.DecodeJson(c.Request.Body, &request) != nil || request.FlowToken == "" || request.PasskeyFlowToken == "" || len(request.Credential) == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -138,7 +141,7 @@ func LoginPasskeyFinish(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
-	bundle, migration, err := service.CompleteLoginVerification(request.FlowToken, verification, service.VerificationMethodPasskey, c.ClientIP(), c.Request.UserAgent())
+	bundle, migration, err := service.CompleteLoginVerificationWithDevice(request.FlowToken, verification, service.VerificationMethodPasskey, c.ClientIP(), c.Request.UserAgent(), request.DeviceID)
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return

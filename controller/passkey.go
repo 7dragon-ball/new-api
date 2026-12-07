@@ -23,6 +23,8 @@ import (
 type passkeyFinishRequest struct {
 	FlowToken  string          `json:"flow_token"`
 	Credential json.RawMessage `json:"credential"`
+	// [FORK] 设备标识，供 passkey 登录复用同设备会话。
+	DeviceID string `json:"device_id"`
 }
 
 type passkeyVerifyBeginRequest struct {
@@ -416,6 +418,10 @@ func PasskeyLoginFinish(c *gin.Context) {
 		return
 	}
 
+	// [FORK] passkey 直登与密码登录共用 device_id 复用逻辑。
+	if request.DeviceID != "" {
+		c.Set("login_device_id", request.DeviceID)
+	}
 	c.Set("login_verification_method", service.VerificationMethodPasskey)
 	setupLoginAtAuthVersion(modelUser, modelUser.AuthVersion, c)
 }

@@ -50,17 +50,30 @@ type AuthBundle struct {
 }
 
 func CreateLoginSession(userID int, loginMethod, ip, userAgent string) (*AuthBundle, error) {
-	return createLoginSession(userID, 0, loginMethod, ip, userAgent)
+	return createLoginSession(userID, 0, loginMethod, ip, userAgent, "")
+}
+
+// [FORK] 带设备标识的登录：同用户同设备命中未过期会话时复用旧行，不再新增。
+func CreateLoginSessionWithDevice(userID int, loginMethod, ip, userAgent, deviceID string) (*AuthBundle, error) {
+	return createLoginSession(userID, 0, loginMethod, ip, userAgent, deviceID)
 }
 
 func CreateLoginSessionAtAuthVersion(userID int, expectedAuthVersion int64, loginMethod, ip, userAgent string) (*AuthBundle, error) {
 	if expectedAuthVersion <= 0 {
 		return nil, ErrLoginSessionInvalid
 	}
-	return createLoginSession(userID, expectedAuthVersion, loginMethod, ip, userAgent)
+	return createLoginSession(userID, expectedAuthVersion, loginMethod, ip, userAgent, "")
 }
 
-func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, userAgent string) (*AuthBundle, error) {
+// [FORK] 同上，附加 auth version 校验。
+func CreateLoginSessionAtAuthVersionWithDevice(userID int, expectedAuthVersion int64, loginMethod, ip, userAgent, deviceID string) (*AuthBundle, error) {
+	if expectedAuthVersion <= 0 {
+		return nil, ErrLoginSessionInvalid
+	}
+	return createLoginSession(userID, expectedAuthVersion, loginMethod, ip, userAgent, deviceID)
+}
+
+func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, userAgent, deviceID string) (*AuthBundle, error) {
 	user, err := model.GetUserCache(userID)
 	if err != nil {
 		return nil, err
@@ -72,6 +85,24 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 		return nil, ErrLoginSessionRevoked
 	}
 	now := time.Now().Unix()
+	// [FORK] device_id 是客户端输入，先按列宽归一；否则查询用原值、入库用截断值，超长时复用永远命中不了。
+	deviceID = truncateAuthMetadata(deviceID, 64)
+	// [FORK] 同设备复用优先于会话上限：命中则只轮换凭证，不新增行、不占配额。
+	if deviceID != "" {
+		existing, err := model.FindReusableUserSession(userID, deviceID, now)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil && existing.UserAuthVersion == user.AuthVersion {
+			bundle, reused, err := reuseLoginSession(existing, loginMethod, ip, userAgent, deviceID, now)
+			if err != nil {
+				return nil, err
+			}
+			if reused {
+				return bundle, nil
+			}
+		}
+	}
 	activeCount, err := model.CountActiveUserSessions(userID, now)
 	if err != nil {
 		return nil, err
@@ -86,7 +117,7 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 	if issuanceCount >= int64(common.UserSessionIssuanceLimit) {
 		return nil, model.ErrUserSessionIssuanceLimit
 	}
-	session, refreshSecret, err := newLoginSession(userID, user.AuthVersion, loginMethod, ip, userAgent)
+	session, refreshSecret, err := newLoginSession(userID, user.AuthVersion, loginMethod, ip, userAgent, deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +132,37 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 	return bundle, nil
 }
 
-func newLoginSession(userID int, authVersion int64, loginMethod, ip, userAgent string) (*model.UserSession, string, error) {
+// [FORK] 复用旧会话：轮换 refresh 凭证、记录本次登录方式并滑动有效期。旧行若在两次查询之间
+// 失效或已被并发登录轮换（CAS 冲突），返回 reused=false 交给调用方走正常新建流程。
+func reuseLoginSession(session *model.UserSession, loginMethod, ip, userAgent, deviceID string, now int64) (*AuthBundle, bool, error) {
+	refreshSecret, err := common.GenerateRandomCharsKey(64)
+	if err != nil {
+		return nil, false, err
+	}
+	expiresAt := time.Unix(now, 0).Add(LoginSessionTTL).Unix()
+	if err := model.ReuseUserSession(
+		session,
+		loginMethod,
+		hashRefreshSecret(refreshSecret),
+		truncateAuthMetadata(ip, 64),
+		truncateAuthMetadata(userAgent, 512),
+		deviceID,
+		now,
+		expiresAt,
+	); err != nil {
+		if errors.Is(err, model.ErrUserSessionInactive) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	bundle, err := issueAuthBundle(session, session.SID+"."+refreshSecret, true)
+	if err != nil {
+		return nil, false, err
+	}
+	return bundle, true, nil
+}
+
+func newLoginSession(userID int, authVersion int64, loginMethod, ip, userAgent, deviceID string) (*model.UserSession, string, error) {
 	refreshSecret, err := common.GenerateRandomCharsKey(64)
 	if err != nil {
 		return nil, "", err
@@ -117,6 +178,7 @@ func newLoginSession(userID int, authVersion int64, loginMethod, ip, userAgent s
 		LoginMethod:     strings.TrimSpace(loginMethod),
 		IP:              truncateAuthMetadata(ip, 64),
 		UserAgent:       truncateAuthMetadata(userAgent, 512),
+		DeviceID:        truncateAuthMetadata(deviceID, 64),
 		CreatedAt:       now,
 		LastActiveAt:    now,
 		ExpiresAt:       time.Unix(now, 0).Add(LoginSessionTTL).Unix(),
