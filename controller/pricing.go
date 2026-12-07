@@ -59,22 +59,11 @@ func GetPricing(c *gin.Context) {
 	pricing = filterPricingByUsableGroups(pricing, usableGroup)
 	// [FORK] 模型策略：广场是 pricing 的唯一数据源，在这里过滤即对广场生效。
 	// 只过滤 data 数组，vendors / group_ratio 是分组维度信息。
-	names := make([]string, 0, len(pricing))
+	userIdDepartment := common.GetContextKeyInt(c, constant.ContextKeyUserDepartmentId)
+	userIdRole := common.GetContextKeyInt(c, constant.ContextKeyUserRole)
+	allowed := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
-		names = append(names, item.ModelName)
-	}
-	keep := make(map[string]struct{}, len(names))
-	for _, name := range model.FilterModelsCached(
-		userId,
-		common.GetContextKeyInt(c, constant.ContextKeyUserDepartmentId),
-		common.GetContextKeyInt(c, constant.ContextKeyUserRole),
-		names,
-	) {
-		keep[name] = struct{}{}
-	}
-	allowed := make([]model.Pricing, 0, len(keep))
-	for _, item := range pricing {
-		if _, ok := keep[item.ModelName]; ok {
+		if model.AllowsModelCached(userId, userIdDepartment, userIdRole, item.ModelName) {
 			allowed = append(allowed, item)
 		}
 	}

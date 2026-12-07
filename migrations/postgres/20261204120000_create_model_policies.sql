@@ -43,11 +43,13 @@ CREATE TABLE IF NOT EXISTS model_policy_targets (
 );
 
 -- 初始默认策略：全部模型对全部成员可用，与改动前的开箱行为等价。
+-- all_models 必须显式写 true：列默认值是 false，而「全部模型」正是靠它表达；
+-- 漏掉会让默认范围变成空集合，非管理员对每个模型都判无权。
 -- ON CONFLICT DO NOTHING：只对默认策略那行的部分唯一索引生效，重复执行不会撞索引。
 INSERT INTO model_policies
-  (name, description, effect, enabled, target_all, is_default, created_by, updated_by, created_at, updated_at)
+  (name, description, effect, enabled, target_all, is_default, all_models, created_by, updated_by, created_at, updated_at)
 VALUES
-  ('默认策略', '对所有成员兜底生效的默认可用模型范围', 'allow', true, true, true, 0, 0,
+  ('默认策略', '对所有成员兜底生效的默认可用模型范围', 'allow', true, true, true, true, 0, 0,
    extract(epoch from now())::bigint, extract(epoch from now())::bigint)
 ON CONFLICT DO NOTHING;
 

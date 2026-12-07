@@ -259,6 +259,25 @@ func TestSetModelPolicyEnabledRejectsMissingPolicy(t *testing.T) {
 	assert.Contains(t, decoded["message"], "not found")
 }
 
+// 不存在的记录统一给友好文案：不能把 gorm 的 "record not found" 透给前端。
+func TestMissingPolicyMapsToFriendlyMessage(t *testing.T) {
+	setupModelPolicyControllerTest(t)
+	params := gin.Params{{Key: "id", Value: "9999"}}
+
+	_, deleted := policyRequest(t, http.MethodDelete, "/api/model-policies/9999", "", params, DeleteModelPolicy)
+	assert.Equal(t, false, deleted["success"])
+	assert.Equal(t, "Model policy not found", deleted["message"])
+
+	var body map[string]any
+	require.NoError(t, json.Unmarshal([]byte(validPolicyBody(t, "ghost", seedModelRow(t, "policy-model-a"))), &body))
+	body["id"] = 9999
+	payload, err := json.Marshal(body)
+	require.NoError(t, err)
+	_, updated := policyRequest(t, http.MethodPut, "/api/model-policies/", string(payload), nil, UpdateModelPolicy)
+	assert.Equal(t, false, updated["success"])
+	assert.Equal(t, "Model policy not found", updated["message"])
+}
+
 func TestSetModelPolicyEnabledRejectsMissingBody(t *testing.T) {
 	setupModelPolicyControllerTest(t)
 	id := seedModelRow(t, "policy-model-a")

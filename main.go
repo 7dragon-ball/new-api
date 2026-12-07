@@ -156,7 +156,12 @@ func main() {
 		// [FORK] 重建目录快照，让上架/下架变更在一个节点同步周期内于各节点生效。
 		// Rebuild the listing snapshot so an unlist/list change takes effect on
 		// every node within a node-sync tick.
-		return model.InitModelListingCache()
+		if err := model.InitModelListingCache(); err != nil {
+			return err
+		}
+		// [FORK] 目录变了（新增 / 改名 / 软删）必须重建策略快照：「全部模型」的
+		// 精确名清单在编译期定型，不重建则新模型一直判为无权。
+		return model.InitModelPolicyCache()
 	})
 	if !common.RedisEnabled {
 		// With Redis every node shares the plan cache.

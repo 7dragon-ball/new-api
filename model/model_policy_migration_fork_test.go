@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -41,6 +42,32 @@ func TestModelPolicyMigrationCreatesTables(t *testing.T) {
 func TestModelPolicyTablesNotInAutoMigrate(t *testing.T) {
 	main, err := os.ReadFile(filepath.Join("..", "model", "main.go"))
 	require.NoError(t, err)
-	assert.NotContains(t, string(main), "ModelPolicyTables()...",
+	assert.NotContains(t, string(main), "&ModelPolicy{}",
 		"策略表不并入 AutoMigrate，交给 goose 迁移")
+}
+
+// 初始默认策略必须是「全部模型 + 允许」。all_models 的列默认值是 false，
+// 漏写就让默认范围变成空集合：非管理员对每个模型都判无权（升级即全量 403）。
+func TestModelPolicySeedIsAllModels(t *testing.T) {
+	entry, err := fs.ReadFile(migrations.Postgres, "20261204120000_create_model_policies.sql")
+	require.NoError(t, err)
+	up := strings.Split(string(entry), "-- +goose Down")[0]
+
+	start := strings.Index(up, "INSERT INTO model_policies")
+	require.GreaterOrEqual(t, start, 0, "迁移必须自带初始默认策略")
+	insert := up[start:]
+	insert = insert[:strings.Index(insert, "ON CONFLICT")]
+
+	// 列名清单与值清单按位置对齐，才能确认 all_models 那一列写的是 true。
+	columns := strings.Split(insert[strings.Index(insert, "(")+1:strings.Index(insert, ")")], ",")
+	valuesText := insert[strings.Index(insert, "VALUES"):]
+	valuesText = valuesText[:strings.LastIndex(valuesText, ")")]
+	valuesText = valuesText[strings.Index(valuesText, "(")+1:]
+	values := strings.Split(valuesText, ",")
+	require.Len(t, values, len(columns), "INSERT 的列数与值数必须一致")
+
+	idx := slices.IndexFunc(columns, func(c string) bool { return strings.TrimSpace(c) == "all_models" })
+	require.GreaterOrEqual(t, idx, 0, "初始默认策略必须显式列出 all_models")
+	assert.Equal(t, "true", strings.TrimSpace(values[idx]),
+		"初始默认策略必须是「全部模型」，否则默认范围为空、非管理员对全部模型 403")
 }

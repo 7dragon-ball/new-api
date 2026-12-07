@@ -471,6 +471,16 @@ func SaveModelPolicy(in ModelPolicyInput, operatorId int) (int, error) {
 	}
 	var policyId int
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// 只接受精确行：填了规则行或已删模型的 id，策略会静默空转，必须在写入时拦住。
+		if !in.AllModels {
+			var count int64
+			if err := tx.Model(&Model{}).Where("id IN ? AND name_rule = ?", in.ModelIds, NameRuleExact).Count(&count).Error; err != nil {
+				return err
+			}
+			if int(count) != len(in.ModelIds) {
+				return errors.New("Model policy references a model that does not exist")
+			}
+		}
 		if in.Id == 0 {
 			now := time.Now().Unix()
 			policy := ModelPolicy{

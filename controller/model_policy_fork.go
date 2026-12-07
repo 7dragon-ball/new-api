@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -175,6 +176,10 @@ func DeleteModelPolicy(c *gin.Context) {
 		return
 	}
 	if err := model.DeleteModelPolicy(id); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "Model policy not found")
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -249,7 +254,9 @@ func UpdateDefaultModelPolicy(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	recordManageAudit(c, "model_policy.update_default", map[string]any{"mode": body.Mode})
+	recordManageAudit(c, "model_policy.update_default", map[string]any{
+		"effect": effect, "mode": body.Mode, "model_count": len(body.ModelIds),
+	})
 	common.ApiSuccess(c, nil)
 }
 
@@ -258,7 +265,7 @@ func UpdateDefaultModelPolicy(c *gin.Context) {
 func ModelPolicyOptions(c *gin.Context) {
 	var rows []model.Model
 	if err := model.DB.
-		Select("id", "model_name", "status", "icon").
+		Select("id", "model_name", "status").
 		Where("name_rule = ?", model.NameRuleExact).
 		Order("id").
 		Find(&rows).Error; err != nil {
@@ -298,6 +305,10 @@ func savePolicyFromBody(c *gin.Context, body policyRequestBody, id int) (int, er
 	}
 	newId, err := model.SaveModelPolicy(input, c.GetInt("id"))
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "Model policy not found")
+			return 0, err
+		}
 		if isDuplicateKey(err) {
 			common.ApiErrorT(c, "Policy name already exists")
 			return 0, err
@@ -363,10 +374,13 @@ func buildPolicyViews(policies []model.ModelPolicy, ids []int) ([]policyViewMode
 			userByID[row.Id] = row.Username
 		}
 	}
-	// 「全部成员」策略（默认策略）要显示真实人数，一次查出来即可。
+	// 「全部成员」策略（默认策略）要显示真实人数，一次查出来即可；
+	// 当页没有这类策略时不必 COUNT 全表用户。
 	var allMemberCount int64
-	if err := model.DB.Model(&model.User{}).Where("role < ?", common.RoleSystemUser).Count(&allMemberCount).Error; err != nil {
-		return nil, err
+	if slices.ContainsFunc(policies, func(p model.ModelPolicy) bool { return p.TargetAll }) {
+		if err := model.DB.Model(&model.User{}).Where("role < ?", common.RoleSystemUser).Count(&allMemberCount).Error; err != nil {
+			return nil, err
+		}
 	}
 
 	// 部门 → 成员 id，用于算去重后的受影响人数。

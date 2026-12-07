@@ -1214,7 +1214,9 @@ grep -n 'writer\.body' middleware/audit.go                    # 只应出现在 
 | `/v1/models` | `controller/model.go` 的 `ListModels` |
 | `/api/user/models`（控制台 / Playground 下拉） | `controller/user.go` 的 `GetUserModels` |
 
-判定与快照在 `model/model_policy_fork.go`；策略变化经 `SyncTopicModelPolicies` 通知各节点重编快照。
+判定与快照在 `model/model_policy_fork.go`；策略变化经 `SyncTopicModelPolicies` 通知各节点重编快照，
+**模型目录变化（新增 / 改名 / 软删）经 `SyncTopicModels` 也会重编**——「全部模型」在快照里落成
+精确名清单，不随目录重建的话，新上架的模型对所有人都是 403。
 
 **三个取舍，都是有意为之**：
 
@@ -1224,7 +1226,9 @@ grep -n 'writer\.body' middleware/audit.go                    # 只应出现在 
    `name_rule` 的入口（只有上游的模型元数据同步会写规则行），需要供给这类模型时补一条精确行即可；
    真要支持规则行展开，得在编译期把每个规则行展开成名字集合，代价是每次重建快照都要扫一遍
    上游模型名，且「展开成什么」这件事本身没有唯一答案。行为由
-   `model/model_policy_fork_test.go` 的 `TestDefaultScopeBoundaries` 钉住。
+   `model/model_policy_fork_test.go` 的 `TestDefaultScopeBoundaries` 钉住；写入时即校验
+   （`SaveModelPolicy` / `SaveDefaultModelPolicy` 按 `name_rule = 0` 且未软删查存在性），
+   填规则行或已删模型的 id 直接报错，不会留下静默空转的策略。
 2. **默认策略只能经 `PUT /api/model-policies/default` 改**。通用 `PUT /api/model-policies/` 见到
    `is_default` 的行直接报错：它的 `name` / `enabled` / `target_all` 都不参与判定（编译期只读
    `effect` / `all_models` / 关联行），从通用路径写进去会出现「列表显示已停用、实际仍然生效」的
@@ -1244,7 +1248,7 @@ grep -n 'writer\.body' middleware/audit.go                    # 只应出现在 
 与 `department` 同一机制，**不进 AutoMigrate**、不建外键。因此 SQLite / MySQL 上 `/api/model-policies/*`
 会在运行期报「表不存在」——与部门接口同一取舍，见「数据库」一节。
 
-**授权边界**：8 条路由只挂 `middleware.AdminAuth()`（`role >= 10`），产品要求是 `role >= 100`，
+**授权边界**：9 条路由只挂 `middleware.AdminAuth()`（`role >= 10`），产品要求是 `role >= 100`，
 由 BFF 的受限前缀收口，与相邻的 `/api/models`、`/api/deployments` 同一做法。直连网关的
 `role = 10` 管理员可以自己放宽策略——与那两组接口是同一个威胁模型。访问令牌 scope 已登记在
 `middleware/access_token_routes.go`（读 `model:read`、写 `model:write`）。
@@ -1272,6 +1276,10 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
 - 把 distributor 的策略检查挪进 `if !pinned` → `TestDistributePolicyBlocksPinnedRequestForStaff` 变红；
 - 删掉 `SaveModelPolicy` 里的 `existing.IsDefault` 守卫 → `TestUpdateDefaultPolicyRejected` 变红；
 - 删掉 `GetUserModels` 的 `FilterModelsCached` → `TestGetUserModelsAppliesModelPolicy` 变红。
+- 初始默认策略的 INSERT 去掉 `all_models`（还原成列默认 `false`）→ `TestModelPolicySeedIsAllModels` 变红；
+- 去掉 `SyncTopicModels` 回调里的 `InitModelPolicyCache()` → `TestModelCatalogSyncRebuildsPolicySnapshot` 变红；
+- 去掉 `SaveModelPolicy` 的模型存在性校验 → `TestSaveModelPolicyRejectsInexactModel` 变红；
+- 去掉 Update / Delete 对 `gorm.ErrRecordNotFound` 的映射 → `TestMissingPolicyMapsToFriendlyMessage` 变红。
 
 **部署**：需要重新构建镜像并跑迁移。**升级即生效**：初始默认策略是「全部模型 + 允许」，与改动前
 行为等价；但如果部署里有只被规则行覆盖的模型（元数据同步写进来的前缀 / 后缀 / 包含行），那些模型

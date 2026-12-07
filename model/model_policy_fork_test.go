@@ -2,7 +2,9 @@ package model
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -24,7 +26,7 @@ func setupModelPolicyTestDB(t *testing.T) {
 	DB = db
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	initCol()
-	require.NoError(t, db.AutoMigrate(&Model{}, &User{}, &Department{}, &ModelPolicy{}, &ModelPolicyModel{}, &ModelPolicyTarget{}))
+	require.NoError(t, db.AutoMigrate(&Model{}, &User{}, &Department{}, &ModelPolicy{}, &ModelPolicyModel{}, &ModelPolicyTarget{}, &SystemTask{}))
 
 	t.Cleanup(func() {
 		DB = previousDB
@@ -427,6 +429,43 @@ func TestValidatePolicySubjectsRejectsSystemAdmin(t *testing.T) {
 	assert.Error(t, ValidatePolicySubjects([]int{9}, nil), "系统管理员不进策略")
 }
 
+// 模型范围只认精确行：填了规则行或已删模型的 id，策略会静默空转，写入时必须拒绝。
+func TestSaveModelPolicyRejectsInexactModel(t *testing.T) {
+	setupModelPolicyTestDB(t)
+	mustUserRow(t, 7)
+	require.NoError(t, mustModelRowErr("gpt", true)) // name_rule = prefix 的规则行
+	var ruleRow Model
+	require.NoError(t, DB.Where("model_name = ?", "gpt").First(&ruleRow).Error)
+
+	_, err := SaveModelPolicy(ModelPolicyInput{
+		Name: "rule-scoped", Effect: PolicyEffectAllow, Enabled: true,
+		ModelIds: []int{ruleRow.Id}, UserIds: []int{7},
+	}, 1)
+	assert.ErrorContains(t, err, "references a model that does not exist", "规则行不能被策略引用")
+
+	_, err = SaveModelPolicy(ModelPolicyInput{
+		Name: "ghost-scoped", Effect: PolicyEffectAllow, Enabled: true,
+		ModelIds: []int{987654}, UserIds: []int{7},
+	}, 1)
+	assert.ErrorContains(t, err, "references a model that does not exist", "不存在的模型 id 必须被拒绕")
+}
+
+// 新增 / 改名 / 软删模型只 bump SyncTopicModels，该回调必须同时重建策略快照，
+// 否则「全部模型」的精确名清单停在旧值，新模型一直判无权。
+func TestModelCatalogSyncRebuildsPolicySnapshot(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("..", "main.go"))
+	require.NoError(t, err)
+	src := string(source)
+	start := strings.Index(src, "RegisterSyncTopic(model.SyncTopicModels")
+	require.GreaterOrEqual(t, start, 0, "models topic 必须注册回调")
+	block := src[start:]
+	if next := strings.Index(block[1:], "RegisterSyncTopic("); next >= 0 {
+		block = block[:next+1]
+	}
+	assert.Contains(t, block, "InitModelPolicyCache()",
+		"模型目录变更后必须重建策略快照，否则新上架模型对非管理员一直 403")
+}
+
 // seedDefault 写一条默认策略。f == nil 表示「全部模型」。
 func seedDefault(t *testing.T, f *defaultFixture) {
 	t.Helper()
@@ -562,6 +601,7 @@ func TestDefaultAllowNarrowingRevokesModel(t *testing.T) {
 }
 
 // 默认「全部模型」的动态语义——策略建好之后新增的模型自动可用。
+// 生产上靠 main.go 的 SyncTopicModels 回调重建快照，这里手动模拟那一步。
 func TestDefaultAllCoversLaterAddedModel(t *testing.T) {
 	setupModelPolicyTestDB(t)
 	seedDefault(t, &defaultFixture{mode: "all", effect: PolicyEffectAllow})
