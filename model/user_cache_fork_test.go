@@ -151,3 +151,27 @@ func TestGetUserCacheWithoutRedisSkipsDepartmentLookup(t *testing.T) {
 	assert.Equal(t, "王五", cached.DisplayName, "显示名不依赖字典表，必须照常返回")
 	assert.Equal(t, "", cached.DepartmentName, "Redis 关闭时不为部门名额外查库")
 }
+
+func TestUserBaseCarriesDepartmentId(t *testing.T) {
+	deptID := 5
+	user := User{Id: 9, Username: "u9", DepartmentId: &deptID, Role: common.RoleCommonUser}
+	base := baseUserWithDepartment(user)
+	require.NotNil(t, base)
+	assert.Equal(t, 5, base.DepartmentId, "判定按部门 id 存储，缓存里必须有它")
+	assert.Equal(t, common.RoleCommonUser, base.Role)
+}
+
+func TestUserBaseWithoutDepartmentHasZeroId(t *testing.T) {
+	user := User{Id: 9, Username: "u9"}
+	base := baseUserWithDepartment(user)
+	require.NotNil(t, base)
+	assert.Equal(t, 0, base.DepartmentId, "无部门是 0，不是指针")
+}
+
+func TestWriteContextIncludesDepartmentIdAndRole(t *testing.T) {
+	base := UserBase{Id: 9, DepartmentId: 5, DepartmentName: "技术部", Role: common.RoleCommonUser}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	base.WriteContext(c)
+	assert.Equal(t, 5, common.GetContextKeyInt(c, constant.ContextKeyUserDepartmentId))
+	assert.Equal(t, common.RoleCommonUser, common.GetContextKeyInt(c, constant.ContextKeyUserRole))
+}
