@@ -1,8 +1,10 @@
 .github
-# [FORK] 构建期从 .git/HEAD 生成版本号，保留元数据，排除大体积对象
-.git/objects
-.git/logs
-.git/index
+# [FORK] 构建期只读 .git/HEAD、refs、packed-refs 生成版本号；其余元数据（config/hooks/objects/worktrees 等）一律排除，
+# 避免远端凭据、本地绝对路径和大对象进入构建上下文
+.git/*
+!.git/HEAD
+!.git/refs
+!.git/packed-refs
 *.md
 .vscode
 .gitignore
