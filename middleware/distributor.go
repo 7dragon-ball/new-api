@@ -57,6 +57,23 @@ func Distribute() func(c *gin.Context) {
 		if modelRequest.Model != "" {
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, modelRequest.Model)
 		}
+		// [FORK] 模型策略：在选路（含钉渠道）之前拦截，覆盖所有挂 Distribute 的推理端点。
+		// 必须在 pinned 分支之外，否则会被 `sk-key-<channelId>` 语法绕过（只要求 role >= 10）。
+		if modelRequest.Model != "" {
+			if allowed, err := model.AllowsModelCached(
+				c.GetInt("id"),
+				common.GetContextKeyInt(c, constant.ContextKeyUserDepartmentId),
+				common.GetContextKeyInt(c, constant.ContextKeyUserRole),
+				modelRequest.Model,
+			); err != nil {
+				// 查库失败放行并记日志：与下架判定一样，不把库故障当用户配置问题。
+				common.SysError("model policy lookup failed for " + modelRequest.Model + ": " + err.Error())
+			} else if !allowed {
+				abortWithI18nMessage(c, http.StatusForbidden, i18n.MsgDistributorModelPolicyForbidden,
+					map[string]any{"Model": modelRequest.Model}, types.ErrorCodeAccessDenied)
+				return
+			}
+		}
 		_, pinned, _ := constraints.ResolvedPin()
 		if !pinned {
 			// Select a channel for the user

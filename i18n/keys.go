@@ -35,6 +35,7 @@ const (
 	MsgDistributorNoAvailableChannelTaskPlugin = "distributor.no_available_channel_task_plugin"
 	MsgDistributorInvalidParseModel            = "distributor.invalid_request_parse_model"
 	MsgDistributorModelNotListed               = "distributor.model_not_listed"
+	MsgDistributorModelPolicyForbidden         = "distributor.model_policy_forbidden"
 
 	MsgQuotaUserInsufficient             = "quota.user_insufficient"
 	MsgQuotaPreConsumeInsufficient       = "quota.pre_consume_insufficient"

@@ -19,6 +19,7 @@ const (
 	SyncTopicPlugins           = "plugins"
 	SyncTopicOAuthProviders    = "oauth_providers"
 	SyncTopicModels            = "models"
+	SyncTopicModelPolicies     = "model_policies"
 	SyncTopicSubscriptionPlans = "subscription_plans"
 )
 

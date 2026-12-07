@@ -122,6 +122,12 @@ func main() {
 		common.SysError(common.LogText("InitModelListingCache failed: %s", err.Error()))
 		service.SyncTopicLoadFailed(model.SyncTopicModels, err)
 	}
+	// [FORK] 预热模型策略快照，首个推理请求不必付一次数据库读。
+	// 失败时标记 topic 未加载，由首个 node-sync tick 重试。
+	if err := model.InitModelPolicyCache(); err != nil {
+		common.SysError(common.LogText("InitModelPolicyCache failed: %s", err.Error()))
+		service.SyncTopicLoadFailed(model.SyncTopicModelPolicies, err)
+	}
 
 	// The first plugin sync finishes before the server accepts requests, so no
 	// request runs without the uploaded plugins.
@@ -141,6 +147,9 @@ func main() {
 	service.RegisterSyncTopic(model.SyncTopicAuthz, func(context.Context) error { return authz.ReloadPolicy() })
 	service.RegisterSyncTopic(model.SyncTopicPlugins, controller.SyncTaskPluginsOnceContext)
 	service.RegisterSyncTopic(model.SyncTopicOAuthProviders, func(context.Context) error { return oauth.LoadCustomProviders() })
+	service.RegisterSyncTopic(model.SyncTopicModelPolicies, func(context.Context) error {
+		return model.InitModelPolicyCache()
+	})
 	service.RegisterSyncTopic(model.SyncTopicModels, func(context.Context) error {
 		model.RefreshPricing()
 		// [FORK] 重建目录快照，让上架/下架变更在一个节点同步周期内于各节点生效。

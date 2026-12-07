@@ -4,6 +4,7 @@ import (
 	"maps"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -57,6 +58,38 @@ func GetPricing(c *gin.Context) {
 
 	usableGroup = service.GetUserUsableGroups(group)
 	pricing = filterPricingByUsableGroups(pricing, usableGroup)
+	// [FORK] 模型策略：广场是 pricing 的唯一数据源，在这里过滤即对广场生效。
+	// 只过滤 data 数组，vendors / group_ratio 是分组维度信息。
+	userID := 0
+	if raw, ok := c.Get("id"); ok {
+		if uid, castOK := raw.(int); castOK {
+			userID = uid
+		}
+	}
+	names := make([]string, 0, len(pricing))
+	for _, item := range pricing {
+		names = append(names, item.ModelName)
+	}
+	if kept, err := model.FilterModelsCached(
+		userID,
+		common.GetContextKeyInt(c, constant.ContextKeyUserDepartmentId),
+		common.GetContextKeyInt(c, constant.ContextKeyUserRole),
+		names,
+	); err != nil {
+		common.SysError("model policy filter failed for pricing: " + err.Error())
+	} else {
+		keep := make(map[string]struct{}, len(kept))
+		for _, name := range kept {
+			keep[name] = struct{}{}
+		}
+		filtered := make([]model.Pricing, 0, len(kept))
+		for _, item := range pricing {
+			if _, ok := keep[item.ModelName]; ok {
+				filtered = append(filtered, item)
+			}
+		}
+		pricing = filtered
+	}
 	// check groupRatio contains usableGroup
 	for group := range ratio_setting.GetGroupRatioCopy() {
 		if _, ok := usableGroup[group]; !ok {

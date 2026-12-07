@@ -262,6 +262,18 @@ func ListModels(c *gin.Context, modelType int) {
 		userModelNames = append(userModelNames, modelName)
 	}
 
+	// [FORK] 模型策略：与广场共用同一份判定。
+	if kept, err := model.FilterModelsCached(
+		c.GetInt("id"),
+		common.GetContextKeyInt(c, constant.ContextKeyUserDepartmentId),
+		common.GetContextKeyInt(c, constant.ContextKeyUserRole),
+		userModelNames,
+	); err != nil {
+		common.SysError("model policy filter failed for /v1/models: " + err.Error())
+	} else {
+		userModelNames = kept
+	}
+
 	ownerByModel := map[string]string{}
 	if len(ownerGroups) > 0 {
 		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)

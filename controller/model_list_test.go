@@ -529,3 +529,50 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
 }
+
+func TestListModelsFiltersByPolicy(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.ModelPolicy{}, &model.ModelPolicyModel{}, &model.ModelPolicyTarget{}))
+
+	require.NoError(t, db.Create(&model.User{
+		Id:       1101,
+		Username: "policy-list-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "policy-denied-model", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "policy-allowed-model", ChannelId: 1, Enabled: true},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Model{
+		{ModelName: "policy-denied-model", Status: 1},
+		{ModelName: "policy-allowed-model", Status: 1},
+	}).Error)
+
+	var denied model.Model
+	require.NoError(t, db.Where("model_name = ?", "policy-denied-model").First(&denied).Error)
+	// 默认策略 = 全部模型（缺它时判定 fail-closed，两个模型都会消失）
+	require.NoError(t, db.Create(&model.ModelPolicy{
+		Name: "默认策略", Effect: model.PolicyEffectAllow, Enabled: true,
+		TargetAll: true, AllModels: true, IsDefault: true,
+	}).Error)
+	policy := model.ModelPolicy{Name: "policy-list-deny", Effect: model.PolicyEffectDeny, Enabled: true, TargetAll: true}
+	require.NoError(t, db.Create(&policy).Error)
+	require.NoError(t, db.Create(&model.ModelPolicyModel{PolicyId: policy.Id, ModelId: denied.Id}).Error)
+	require.NoError(t, model.InitModelPolicyCache())
+	// 快照是包级全局：不清掉会漏到同包不关心策略的用例（Responses 流式计费）
+	t.Cleanup(model.ResetModelPolicyCacheForTest)
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	ctx.Set("id", 1101)
+
+	ListModels(ctx, constant.ChannelTypeOpenAI)
+
+	ids := decodeListModelsResponse(t, recorder)
+	require.NotContains(t, ids, "policy-denied-model", "被策略禁止的模型不出现在 /v1/models")
+	require.Contains(t, ids, "policy-allowed-model")
+}
