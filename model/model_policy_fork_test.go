@@ -87,9 +87,14 @@ func TestAllowsModelTable(t *testing.T) {
 			why: "role 1000 不受任何策略限制，也不受默认范围限制",
 		},
 		{
-			name: "role 100 管理员不豁免", role: common.RoleRootUser, user: 1, model: "gpt-4o", want: false,
+			name: "超级管理员豁免", role: common.RoleRootUser, user: 1, model: "gpt-4o", want: true,
 			policies: []policyFixture{{effect: PolicyEffectDeny, models: []string{"gpt-4o"}, targetAll: true}},
-			why:      "只有 role >= 1000 豁免",
+			why:      "role 100 与 1000 一样不受策略管控",
+		},
+		{
+			name: "普通管理员（10）不豁免", role: common.RoleAdminUser, user: 1, model: "gpt-4o", want: false,
+			policies: []policyFixture{{effect: PolicyEffectDeny, models: []string{"gpt-4o"}, targetAll: true}},
+			why:      "只有 role >= 100（超级管理员及以上）豁免",
 		},
 		{
 			name: "禁止策略命中目标", user: 1, role: member, model: "gpt-4o", want: false,
@@ -276,6 +281,33 @@ func TestFilterModelsKeepsOnlyAllowed(t *testing.T) {
 	assert.Equal(t, []string{"claude-3-5-sonnet"}, got)
 }
 
+// 列表出口的豁免阈值必须与 allows 同口径：role 100/1000 原样返回，role 10 仍被过滤。
+func TestFilterModelsRoleThresholdMatchesAllows(t *testing.T) {
+	setupModelPolicyTestDB(t)
+	require.NoError(t, mustModelRowErr("gpt-4o", false))
+	require.NoError(t, mustModelRowErr("claude-3-5-sonnet", false))
+	seedDefault(t, nil)
+	require.NoError(t, seedPolicy(t, policyFixture{effect: PolicyEffectDeny, models: []string{"gpt-4o"}, targetAll: true}))
+	require.NoError(t, InitModelPolicyCache())
+
+	names := []string{"gpt-4o", "claude-3-5-sonnet"}
+	cases := []struct {
+		name string
+		role int
+		want []string
+		why  string
+	}{
+		{name: "超级管理员豁免", role: common.RoleRootUser, want: names, why: "role 100 在列表出口同样不受策略限制"},
+		{name: "系统管理员豁免", role: common.RoleSystemUser, want: names, why: "role 1000 在列表出口不受策略限制"},
+		{name: "普通管理员不豁免", role: common.RoleAdminUser, want: []string{"claude-3-5-sonnet"}, why: "role 10 仍受策略管控"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, FilterModelsCached(1, 0, c.role, names), c.why)
+		})
+	}
+}
+
 func TestFilterModelsAnonymousSeesPublicPool(t *testing.T) {
 	setupModelPolicyTestDB(t)
 	require.NoError(t, mustModelRowErr("gpt-4o", false))
@@ -427,6 +459,12 @@ func TestValidatePolicySubjectsRejectsSystemAdmin(t *testing.T) {
 	setupModelPolicyTestDB(t)
 	require.NoError(t, DB.Create(&User{Id: 9, Username: "sys", Role: common.RoleSystemUser, AffCode: "aff9"}).Error)
 	assert.Error(t, ValidatePolicySubjects([]int{9}, nil), "系统管理员不进策略")
+}
+
+func TestValidatePolicySubjectsRejectsSuperAdmin(t *testing.T) {
+	setupModelPolicyTestDB(t)
+	require.NoError(t, DB.Create(&User{Id: 10, Username: "root", Role: common.RoleRootUser, AffCode: "aff10"}).Error)
+	assert.Error(t, ValidatePolicySubjects([]int{10}, nil), "超级管理员不进策略（不受管控）")
 }
 
 // 模型范围只认精确行：填了规则行或已删模型的 id，策略会静默空转，写入时必须拒绝。
@@ -581,6 +619,17 @@ func TestSystemAdminBypassesDefaultDeny(t *testing.T) {
 
 	ok := AllowsModelCached(1, 0, common.RoleSystemUser, "gpt-4o")
 	assert.True(t, ok, "role 1000 不受任何策略（含默认禁止）限制")
+}
+
+// 超级管理员同样不受任何策略限制，包括「默认全禁止」。
+func TestSuperAdminBypassesDefaultDeny(t *testing.T) {
+	setupModelPolicyTestDB(t)
+	require.NoError(t, mustModelRowErr("gpt-4o", false))
+	seedDefault(t, &defaultFixture{mode: "all", effect: PolicyEffectDeny})
+	require.NoError(t, InitModelPolicyCache())
+
+	ok := AllowsModelCached(1, 0, common.RoleRootUser, "gpt-4o")
+	assert.True(t, ok, "role 100 不受任何策略（含默认禁止）限制")
 }
 
 // 默认范围收窄到不含某模型且效果为允许时，该模型必须被收回。
