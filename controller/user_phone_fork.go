@@ -40,9 +40,17 @@ func normalizePhoneFork(raw string) (*string, error) {
 //
 // Unscoped() 是必需的：索引不过滤 deleted_at，软删用户仍占着号码，预检若只看未删除行，
 // 就会把「必然撞索引」的请求当成可通过。
-func ensurePhoneFreeWithTx(tx *gorm.DB, phone string) error {
+//
+// excludeUserId 只在编辑路径非零：排除目标自己那一行（建号传 0）。注意「与当前值相同」
+// 在调用点就先判了、不会走到预检，所以这个参数实际只兜「库里存着未归一的旧值、与归一后
+// 的新值文本不等」这种情形。
+func ensurePhoneFreeWithTx(tx *gorm.DB, phone string, excludeUserId int) error {
+	query := tx.Model(&model.User{}).Unscoped().Where("phone = ?", phone)
+	if excludeUserId > 0 {
+		query = query.Where("id <> ?", excludeUserId)
+	}
 	var count int64
-	if err := tx.Model(&model.User{}).Unscoped().Where("phone = ?", phone).Count(&count).Error; err != nil {
+	if err := query.Count(&count).Error; err != nil {
 		return err
 	}
 	if count > 0 {

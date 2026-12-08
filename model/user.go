@@ -111,7 +111,7 @@ type User struct {
 	// 指针是必需的，不是风格选择：GORM 对零值会跳过，int 的 0 永远清不掉部门，nil 才表示「未分配」。
 	// 不加 omitempty：nil 要序列化成 null，否则前端分不清「未分配」与「字段没返回」。
 	DepartmentId *int `json:"department_id" gorm:"index"`
-	// [FORK] 手机号：建号时写入，建号后不可通过任何接口修改（产品决定）。
+	// [FORK] 手机号：建号时写入，编辑路径（BFF → PUT /api/user/ 的合并编辑）可改可清空。
 	// 接口层允许缺省（自助注册、种子脚本），Web 表单的「必填」只是前端约束。
 	// 指针与 DepartmentId 同一条理由：值类型会被 Updates(struct) 当零值跳过。
 	// 唯一索引只覆盖有号码的行（NULL 之间不冲突）；不过滤 deleted_at，与旧
@@ -954,8 +954,9 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		// 合并路径单列维护，两者都不要求 proof、审计同为 user.department_update。
 		// 整行覆盖会把调用方快照里的旧部门回写，静默回滚并发发生的改归属。
 		"department_id",
-		// [FORK] 手机号建号后不可改（产品决定）。整行覆盖会写回调用方快照里的
-		// 旧值，与 department_id 同一类风险；写库层排除它，不依赖每个调用方自觉。
+		// [FORK] 手机号由合并编辑路径单列写入（与 department_id 同一种做法：键不存在不动、
+		// 显式 null 清空）。整行覆盖会写回调用方快照里的旧值，写库层排除它，
+		// 不依赖每个调用方自觉。
 		"phone",
 	).Updates(newUser).Error; err != nil {
 		return err

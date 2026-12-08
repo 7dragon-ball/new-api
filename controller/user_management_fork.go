@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -18,7 +19,7 @@ import (
 // [FORK] 合并编辑用户：PUT /api/user/ 一次请求同时写角色与部门。
 //
 // 上游 UpdateUser 只在开头加了一个分派，函数体保持原样。本文件接管 body 里
-// 带 role 或 department_id 键的请求；其余请求（含现有的纯资料编辑）一律
+// 带 role / department_id / phone 键或 management_edit 标记的请求；其余请求一律
 // 交回上游。因此这里的所有行为差异都只影响新增的合并编辑路径。
 //
 // 语义是「传了哪个键就改哪个」：department_id 显式传 null 表示清空部门，
@@ -27,6 +28,14 @@ import (
 // 不视为改部门；显式改归属请走 PUT /api/user/:id/department 或只发
 // id/role/department_id。部门不要求 step-up proof，审计同为 user.department_update；
 // 只有真正改角色才要求 admin.user.management proof。
+//
+// phone 与本文件里的 display_name / remark 同属资料列：键不存在就不动，
+// 显式 null 表示清空，字符串按建号同一套 11 位口径归一。**phone 自己也算分流键**：
+// 上游整行回写（EditWithTx）根本不写 phone，不单独认就会变成「success:true 但号码
+// 没变」。display_name 不单独认：上游控制台保存资料时也发它，放进来会把整行回写
+// 拖进这条路径，所以只发资料列的请求由 BFF 带 management_edit 标记说明「这是合并
+// 编辑」——借一个同值的 department_id 也能进来，但那样会把调用方快照里的旧部门写
+// 回去（见 updateUserManagement 里的部门段）。
 
 // handleUserManagementUpdate 在接管时返回 true（已写完响应），否则返回 false
 // 让上游继续。分流要读 body 判键，而上游用 common.DecodeJson 读一次即尽，
@@ -48,7 +57,11 @@ func handleUserManagementUpdate(c *gin.Context) bool {
 	}
 	_, hasRole := keys["role"]
 	_, hasDepartment := keys["department_id"]
-	if !hasRole && !hasDepartment {
+	// 纯资料编辑（只发 display_name / phone）两个键都没有，由 BFF 带显式标记进入。
+	_, hasManagementEdit := keys["management_edit"]
+	// phone 单独也认：上游整行回写不写 phone，不接管就是「提示已保存、回读没变」。
+	_, hasPhone := keys["phone"]
+	if !hasRole && !hasDepartment && !hasManagementEdit && !hasPhone {
 		return false
 	}
 
@@ -64,6 +77,7 @@ func handleUserManagementUpdate(c *gin.Context) bool {
 func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[string]common.RawMessage) {
 	_, hasRole := keys["role"]
 	departmentRaw, hasDepartment := keys["department_id"]
+	_, hasPhone := keys["phone"]
 	// 整对象回写会带上调用方此前读到的 department_id；它落后于并发改归属时，
 	// 写回会把部门静默改脏且不留审计。这类请求只按资料列与角色处理，部门一律忽略。
 	if _, wholeObject := keys["username"]; hasDepartment && wholeObject {
@@ -112,6 +126,27 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 			return
 		}
 		departmentID = &parsed
+	}
+	// 手机号：显式 null 清空，字符串与建号同一套归一（空串/纯空白也归一成「没有号码」）。
+	// 格式校验放在任何写库之前，失败时整笔请求不落库。
+	// 不要求 step-up：号码在本仓库与 token-master 都不是凭据（没有手机号登录/找回），
+	// 改号也不推进 auth_version。若将来在任一系统里成为凭据，两侧必须同时加 proof。
+	// 整对象回写里出现的 phone 照写（与 display_name / remark 同口径，不像
+	// department_id 那样当旧快照忽略）：目前没有客户端同时发 username 与 phone，
+	// 真出现时按 last-write-wins 接受——审计只记列名，区分不了「故意改号」和
+	// 「把快照里的旧号码写回去」。
+	var phoneToWrite *string
+	if hasPhone {
+		phoneRaw := ""
+		if updatedUser.Phone != nil {
+			phoneRaw = *updatedUser.Phone
+		}
+		normalized, err := normalizePhoneFork(phoneRaw)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "PHONE_INVALID"})
+			return
+		}
+		phoneToWrite = normalized
 	}
 	roleChanged := hasRole && updatedUser.Role != 0 && updatedUser.Role != originUser.Role
 	if roleChanged {
@@ -209,6 +244,8 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 	}
 	// 部门是否真的变化在事务内按当前行判定，避免拿事务外快照比较出错。
 	departmentChanged := false
+	// 手机号同理：并发的另一次编辑可能已改过号码，是否写入按事务内当前行判。
+	phoneChanged := false
 
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
@@ -251,6 +288,31 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 				departmentChanged = true
 			}
 		}
+		if hasPhone {
+			var current struct{ Phone *string }
+			if err := tx.Model(&model.User{}).Where("id = ?", updatedUser.Id).
+				Select("phone").First(&current).Error; err != nil {
+				return err
+			}
+			same := phoneToWrite == nil && current.Phone == nil
+			if phoneToWrite != nil && current.Phone != nil {
+				same = *phoneToWrite == *current.Phone
+			}
+			if !same {
+				// 预检与写入同事务：并发窗口由 uk_users_phone 兜住（下面映射成 PHONE_TAKEN）。
+				if phoneToWrite != nil {
+					if err := ensurePhoneFreeWithTx(tx, *phoneToWrite, updatedUser.Id); err != nil {
+						return err
+					}
+				}
+				// 与部门同一写法：单列 Update 不会把 nil 当零值跳过，清空能落成 NULL。
+				if err := tx.Model(&model.User{}).Where("id = ?", updatedUser.Id).
+					Update("phone", phoneToWrite).Error; err != nil {
+					return err
+				}
+				phoneChanged = true
+			}
+		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, effectiveRole, updatedUser.AdminPermissions)
 		authzTouched = touched
 		if err != nil {
@@ -263,6 +325,12 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 		}
 		return nil
 	}); err != nil {
+		// [FORK] 手机号并发占用：预检命中与唯一索引兜住的两路都映射成同一个业务码，
+		// 与建号（CreateUser）一致。漏掉的话客户端收到 500 而不是可照着改表单的失败。
+		if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
+			common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -333,11 +401,14 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 			"id": updatedUser.Id, "department_id": auditDepartmentID,
 		})
 	}
-	if len(profileUpdates) > 0 || updatedUser.AdminPermissions != nil {
+	if len(profileUpdates) > 0 || phoneChanged || updatedUser.AdminPermissions != nil {
 		// 审计只记列名，不记值；group 会改变计费与可用模型，必须可追溯。
-		changedFields := make([]string, 0, len(profileUpdates)+1)
+		changedFields := make([]string, 0, len(profileUpdates)+2)
 		for column := range profileUpdates {
 			changedFields = append(changedFields, column)
+		}
+		if phoneChanged {
+			changedFields = append(changedFields, "phone")
 		}
 		if updatedUser.AdminPermissions != nil {
 			changedFields = append(changedFields, "admin_permissions")

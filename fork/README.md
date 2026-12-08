@@ -211,8 +211,20 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
 - **不过滤 `deleted_at`**：软删用户仍占着号码，与原 `user_profile_phone_key` 一致。
 - **`UpdateWithTx` 的 `Omit` 列表必须含 `"phone"`**：该路径用 `Updates(struct)` 整行覆盖，
   GORM 会写入**非 nil** 指针，不排除就会把调用方快照里的旧号码写回。
-- **编辑路径不写 phone**：产品决定建号后手机号不可改，`user_management_fork.go` 的
-  `profileUpdates` 与 `EditWithTx` 的 updates map 都不含它，请求体里带了也忽略。
+- **编辑路径可改手机号，走合并编辑**：`user_management_fork.go` 把 `phone` 当资料列处理 ——
+  键不存在完全不动、显式 `null` 清空、字符串按建号同一套 11 位口径归一，格式错误在任何写库
+  之前拒掉；占用预检（`Unscoped()`，排除目标自己）与写入同事务，唯一索引兜住并发。
+  改号不推进 `auth_version`、也不要求 step-up：号码在本仓库与 token-master 都不是凭据
+  （没有手机号登录/找回，BFF 改号也不申请 proof）；审计 `changed_fields` 里记 `phone`，
+  不记值。若将来在任一系统里成为凭据，两侧要同时加 proof。
+  **分流认 `role` / `department_id` / `phone` 键，外加一个显式标记 `management_edit: true`**：
+  `phone` 单独也认，因为上游整行回写（`EditWithTx`）根本不写 phone，不认就是
+  「返回 success 但号码没变」；`display_name` 不单独认 —— 上游控制台保存资料时也发它，
+  放进来会把整行回写拖进这条路径，所以只发 `display_name` 的纯资料编辑由 BFF 带
+  `management_edit` 标记进入。标记本身不被当成任何字段写入；不带标记的老请求行为不变。
+  **进了合并编辑后 `phone` 照写**（与 `display_name` / `remark` 同口径，不像 `department_id`
+  那样被当作旧快照忽略）：目前没有客户端同时发 `username` 与 `phone`，真出现时是
+  last-write-wins —— 审计只记列名，区分不了「故意改号」与「回写旧快照」。
 - **错误码**：`PHONE_INVALID` / `PHONE_TAKEN`，与 `CreateUser` 其它业务失败（含「部门不存在」）
   同一口径：HTTP 200 + `success:false`。web 控制台按 `message_key` 翻译（`message` 保持英文），
   BFF 按 `code` 映射。

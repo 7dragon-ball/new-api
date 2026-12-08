@@ -680,8 +680,9 @@ func GetUserModels(c *gin.Context) {
 }
 
 func UpdateUser(c *gin.Context) {
-	// [FORK] 合并编辑用户（角色 / 部门）见 user_management_fork.go：body 带
-	// role 或 department_id 键时由它接管，其余请求继续走下面的上游原逻辑。
+	// [FORK] 合并编辑用户（角色 / 部门 / 资料列）见 user_management_fork.go：body 带
+	// role / department_id / phone 键或 management_edit 标记时由它接管，其余请求
+	// 继续走下面的上游原逻辑。
 	// 上游函数体保持原样，升级时不会有大规模冲突。
 	if handleUserManagementUpdate(c) {
 		return
@@ -1087,7 +1088,7 @@ func CreateUser(c *gin.Context) {
 		Role:        user.Role, // 保持管理员设置的角色
 		// [FORK] 部门归属随建号一并写上游，与 users 同一事务
 		DepartmentId: user.DepartmentId,
-		// [FORK] 手机号同一事务写入，建号后不可改
+		// [FORK] 手机号同一事务写入（编辑路径另走合并编辑，见 user_management_fork.go）
 		Phone: phone,
 	}
 	// [FORK] 部门存在性校验与建号放进同一事务，被拒时 users 表不得新增行。
@@ -1100,7 +1101,7 @@ func CreateUser(c *gin.Context) {
 		}
 		// [FORK] 手机号唯一性预检，与建号同一事务
 		if phone != nil {
-			if err := ensurePhoneFreeWithTx(tx, *phone); err != nil {
+			if err := ensurePhoneFreeWithTx(tx, *phone, 0); err != nil {
 				return err
 			}
 		}
