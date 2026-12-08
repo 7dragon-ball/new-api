@@ -247,6 +247,25 @@ func TestUpdateSelfKeepsSamePhone(t *testing.T) {
 	assert.Equal(t, phone, *stored.Phone)
 }
 
+// 个人中心回显：GetSelf 必须带上手机号，这是写路径之外的另一半需求。
+func TestGetSelfReturnsPhone(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	phone := "13956026852"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
+
+	response := securityEnrollmentRequest(http.MethodGet, "/api/user/self", "", "", identity, GetSelf)
+	var result struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Phone *string `json:"phone"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+	require.NotNil(t, result.Data.Phone)
+	assert.Equal(t, phone, *result.Data.Phone)
+}
+
 // 格式错误：业务失败沿用 HTTP 200 + success:false，号码保持原值。
 func TestUpdateSelfRejectsInvalidPhone(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)

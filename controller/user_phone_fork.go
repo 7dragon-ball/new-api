@@ -40,22 +40,15 @@ func normalizePhoneFork(raw string) (*string, error) {
 //
 // Unscoped() 是必需的：索引不过滤 deleted_at，软删用户仍占着号码，预检若只看未删除行，
 // 就会把「必然撞索引」的请求当成可通过。
-func ensurePhoneFreeWithTx(tx *gorm.DB, phone string) error {
-	var count int64
-	if err := tx.Model(&model.User{}).Unscoped().Where("phone = ?", phone).Count(&count).Error; err != nil {
-		return err
+//
+// excludeUserID > 0 时允许号码仍属于该用户：自助改号重复提交当前号码不应被误判成占用。
+func ensurePhoneFreeWithTx(tx *gorm.DB, phone string, excludeUserID int) error {
+	query := tx.Model(&model.User{}).Unscoped().Where("phone = ?", phone)
+	if excludeUserID > 0 {
+		query = query.Where("id <> ?", excludeUserID)
 	}
-	if count > 0 {
-		return ErrPhoneTakenFork
-	}
-	return nil
-}
-
-// ensurePhoneFreeExceptUserWithTx 与 ensurePhoneFreeWithTx 同口径，但允许号码仍属于 userId 自己：
-// 自助改号重复提交当前号码时不应被预检误判成占用。软删用户仍占号，所以同样 Unscoped。
-func ensurePhoneFreeExceptUserWithTx(tx *gorm.DB, phone string, userId int) error {
 	var count int64
-	if err := tx.Model(&model.User{}).Unscoped().Where("phone = ? AND id <> ?", phone, userId).Count(&count).Error; err != nil {
+	if err := query.Count(&count).Error; err != nil {
 		return err
 	}
 	if count > 0 {
@@ -71,7 +64,7 @@ func ensurePhoneFreeExceptUserWithTx(tx *gorm.DB, phone string, userId int) erro
 func updateSelfPhoneFork(userId int, phone *string) error {
 	return model.DB.Transaction(func(tx *gorm.DB) error {
 		if phone != nil {
-			if err := ensurePhoneFreeExceptUserWithTx(tx, *phone, userId); err != nil {
+			if err := ensurePhoneFreeWithTx(tx, *phone, userId); err != nil {
 				return err
 			}
 		}

@@ -1128,7 +1128,7 @@ func CreateUser(c *gin.Context) {
 		}
 		// [FORK] 手机号唯一性预检，与建号同一事务
 		if phone != nil {
-			if err := ensurePhoneFreeWithTx(tx, *phone); err != nil {
+			if err := ensurePhoneFreeWithTx(tx, *phone, 0); err != nil {
 				return err
 			}
 		}

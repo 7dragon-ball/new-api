@@ -2003,6 +2003,7 @@
     "Department still has {{count}} users": "В отделе всё ещё {{count}} пользователей",
     "Phone number is already used by another user": "Этот номер телефона уже используется другим пользователем",
     "Phone number must be 11 digits": "Номер телефона должен содержать 11 цифр",
+    "Phone number change": "Изменение номера телефона",
     "Deploy your own gateway and start routing requests through your configured upstream services.": "Разверните собственный шлюз и начните маршрутизировать запросы через настроенные вышестоящие сервисы.",
     "Deployment created successfully": "Развертывание создано успешно",
     "Deployment details": "Детали развертывания",

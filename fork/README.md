@@ -214,9 +214,14 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
 - **管理端编辑路径不写 phone**：`user_management_fork.go` 的 `profileUpdates` 与 `EditWithTx`
   的 updates map 都不含它，请求体里带了也忽略。
 - **自助改号走 `PUT /api/user/self`**：`UpdateSelf` 识别请求体里的 `phone`，归一并做事务内
-  查重（`ensurePhoneFreeExceptUserWithTx`，排除自己，重复提交当前号码不算冲突），成功后写
-  `user.phone_update` 审计。产品决定不验短信、不验归属；DB 写方仍只有本仓库 Go 代码。
-  `buildSelfUserData` / `GetSelfUserById` 同时回显 phone，供个人中心展示。
+  查重（`ensurePhoneFreeWithTx` 传 `excludeUserID`，排除自己，重复提交当前号码不算冲突），成功后写
+  `user.phone_update` 审计（模板见 `controller/audit.go` 与 `web/.../usage-logs/lib/format.ts`）。
+  产品决定不验短信、不验归属，因此该路径不要求 security proof、不发安全通知；这条口径的前提是
+  **phone 只用于展示，不得作为登录、找回或 2FA 因子**——哪天它进入认证链路，必须先补归属验证、
+  step-up 与安全通知，不能沿用当前实现。DB 写方仍只有本仓库 Go 代码。
+  `buildSelfUserData` / `GetSelfUserById` 同时回显 phone（登录与 refresh 响应同样带出），供个人中心展示。
+  该分支只处理 `phone`：同一请求里同时带 `display_name`、`username` 或 `sidebar_modules` 等其他字段时，
+  按现有分支优先级只生效一个，不会合并更新。
 - **错误码**：`PHONE_INVALID` / `PHONE_TAKEN`，与 `CreateUser` 其它业务失败（含「部门不存在」）
   同一口径：HTTP 200 + `success:false`。web 控制台按 `message_key` 翻译（`message` 保持英文），
   BFF 按 `code` 映射。
