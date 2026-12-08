@@ -363,8 +363,8 @@ func buildPolicyViews(policies []model.ModelPolicy, ids []int) ([]policyViewMode
 	userByID := make(map[int]string, len(userIds))
 	if len(userIds) > 0 {
 		var rows []model.User
-		// 系统管理员不进策略，历史数据里即使有也不展示，与 compileCustomPolicies 同口径。
-		if err := model.DB.Select("id", "username").Where("id IN ? AND role < ?", userIds, common.RoleSystemUser).Find(&rows).Error; err != nil {
+		// 超级管理员及以上不进策略，历史数据里即使有也不展示，与 compileCustomPolicies 同口径。
+		if err := model.DB.Select("id", "username").Where("id IN ? AND role < ?", userIds, common.RoleRootUser).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -375,7 +375,7 @@ func buildPolicyViews(policies []model.ModelPolicy, ids []int) ([]policyViewMode
 	// 当页没有这类策略时不必 COUNT 全表用户。
 	var allMemberCount int64
 	if slices.ContainsFunc(policies, func(p model.ModelPolicy) bool { return p.TargetAll }) {
-		if err := model.DB.Model(&model.User{}).Where("role < ?", common.RoleSystemUser).Count(&allMemberCount).Error; err != nil {
+		if err := model.DB.Model(&model.User{}).Where("role < ?", common.RoleRootUser).Count(&allMemberCount).Error; err != nil {
 			return nil, err
 		}
 	}
@@ -384,7 +384,7 @@ func buildPolicyViews(policies []model.ModelPolicy, ids []int) ([]policyViewMode
 	deptMembers := make(map[int][]int, len(deptIds))
 	if len(deptIds) > 0 {
 		var rows []model.User
-		if err := model.DB.Select("id", "department_id").Where("department_id IN ? AND role < ?", deptIds, common.RoleSystemUser).Find(&rows).Error; err != nil {
+		if err := model.DB.Select("id", "department_id").Where("department_id IN ? AND role < ?", deptIds, common.RoleRootUser).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -480,7 +480,7 @@ func buildPolicyViews(policies []model.ModelPolicy, ids []int) ([]policyViewMode
 		}
 		// 受影响人数：直接勾选的用户 ∪ 各部门成员，按 user id 去重。
 		if view.TargetAll {
-			// 全部成员 = 平台上所有非系统管理员（系统管理员不进策略）。
+			// 全部成员 = 平台上所有非超级管理员及以上（他们不进策略）。
 			view.TargetMemberCount = int(allMemberCount)
 		} else {
 			seen := make(map[int]struct{}, len(view.Targets))

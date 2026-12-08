@@ -18,6 +18,9 @@ import (
 // 判定只有这一份实现，四个出口（Distribute 拦截、/api/pricing、/v1/models、
 // /api/user/models）共用，避免「广场看得见、一调就 403」的口径分叉。
 //
+// 超级管理员（100）与系统管理员（1000）不受策略管控：平台模型对他们全局可用，
+// 他们也不可作为策略的适用对象（见 allows / FilterModelsCached / ValidatePolicySubjects）。
+//
 // 可用范围 = 默认策略范围 + 命中的允许策略（并集） − 命中的禁止策略；
 // 同一模型被允许与禁止同时命中时禁止优先，都没命中则回落默认策略。
 //
@@ -138,7 +141,7 @@ func (s *modelPolicySnapshot) defaultAllows(modelName string) bool {
 
 // allows 是全部判定的唯一实现，语义见文件头。
 func (s *modelPolicySnapshot) allows(userId, departmentId, role int, modelName string) bool {
-	if role >= common.RoleSystemUser {
+	if role >= common.RoleRootUser {
 		return true
 	}
 	denied, granted := false, false
@@ -286,7 +289,7 @@ func compileCustomPolicies(policies []ModelPolicy) ([]compiledModelPolicy, error
 		return nil, err
 	}
 
-	// 只保留仍存在的用户（未软删、非系统管理员）与部门。
+	// 只保留仍存在的用户（未软删、非超级管理员及以上）与部门。
 	userIDs := make(map[int]struct{})
 	deptIDs := make(map[int]struct{})
 	var subjectUsers []int
@@ -300,7 +303,7 @@ func compileCustomPolicies(policies []ModelPolicy) ([]compiledModelPolicy, error
 	}
 	if len(subjectUsers) > 0 {
 		var rows []User
-		if err := DB.Select("id", "role").Where("id IN ? AND role < ?", subjectUsers, common.RoleSystemUser).Find(&rows).Error; err != nil {
+		if err := DB.Select("id", "role").Where("id IN ? AND role < ?", subjectUsers, common.RoleRootUser).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, u := range rows {
@@ -397,12 +400,10 @@ func AllowsModelCached(userId, departmentId, role int, modelName string) bool {
 }
 
 // FilterModelsCached 按允许集合过滤一批模型名，保持入参顺序。快照未发布时原样返回。
+// 角色豁免不在这里另判一份：走 allows，否则阈值会有两处副本。
 func FilterModelsCached(userId, departmentId, role int, names []string) []string {
 	snapshot := modelPolicySnapshotPtr.Load()
 	if snapshot == nil {
-		return names
-	}
-	if role >= common.RoleSystemUser {
 		return names
 	}
 	kept := make([]string, 0, len(names))
@@ -593,12 +594,12 @@ func DeleteModelPolicy(id int) error {
 	})
 }
 
-// ValidatePolicySubjects 校验适用对象存在：用户需 role < 1000，部门需存在。
+// ValidatePolicySubjects 校验适用对象存在：用户需 role < 100（超级管理员及以上不受策略管控，不可作为对象），部门需存在。
 func ValidatePolicySubjects(userIds, deptIds []int) error {
 	uniqueUsers := slices.Compact(slices.Sorted(slices.Values(userIds)))
 	if len(uniqueUsers) > 0 {
 		var count int64
-		if err := DB.Model(&User{}).Where("id IN ? AND role < ?", uniqueUsers, common.RoleSystemUser).Count(&count).Error; err != nil {
+		if err := DB.Model(&User{}).Where("id IN ? AND role < ?", uniqueUsers, common.RoleRootUser).Count(&count).Error; err != nil {
 			return err
 		}
 		if int(count) != len(uniqueUsers) {
