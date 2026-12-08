@@ -2004,6 +2004,7 @@
     "Phone number is already used by another user": "Số điện thoại này đã được người dùng khác sử dụng",
     "Phone number must be 11 digits": "Số điện thoại phải có 11 chữ số",
     "Phone number change": "Thay đổi số điện thoại",
+    "The phone number must be updated separately from other profile fields": "Số điện thoại phải được cập nhật riêng, không kèm các trường hồ sơ khác",
     "Deploy your own gateway and start routing requests through your configured upstream services.": "Triển khai cổng riêng của bạn và bắt đầu định tuyến yêu cầu qua các dịch vụ thượng nguồn đã cấu hình.",
     "Deployment created successfully": "Tạo triển khai thành công",
     "Deployment details": "Chi tiết triển khai",

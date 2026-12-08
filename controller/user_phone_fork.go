@@ -18,9 +18,10 @@ const phoneForkTrimChars = " \t\r\n　 "
 
 var ErrInvalidPhoneFork = common.NewMessage("Phone number must be 11 digits")
 var ErrPhoneTakenFork = common.NewMessage("Phone number is already used by another user")
+var ErrPhoneMixedFieldsFork = common.NewMessage("The phone number must be updated separately from other profile fields")
 
 // normalizePhoneFork 归一建号请求里的手机号。
-// 返回 nil 表示「没有手机号」——空串与纯空白都归一成 nil，不是 ”（空串会占唯一索引）。
+// 返回 nil 表示「没有手机号」——空串与纯空白都归一成 nil，而不是空串（空串会占唯一索引）。
 func normalizePhoneFork(raw string) (*string, error) {
 	trimmed := strings.Trim(raw, phoneForkTrimChars)
 	if trimmed == "" {

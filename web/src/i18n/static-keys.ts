@@ -829,8 +829,11 @@ export const STATIC_I18N_KEYS = [
   'This external account is already bound.',
   'This email address is already in use.',
   'Account password change',
-  // [FORK] 自助改号审计模板（PUT /api/user/self）
+  // [FORK] 自助改号审计模板与校验错误（PUT /api/user/self）
   'Phone number change',
+  'Phone number must be 11 digits',
+  'Phone number is already used by another user',
+  'The phone number must be updated separately from other profile fields',
   'Account binding request',
   'Account binding',
   'Account unlinking',

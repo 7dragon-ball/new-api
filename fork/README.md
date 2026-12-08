@@ -216,15 +216,21 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
 - **自助改号走 `PUT /api/user/self`**：`UpdateSelf` 识别请求体里的 `phone`，归一并做事务内
   查重（`ensurePhoneFreeWithTx` 传 `excludeUserID`，排除自己，重复提交当前号码不算冲突），成功后写
   `user.phone_update` 审计（模板见 `controller/audit.go` 与 `web/.../usage-logs/lib/format.ts`）。
+  **失败尝试同样落审计**：`success:false` 与 `code` 写在 defer 里，覆盖校验失败、号码被占与写库失败。
   产品决定不验短信、不验归属，因此该路径不要求 security proof、不发安全通知；这条口径的前提是
   **phone 只用于展示，不得作为登录、找回或 2FA 因子**——哪天它进入认证链路，必须先补归属验证、
   step-up 与安全通知，不能沿用当前实现。DB 写方仍只有本仓库 Go 代码。
   `buildSelfUserData` / `GetSelfUserById` 同时回显 phone（登录与 refresh 响应同样带出），供个人中心展示。
-  该分支只处理 `phone`：同一请求里同时带 `display_name`、`username` 或 `sidebar_modules` 等其他字段时，
-  按现有分支优先级只生效一个，不会合并更新。
-- **错误码**：`PHONE_INVALID` / `PHONE_TAKEN`，与 `CreateUser` 其它业务失败（含「部门不存在」）
-  同一口径：HTTP 200 + `success:false`。web 控制台按 `message_key` 翻译（`message` 保持英文），
-  BFF 按 `code` 映射。
+- **`phone` 必须单独提交**：与 `username`、`display_name`、`password`、`sidebar_modules`、`language`
+  同现时返回 `PHONE_CONFLICT`（`field` 指出冲突字段），不再按分支优先级只生效一个而静默丢字段。
+  唯一例外是空值：`password: ""` / `null` 不算冲突。未知字段（`email`、`id`、`quota` 等）仍按原逻辑
+  忽略，兼容整对象回填的客户端。
+- **`{"phone":null}` 与 `""`、纯空白都表示解绑**：归一为 NULL，不占唯一索引。
+- **错误码**：`PHONE_INVALID` / `PHONE_TAKEN` / `PHONE_CONFLICT`，与 `CreateUser` 其它业务失败
+  （含「部门不存在」）同一口径：HTTP 200 + `success:false`。web 控制台按 `message_key` 翻译
+  （`message` 保持英文），BFF 按 `code` 映射。
+- **已知缺口**：`PHONE_TAKEN` 使任意登录用户能枚举号码是否已注册（逐个提交观察错误码）。不验归属
+  的产品决定下没有更窄的口径；若号码未来承载任何认证语义，需先补归属验证再收紧。
 - **持久化从哪里来**：`users.phone` 由 AutoMigrate 建列与索引，**不需要 goose 迁移**。
   针对 AutoMigrate 所建表的 `ALTER TABLE` 不能放进 goose——goose 在 AutoMigrate 之前跑，
   空库上表还不存在；给它加 `to_regclass` 守卫又会被 goose 记为已应用、约束永久缺失。
@@ -1532,7 +1538,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 |---|---|
 | `model/department_fork.go` | `Department` 模型、名字归一与校验、`LockDepartmentWithTx` / `EnsureDepartmentExistsWithTx` |
 | `model/user_phone_fork.go` | `IsPhoneDuplicate`：只认 `uk_users_phone` 唯一索引冲突（PG 看约束名、SQLite 看错误文本） |
-| `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验、`ensurePhoneFreeWithTx` 事务内预检（`excludeUserID` 供自助改号排除自己）、`updateSelfPhoneFork` 写号、两条 `common.Message` 错误 |
+| `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验、`ensurePhoneFreeWithTx` 事务内预检（`excludeUserID` 供自助改号排除自己）、`updateSelfPhoneFork` 写号、三条 `common.Message` 错误（含 `PHONE_CONFLICT` 的混合字段报错） |
 | `model/goose_fork.go` | 内嵌 PG 迁移的 goose 集成：`Provider.Up()`、非 PG 库直接拒绝 |
 | `migrations/embed.go` | 内嵌 `migrations/postgres/*.sql`，导出 `migrations.Postgres` |
 | `migrations/postgres/20261117160000_create_department.sql` | 部门表建表迁移（仅 PG） |
@@ -1590,7 +1596,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 372 处、110 个文件（含本分支新增，见「十二」～「二十三」；口径见文末 `grep`）：
+**Go**：当前共 373 处、110 个文件（含本分支新增，见「十二」～「二十三」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -1603,10 +1609,10 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `model/channel_ability_fork.go` | 9 |
 | `relaykit/types/error.go` | 7 |
 | `model/channel_ability_fork_test.go` | 7 |
+| `main.go` | 7 |
 | `router/api-router.go` | 6 |
 | `model/user_last_called_fork_test.go` | 6 |
 | `model/department_fork.go` | 6 |
-| `main.go` | 6 |
 | `controller/department_fork.go` | 6 |
 | `service/channel_affinity.go` | 5 |
 | `service/auth_session_device_fork_test.go` | 5 |
@@ -1640,8 +1646,9 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/user_multi_root_fork_test.go` | 3 |
 | `controller/user_management_fork.go` | 3 |
 | `controller/token_test.go` | 3 |
+| `controller/audit.go` | 3 |
 | `controller/login_verification.go` | 3 |
-| `common/init.go`、`controller/audit.go`、`controller/auth_flow_test.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`controller/user_unified_update_fork_test.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
+| `common/init.go`、`controller/auth_flow_test.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`controller/user_unified_update_fork_test.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
 | `common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 
@@ -1649,14 +1656,14 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 grep -rn "\[FORK\]" --include="*.go" .
 ```
 
-**web/（前端）**：当前共 23 处、18 个文件。上游 `web/` 原本一处标记都没有（本 fork 早先只改 i18n
+**web/（前端）**：当前共 26 处、19 个文件。上游 `web/` 原本一处标记都没有（本 fork 早先只改 i18n
 与类型联合，未标），自「十六」角色四档对齐起才首次给页面组件加标记，故单独统计：
 
 | 文件 | 处数 |
 |---|---|
 | `features/usage-logs/audit/lib/audit-details.ts` | 4 |
-| `lib/roles.ts`、`features/users/constants.ts` | 各 2 |
-| `i18n/static-keys.ts`、`lib/admin-permissions.ts`、`components/profile-dropdown.tsx`、`features/users/components/{data-table-row-actions,users-mutate-drawer}.tsx`、`features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、`features/model-pricing/api.ts`、`features/system-info/hooks/use-node-sync.ts`、`features/system-settings/request-policies/related-policy-link.tsx`、`features/usage-logs/components/usage-logs-provider.tsx`、`routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`、`routes/_authenticated/system-settings/route.tsx` | 各 1 |
+| `lib/roles.ts`、`features/users/constants.ts`、`i18n/static-keys.ts`、`features/users/components/data-table-row-actions.tsx` | 各 2 |
+| `lib/admin-permissions.ts`、`components/profile-dropdown.tsx`、`features/users/components/users-mutate-drawer.tsx`、`features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、`features/model-pricing/api.ts`、`features/system-info/hooks/use-node-sync.ts`、`features/system-settings/request-policies/related-policy-link.tsx`、`features/usage-logs/components/usage-logs-provider.tsx`、`features/usage-logs/lib/format.ts`、`routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`、`routes/_authenticated/system-settings/route.tsx` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.ts" --include="*.tsx" web/src

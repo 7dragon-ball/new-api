@@ -828,6 +828,55 @@ func UpdateSelf(c *gin.Context) {
 		password, isString := value.(string)
 		passwordRequested = !isString || password != ""
 	}
+	// [FORK] 自助更换手机号：不验短信、不验归属（产品决定）。归一与查重沿用建号规则，
+	// 唯一索引兜住并发；UpdateWithTx 的整行覆盖显式排除 phone，所以必须在这里单独写库。
+	// phone 必须单独提交：与 username/display_name/password/sidebar_modules/language 同现时
+	// 直接报错，避免命中其他早退分支后这些字段被静默丢弃（未知字段仍按原逻辑忽略）。
+	if phoneValue, phoneExists := requestData["phone"]; phoneExists {
+		phoneSucceeded := false
+		defer func() {
+			recordUserSecurityAudit(c, c.GetInt("id"), "user.phone_update", map[string]any{"success": phoneSucceeded})
+		}()
+		for _, field := range []string{"username", "display_name", "password", "sidebar_modules", "language"} {
+			if _, exists := requestData[field]; !exists || (field == "password" && !passwordRequested) {
+				continue
+			}
+			c.Set("security_error_code", "PHONE_CONFLICT")
+			common.ApiErrorStatus(c, http.StatusOK, ErrPhoneMixedFieldsFork, gin.H{"code": "PHONE_CONFLICT", "field": field})
+			return
+		}
+		var phone *string
+		if phoneValue != nil {
+			phoneStr, isString := phoneValue.(string)
+			if !isString {
+				c.Set("security_error_code", "PHONE_INVALID")
+				common.ApiErrorStatus(c, http.StatusOK, ErrInvalidPhoneFork, gin.H{"code": "PHONE_INVALID"})
+				return
+			}
+			var err error
+			phone, err = normalizePhoneFork(phoneStr)
+			if err != nil {
+				c.Set("security_error_code", "PHONE_INVALID")
+				common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "PHONE_INVALID"})
+				return
+			}
+		}
+		userId := c.GetInt("id")
+		if err := updateSelfPhoneFork(userId, phone); err != nil {
+			if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
+				c.Set("security_error_code", "PHONE_TAKEN")
+				common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
+				return
+			}
+			c.Set("security_error_code", "PHONE_UPDATE_FAILED")
+			common.ApiError(c, err)
+			return
+		}
+		phoneSucceeded = true
+		common.ApiSuccessT(c, "Update successful", gin.H{"phone": phone})
+		return
+	}
+
 	succeeded, notificationFailed := false, false
 	if passwordRequested {
 		defer func() {
@@ -887,33 +936,6 @@ func UpdateSelf(c *gin.Context) {
 	}
 
 	// 原有的用户信息更新逻辑
-	// [FORK] 自助更换手机号：不验短信、不验归属（产品决定）。归一与查重沿用建号规则，
-	// 唯一索引兜住并发；UpdateWithTx 的整行覆盖显式排除 phone，所以必须在这里单独写库。
-	if phoneValue, phoneExists := requestData["phone"]; phoneExists && !passwordRequested {
-		phoneStr, isString := phoneValue.(string)
-		if !isString {
-			common.ApiErrorT(c, "Invalid parameters")
-			return
-		}
-		phone, err := normalizePhoneFork(phoneStr)
-		if err != nil {
-			common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "PHONE_INVALID"})
-			return
-		}
-		userId := c.GetInt("id")
-		if err := updateSelfPhoneFork(userId, phone); err != nil {
-			if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
-				common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
-				return
-			}
-			common.ApiError(c, err)
-			return
-		}
-		recordUserSecurityAudit(c, userId, "user.phone_update", map[string]any{"success": true})
-		common.ApiSuccessT(c, "Update successful", gin.H{"phone": phone})
-		return
-	}
-
 	var user model.User
 	requestDataBytes, err := common.Marshal(requestData)
 	if err != nil {

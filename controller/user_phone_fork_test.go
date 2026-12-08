@@ -330,3 +330,83 @@ func TestUpdateSelfClearsPhoneWithBlank(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, stored.Phone)
 }
+
+// JSON null 与空串等价：解绑并落 NULL。
+func TestUpdateSelfClearsPhoneWithNull(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	phone := "13956026852"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
+
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":null}`, "", identity, UpdateSelf)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	assert.Nil(t, stored.Phone)
+}
+
+// phone 必须单独提交：与其它资料字段同现时报错，而不是命中早退分支后把 phone 静默丢掉。
+func TestUpdateSelfRejectsMixedPhoneFields(t *testing.T) {
+	cases := []struct {
+		name  string
+		field string
+		body  string
+	}{
+		{"display_name", "display_name", `{"phone":"13956026852","display_name":"新名字"}`},
+		{"username", "username", `{"phone":"13956026852","username":"rename-me"}`},
+		{"password", "password", `{"phone":"13956026852","password":"new-password-123"}`},
+		{"sidebar_modules", "sidebar_modules", `{"phone":"13956026852","sidebar_modules":"{}"}`},
+		{"language", "language", `{"phone":"13956026852","language":"en"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			user, identity := setupSecurityEnrollmentTest(t)
+			originalUsername, originalDisplayName := user.Username, user.DisplayName
+
+			response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+				tc.body, "", identity, UpdateSelf)
+			var result struct {
+				Success bool   `json:"success"`
+				Code    string `json:"code"`
+				Field   string `json:"field"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			assert.False(t, result.Success)
+			assert.Equal(t, http.StatusOK, response.Code)
+			assert.Equal(t, "PHONE_CONFLICT", result.Code)
+			assert.Equal(t, tc.field, result.Field)
+
+			stored, err := model.GetUserById(user.Id, false)
+			require.NoError(t, err)
+			assert.Nil(t, stored.Phone, "冲突时不得写入号码")
+			assert.Equal(t, originalUsername, stored.Username)
+			assert.Equal(t, originalDisplayName, stored.DisplayName)
+		})
+	}
+}
+
+// 唯一索引兜住并发写入：绕过预检直接插入同号，第二个必须失败且被判为号码冲突。
+func TestIsPhoneDuplicateDetectsUniqueViolation(t *testing.T) {
+	setupSecurityEnrollmentTest(t)
+	phone := "13800138000"
+	first := &model.User{
+		Username: "phone-unique-first", Password: "password-123", DisplayName: "First",
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default",
+		AffCode: "phone-unique-first", Phone: &phone,
+	}
+	require.NoError(t, model.DB.Create(first).Error)
+
+	second := &model.User{
+		Username: "phone-unique-second", Password: "password-123", DisplayName: "Second",
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default",
+		AffCode: "phone-unique-second", Phone: &phone,
+	}
+	err := model.DB.Create(second).Error
+	require.Error(t, err)
+	assert.True(t, model.IsPhoneDuplicate(err), "err=%v", err)
+}

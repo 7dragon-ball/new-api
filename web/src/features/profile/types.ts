@@ -47,6 +47,8 @@ export interface UserProfile {
   role: number
   /** Email address */
   email?: string
+  /** Phone number (null when unbound) */
+  phone?: string | null
   /** User group */
   group: string
   /** Current quota balance */
