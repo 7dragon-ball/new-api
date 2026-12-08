@@ -285,7 +285,8 @@ func TestUpdateSelfRejectsInvalidPhone(t *testing.T) {
 	assert.Nil(t, stored.Phone)
 }
 
-// 号码已被他人占用（含软删用户的号码）时拒绝，且不改动自身号码。
+// 号码已被他人占用时拒绝，且不改动自身号码（软删用户占用号码由建号路径的
+// TestSoftDeletedUserStillOccupiesPhone 覆盖）。
 func TestUpdateSelfRejectsTakenPhone(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)
 	other := &model.User{

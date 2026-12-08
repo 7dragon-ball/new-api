@@ -467,6 +467,7 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.2fa_backup_codes': 'Regenerated two-factor backup codes',
   'user.security_verify': 'Completed security verification',
   'user.password_change': 'Account password change',
+  // [FORK] 自助改号审计 action（PUT /api/user/self）
   'user.phone_update': 'Phone number change',
   'user.binding_start': 'Account binding request',
   'user.binding_bind': 'Account binding',

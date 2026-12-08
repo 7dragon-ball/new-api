@@ -1115,7 +1115,7 @@ func CreateUser(c *gin.Context) {
 		Role:        user.Role, // 保持管理员设置的角色
 		// [FORK] 部门归属随建号一并写上游，与 users 同一事务
 		DepartmentId: user.DepartmentId,
-		// [FORK] 手机号同一事务写入，建号后不可改
+		// [FORK] 手机号同一事务写入；建号后仅自助改号路径可改
 		Phone: phone,
 	}
 	// [FORK] 部门存在性校验与建号放进同一事务，被拒时 users 表不得新增行。

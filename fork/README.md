@@ -1460,7 +1460,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `router/api-router.go` | 五处插路由：`/api/department/`、`PUT /api/user/:id/department`、`GET /api/data/departments`、`POST /api/user/batch/reset_password`、`GET /api/models/tags` | 中，定制都插在同一文件 |
 | `model/ability.go` | `UpdateAbilities` 在 `DELETE` 前记下现有 abilities 行的 priority，重建时按 `group|model`（换 group 时退化到 `model`）还原，并用 `Channel.PreviousPriority` 让改渠道级 priority 生效（见「九」，3 处 `[FORK]`） | 中，8 个调用点的高频路径 |
 | `model/channel.go` | `Channel` 加非持久化字段 `PreviousPriority`，`Update()` / `EditChannelByTag` 在写 `channels` 行前把旧 priority 填进去，tag 编辑带 priority 时改走重建（4 处 `[FORK]`） | 中，渠道编辑主路径 |
-| `controller/audit.go` | 审计 action 英文模板 map 加 5 项 | 低 |
+| `controller/audit.go` | 审计 action 英文模板 map 加 6 项（含 `user.phone_update` 自助改号） | 低 |
 | `service/security_verification.go` | 新增 1 个 proof scope 常量，白名单与「要求表」各加 1 项 | 低 |
 | `router/channel-router.go` | 权限路由表插入两条：`PUT /ability/priority`（`ChannelWrite`）与 `POST /test`（`ChannelSensitiveWrite`，1 处 `[FORK]`） | 低，单行 |
 | `router/channel_router_test.go` | 同上两条路由的权限断言 | 低 |
@@ -1502,6 +1502,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `controller/token.go`、`model/token.go` | 令牌「使用方」`owner`：请求字段（指针区分未传）、128 字节校验、写库 | 低 |
 | `controller/token_test.go`、`controller/admin_user_verification_test.go`、`relay/responses_websocket_test.go`、`service/task_billing_test.go` | 对应测试：owner 用例、批量重置的 proof 前置断言、白名单断言、指纹断言 | 低 |
 | `web/src/i18n/locales/{en,zh,zh-TW,ja,ru,vi,fr}.json`、`web/src/i18n/static-keys.ts` | 新增错误文案的翻译键（部门、手机号、批量重置、单条优先级、令牌使用方等），`static-keys.ts` 同步白名单；另加 `System Admin` 角色标签键（见「十六」） | 低 |
+| `web/src/features/usage-logs/lib/format.ts` | `AUDIT_TEMPLATES` 加 `user.phone_update`（自助改号审计，见「四」） | 低 |
 | `web/src/features/auth/secure-verification/types.ts` | `SecurityProofScope` / `VerificationOperation` 联合类型加 `admin.user.management` 及 context | 低 |
 | `web/src/features/usage-logs/audit/lib/audit-details.ts` | `AUDIT_ROLE_NAMES` 加 `1000`，并把 3 处角色 allowlist 由 `[…100]` 扩成 `[…1000]`（见「十六」） | 低 |
 | `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十七」） | 中，逐请求选路热路径 |
@@ -1531,13 +1532,13 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 |---|---|
 | `model/department_fork.go` | `Department` 模型、名字归一与校验、`LockDepartmentWithTx` / `EnsureDepartmentExistsWithTx` |
 | `model/user_phone_fork.go` | `IsPhoneDuplicate`：只认 `uk_users_phone` 唯一索引冲突（PG 看约束名、SQLite 看错误文本） |
-| `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验、`ensurePhoneFreeWithTx` 事务内预检、`ensurePhoneFreeExceptUserWithTx`（自助改号排除自己）、`updateSelfPhoneFork` 写号、两条 `common.Message` 错误 |
+| `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验、`ensurePhoneFreeWithTx` 事务内预检（`excludeUserID` 供自助改号排除自己）、`updateSelfPhoneFork` 写号、两条 `common.Message` 错误 |
 | `model/goose_fork.go` | 内嵌 PG 迁移的 goose 集成：`Provider.Up()`、非 PG 库直接拒绝 |
 | `migrations/embed.go` | 内嵌 `migrations/postgres/*.sql`，导出 `migrations.Postgres` |
 | `migrations/postgres/20261117160000_create_department.sql` | 部门表建表迁移（仅 PG） |
 | `controller/department_fork.go` | 四个 CRUD handler + `PUT /api/user/:id/department` + `isDuplicateKey` |
 | `controller/department_usage_fork.go` | 部门用量聚合 handler |
-| `controller/user_management_fork.go` | 编辑用户三项合一（角色 / 部门 / 手机号）的 profile 更新逻辑 |
+| `controller/user_management_fork.go` | 编辑用户（角色 / 部门）的 profile 更新逻辑，不含手机号（见「四」） |
 | `controller/department_fork_test.go`、`controller/department_usage_fork_test.go`、`controller/user_department_fork_test.go`、`controller/user_multi_root_fork_test.go`、`controller/user_search_department_fork_test.go`、`controller/user_phone_fork_test.go`、`controller/user_unified_update_fork_test.go` | controller 包测试 |
 | `model/department_fork_test.go`、`model/user_department_fork_test.go`、`model/user_last_called_fork_test.go`、`model/user_multi_root_fork_test.go`、`model/user_search_filter_fork_test.go`、`model/user_phone_fork_test.go` | model 包测试 |
 | `service/channel_key_fingerprint_fork.go` | 上游密钥指纹计算与写入 admin_info |
@@ -1589,12 +1590,12 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 368 处、110 个文件（含本分支新增，见「十二」～「二十三」；口径见文末 `grep`）：
+**Go**：当前共 372 处、110 个文件（含本分支新增，见「十二」～「二十三」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
-| `controller/user.go` | 28 |
-| `model/user.go` | 21 |
+| `controller/user.go` | 30 |
+| `model/user.go` | 22 |
 | `model/role_migration_fork_test.go` | 15 |
 | `model/user_session_device_fork_test.go` | 14 |
 | `model/channel_priority_cache_fork_test.go` | 13 |
