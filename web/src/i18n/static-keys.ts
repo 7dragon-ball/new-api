@@ -834,6 +834,7 @@ export const STATIC_I18N_KEYS = [
   'Phone number must be 11 digits',
   'Phone number is already used by another user',
   'The phone number must be updated separately from other profile fields',
+  'Too many phone number change attempts, please try again later',
   'Account binding request',
   'Account binding',
   'Account unlinking',

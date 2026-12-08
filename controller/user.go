@@ -830,21 +830,19 @@ func UpdateSelf(c *gin.Context) {
 	}
 	// [FORK] 自助更换手机号：不验短信、不验归属（产品决定）。归一与查重沿用建号规则，
 	// 唯一索引兜住并发；UpdateWithTx 的整行覆盖显式排除 phone，所以必须在这里单独写库。
-	// phone 必须单独提交：与 username/display_name/password/sidebar_modules/language 同现时
-	// 直接报错，避免命中其他早退分支后这些字段被静默丢弃（未知字段仍按原逻辑忽略）。
+	//
+	// 兼容整对象回填的客户端：phone 与库里当前值相同时视为回显——不写库、不审计，
+	// 从请求里摘掉后继续走其它字段的原有分支。只有号码真的变化（或首次设置）时才要求
+	// phone 单独提交，避免命中其它早退分支后号码被静默丢掉（未知字段仍按原逻辑忽略）。
 	if phoneValue, phoneExists := requestData["phone"]; phoneExists {
 		phoneSucceeded := false
+		phoneEcho := false
 		defer func() {
-			recordUserSecurityAudit(c, c.GetInt("id"), "user.phone_update", map[string]any{"success": phoneSucceeded})
-		}()
-		for _, field := range []string{"username", "display_name", "password", "sidebar_modules", "language"} {
-			if _, exists := requestData[field]; !exists || (field == "password" && !passwordRequested) {
-				continue
+			if !phoneEcho {
+				recordUserSecurityAudit(c, c.GetInt("id"), "user.phone_update", map[string]any{"success": phoneSucceeded})
 			}
-			c.Set("security_error_code", "PHONE_CONFLICT")
-			common.ApiErrorStatus(c, http.StatusOK, ErrPhoneMixedFieldsFork, gin.H{"code": "PHONE_CONFLICT", "field": field})
-			return
-		}
+		}()
+
 		var phone *string
 		if phoneValue != nil {
 			phoneStr, isString := phoneValue.(string)
@@ -861,20 +859,61 @@ func UpdateSelf(c *gin.Context) {
 				return
 			}
 		}
+
+		conflictField := ""
+		for _, field := range []string{"username", "display_name", "password", "sidebar_modules", "language"} {
+			if _, exists := requestData[field]; !exists || (field == "password" && !passwordRequested) {
+				continue
+			}
+			conflictField = field
+			break
+		}
+
 		userId := c.GetInt("id")
-		if err := updateSelfPhoneFork(userId, phone); err != nil {
-			if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
-				c.Set("security_error_code", "PHONE_TAKEN")
-				common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
+		if conflictField != "" {
+			storedPhone, err := model.GetUserPhoneFork(userId)
+			if err != nil {
+				c.Set("security_error_code", "PHONE_UPDATE_FAILED")
+				common.ApiError(c, err)
 				return
 			}
-			c.Set("security_error_code", "PHONE_UPDATE_FAILED")
-			common.ApiError(c, err)
+			samePhone := (phone == nil && storedPhone == nil) ||
+				(phone != nil && storedPhone != nil && *phone == *storedPhone)
+			if !samePhone {
+				c.Set("security_error_code", "PHONE_CONFLICT")
+				common.ApiErrorStatus(c, http.StatusOK, ErrPhoneMixedFieldsFork, gin.H{"code": "PHONE_CONFLICT", "field": conflictField})
+				return
+			}
+			phoneEcho = true
+			delete(requestData, "phone")
+		}
+
+		if !phoneEcho {
+			// 枚举防护：PHONE_TAKEN 会把号码是否已注册告诉调用方，逐个提交即可枚举。
+			// 只有真正尝试改号（含首次设置）才消耗额度；回显不消耗，否则整对象回填的
+			// 客户端保存几次资料就会撞上限流。
+			if allowed, retryAfter := middleware.TakePhoneUpdateQuota(c); !allowed {
+				if retryAfter > 0 {
+					c.Header("Retry-After", strconv.FormatInt(retryAfter, 10))
+				}
+				c.Set("security_error_code", "PHONE_RATE_LIMITED")
+				common.ApiErrorStatus(c, http.StatusTooManyRequests, ErrPhoneRateLimitedFork, gin.H{"code": "PHONE_RATE_LIMITED"})
+				return
+			}
+			if err := updateSelfPhoneFork(userId, phone); err != nil {
+				if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
+					c.Set("security_error_code", "PHONE_TAKEN")
+					common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
+					return
+				}
+				c.Set("security_error_code", "PHONE_UPDATE_FAILED")
+				common.ApiError(c, err)
+				return
+			}
+			phoneSucceeded = true
+			common.ApiSuccessT(c, "Update successful", gin.H{"phone": phone})
 			return
 		}
-		phoneSucceeded = true
-		common.ApiSuccessT(c, "Update successful", gin.H{"phone": phone})
-		return
 	}
 
 	succeeded, notificationFailed := false, false

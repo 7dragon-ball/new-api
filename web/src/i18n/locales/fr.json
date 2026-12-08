@@ -2005,6 +2005,7 @@
     "Phone number must be 11 digits": "Le numéro de téléphone doit comporter 11 chiffres",
     "Phone number change": "Modification du numéro de téléphone",
     "The phone number must be updated separately from other profile fields": "Le numéro de téléphone doit être mis à jour séparément des autres champs de profil",
+    "Too many phone number change attempts, please try again later": "Trop de tentatives de modification du numéro de téléphone, veuillez réessayer plus tard",
     "Deploy your own gateway and start routing requests through your configured upstream services.": "Déployez votre propre passerelle et commencez à router les requêtes via vos services en amont configurés.",
     "Deployment created successfully": "Déploiement créé avec succès",
     "Deployment details": "Détails du déploiement",

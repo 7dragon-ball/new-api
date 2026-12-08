@@ -2005,6 +2005,7 @@
     "Phone number must be 11 digits": "Номер телефона должен содержать 11 цифр",
     "Phone number change": "Изменение номера телефона",
     "The phone number must be updated separately from other profile fields": "Номер телефона необходимо обновлять отдельно от других полей профиля",
+    "Too many phone number change attempts, please try again later": "Слишком много попыток изменения номера телефона, повторите попытку позже",
     "Deploy your own gateway and start routing requests through your configured upstream services.": "Разверните собственный шлюз и начните маршрутизировать запросы через настроенные вышестоящие сервисы.",
     "Deployment created successfully": "Развертывание создано успешно",
     "Deployment details": "Детали развертывания",

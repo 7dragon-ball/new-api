@@ -2005,6 +2005,7 @@
     "Phone number must be 11 digits": "電話番号は11桁の数字である必要があります",
     "Phone number change": "電話番号の変更",
     "The phone number must be updated separately from other profile fields": "電話番号は他のプロフィール項目と分けて更新してください",
+    "Too many phone number change attempts, please try again later": "電話番号の変更試行が多すぎます。しばらくしてから再試行してください",
     "Deploy your own gateway and start routing requests through your configured upstream services.": "独自のゲートウェイをデプロイし、設定済みのアップストリームサービスへリクエストをルーティングできます。",
     "Deployment created successfully": "デプロイを作成しました",
     "Deployment details": "デプロイメントの詳細",

@@ -90,6 +90,8 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 	common.SetDatabaseTypes(dbType, dbType)
 	common.PasswordLoginEncryptionEnabled = false
 	common.RedisEnabled = false
+	// [FORK] 改号限流是进程内状态，避免跨用例累计。
+	middleware.ResetPhoneUpdateRateLimitForTest()
 	common.SessionSecret = "security-enrollment-test-secret"
 	*system_setting.GetPasskeySettings() = system_setting.PasskeySettings{Enabled: true, RPID: "example.com", Origins: "https://example.com", RPDisplayName: "new-api"}
 	t.Cleanup(func() {

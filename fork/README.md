@@ -216,21 +216,27 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
 - **自助改号走 `PUT /api/user/self`**：`UpdateSelf` 识别请求体里的 `phone`，归一并做事务内
   查重（`ensurePhoneFreeWithTx` 传 `excludeUserID`，排除自己，重复提交当前号码不算冲突），成功后写
   `user.phone_update` 审计（模板见 `controller/audit.go` 与 `web/.../usage-logs/lib/format.ts`）。
-  **失败尝试同样落审计**：`success:false` 与 `code` 写在 defer 里，覆盖校验失败、号码被占与写库失败。
+  **真实尝试失败同样落审计**：`success:false` 与 `code` 写在 defer 里，覆盖校验失败、号码被占、
+  限流与写库失败；整对象回填的 phone 回显不写库、不审计。
   产品决定不验短信、不验归属，因此该路径不要求 security proof、不发安全通知；这条口径的前提是
   **phone 只用于展示，不得作为登录、找回或 2FA 因子**——哪天它进入认证链路，必须先补归属验证、
   step-up 与安全通知，不能沿用当前实现。DB 写方仍只有本仓库 Go 代码。
   `buildSelfUserData` / `GetSelfUserById` 同时回显 phone（登录与 refresh 响应同样带出），供个人中心展示。
-- **`phone` 必须单独提交**：与 `username`、`display_name`、`password`、`sidebar_modules`、`language`
-  同现时返回 `PHONE_CONFLICT`（`field` 指出冲突字段），不再按分支优先级只生效一个而静默丢字段。
+- **兼容整对象回填**：`phone` 与库里当前值相同（同为 NULL 也算）时视为回显——从请求里摘掉，
+  继续按其它字段的原有分支处理，不写库、不审计。只有号码真的变化时才要求 `phone` 单独提交：
+  与 `username`、`display_name`、`password`、`sidebar_modules`、`language` 同现返回 `PHONE_CONFLICT`
+  （`field` 指出冲突字段），不再按分支优先级只生效一个而静默丢字段。
   唯一例外是空值：`password: ""` / `null` 不算冲突。未知字段（`email`、`id`、`quota` 等）仍按原逻辑
-  忽略，兼容整对象回填的客户端。
+  忽略。
 - **`{"phone":null}` 与 `""`、纯空白都表示解绑**：归一为 NULL，不占唯一索引。
-- **错误码**：`PHONE_INVALID` / `PHONE_TAKEN` / `PHONE_CONFLICT`，与 `CreateUser` 其它业务失败
-  （含「部门不存在」）同一口径：HTTP 200 + `success:false`。web 控制台按 `message_key` 翻译
-  （`message` 保持英文），BFF 按 `code` 映射。
-- **已知缺口**：`PHONE_TAKEN` 使任意登录用户能枚举号码是否已注册（逐个提交观察错误码）。不验归属
-  的产品决定下没有更窄的口径；若号码未来承载任何认证语义，需先补归属验证再收紧。
+- **枚举防护**：真正尝试改号（含首次设置与携带不同号码的混合请求）按用户 ID 限流 5 次/10 分钟
+  （Redis 固定窗口，Redis 不可用时回退进程内计数），超限返回 HTTP 429 + `PHONE_RATE_LIMITED`
+  与 `Retry-After`；回显请求不消耗额度，避免整对象回填的客户端保存几次资料就被限流。
+  `PHONE_TAKEN` 仍会在额度内暴露单个号码的注册状态，这是不验归属产品决定下的已知残余风险；
+  若号码未来承载任何认证语义，需先补归属验证再收紧。
+- **错误码**：`PHONE_INVALID` / `PHONE_TAKEN` / `PHONE_CONFLICT` / `PHONE_RATE_LIMITED`，前三个与
+  `CreateUser` 其它业务失败（含「部门不存在」）同一口径：HTTP 200 + `success:false`；限流沿用标准
+  429。web 控制台按 `message_key` 翻译（`message` 保持英文），BFF 按 `code` 映射。
 - **持久化从哪里来**：`users.phone` 由 AutoMigrate 建列与索引，**不需要 goose 迁移**。
   针对 AutoMigrate 所建表的 `ALTER TABLE` 不能放进 goose——goose 在 AutoMigrate 之前跑，
   空库上表还不存在；给它加 `to_regclass` 守卫又会被 goose 记为已应用、约束永久缺失。
@@ -1537,8 +1543,9 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | 文件 | 内容 |
 |---|---|
 | `model/department_fork.go` | `Department` 模型、名字归一与校验、`LockDepartmentWithTx` / `EnsureDepartmentExistsWithTx` |
-| `model/user_phone_fork.go` | `IsPhoneDuplicate`：只认 `uk_users_phone` 唯一索引冲突（PG 看约束名、SQLite 看错误文本） |
-| `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验、`ensurePhoneFreeWithTx` 事务内预检（`excludeUserID` 供自助改号排除自己）、`updateSelfPhoneFork` 写号、三条 `common.Message` 错误（含 `PHONE_CONFLICT` 的混合字段报错） |
+| `model/user_phone_fork.go` | `IsPhoneDuplicate`：只认 `uk_users_phone` 唯一索引冲突（PG 看约束名、SQLite 看错误文本）；`GetUserPhoneFork` 读取当前号码供回显判定 |
+| `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验、`ensurePhoneFreeWithTx` 事务内预检（`excludeUserID` 供自助改号排除自己）、`updateSelfPhoneFork` 写号、四条 `common.Message` 错误（含 `PHONE_CONFLICT` 混合字段与 `PHONE_RATE_LIMITED` 限流） |
+| `middleware/phone-update-rate-limit_fork.go` | 自助改号按用户 ID 限流（Redis 固定窗口 + 内存回退）：`TakePhoneUpdateQuota`、`ResetPhoneUpdateRateLimitForTest`；回显请求不消耗额度（见「四」） |
 | `model/goose_fork.go` | 内嵌 PG 迁移的 goose 集成：`Provider.Up()`、非 PG 库直接拒绝 |
 | `migrations/embed.go` | 内嵌 `migrations/postgres/*.sql`，导出 `migrations.Postgres` |
 | `migrations/postgres/20261117160000_create_department.sql` | 部门表建表迁移（仅 PG） |

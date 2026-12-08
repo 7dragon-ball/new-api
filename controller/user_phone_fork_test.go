@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"testing"
@@ -388,6 +389,78 @@ func TestUpdateSelfRejectsMixedPhoneFields(t *testing.T) {
 			assert.Equal(t, originalDisplayName, stored.DisplayName)
 		})
 	}
+}
+
+// 整对象回填：phone 与当前值相同时视为回显，不得与其它字段冲突，其它字段照常生效。
+func TestUpdateSelfAllowsEchoingPhoneWithOtherFields(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	phone := "13956026852"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
+
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"13956026852","username":"echo-renamed","display_name":"回填后的名字"}`,
+		"", identity, UpdateSelf)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Phone)
+	assert.Equal(t, phone, *stored.Phone, "回显不得改动号码")
+	assert.Equal(t, "echo-renamed", stored.Username)
+	assert.Equal(t, "回填后的名字", stored.DisplayName)
+}
+
+// 空密码表示「不改密码」，与 phone 同现不算冲突（README 里的回填例外）。
+func TestUpdateSelfAllowsPhoneWithBlankPassword(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"13956026852","password":""}`, "", identity, UpdateSelf)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Phone)
+	assert.Equal(t, "13956026852", *stored.Phone)
+}
+
+// 改号限流：PHONE_TAKEN 会泄露号码注册状态，必须限制枚举速率。
+func TestUpdateSelfRateLimitsPhoneChanges(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	for i := range 5 {
+		body := fmt.Sprintf(`{"phone":"1395602%04d"}`, i)
+		response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+			body, "", identity, UpdateSelf)
+		var result struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		require.True(t, result.Success, "第 %d 次改号应放行：%s", i+1, response.Body.String())
+	}
+
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"13956029999"}`, "", identity, UpdateSelf)
+	var result struct {
+		Success bool   `json:"success"`
+		Code    string `json:"code"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.False(t, result.Success)
+	assert.Equal(t, http.StatusTooManyRequests, response.Code)
+	assert.Equal(t, "PHONE_RATE_LIMITED", result.Code)
+	assert.NotEmpty(t, response.Header().Get("Retry-After"))
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Phone)
+	assert.Equal(t, "13956020004", *stored.Phone, "被限流的请求不得写库")
 }
 
 // 唯一索引兜住并发写入：绕过预检直接插入同号，第二个必须失败且被判为号码冲突。
