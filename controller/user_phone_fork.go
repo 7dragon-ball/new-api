@@ -50,3 +50,31 @@ func ensurePhoneFreeWithTx(tx *gorm.DB, phone string) error {
 	}
 	return nil
 }
+
+// ensurePhoneFreeExceptUserWithTx 与 ensurePhoneFreeWithTx 同口径，但允许号码仍属于 userId 自己：
+// 自助改号重复提交当前号码时不应被预检误判成占用。软删用户仍占号，所以同样 Unscoped。
+func ensurePhoneFreeExceptUserWithTx(tx *gorm.DB, phone string, userId int) error {
+	var count int64
+	if err := tx.Model(&model.User{}).Unscoped().Where("phone = ? AND id <> ?", phone, userId).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrPhoneTakenFork
+	}
+	return nil
+}
+
+// updateSelfPhoneFork 写当前用户的手机号；phone=nil 表示清空。
+//
+// 直接写列而不是走 UpdateWithTx：那里对结构体 Updates 且显式 Omit("phone")。
+// 唯一索引 uk_users_phone 是并发下的最终保证，IsPhoneDuplicate 由调用方映射成 PHONE_TAKEN。
+func updateSelfPhoneFork(userId int, phone *string) error {
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		if phone != nil {
+			if err := ensurePhoneFreeExceptUserWithTx(tx, *phone, userId); err != nil {
+				return err
+			}
+		}
+		return tx.Model(&model.User{}).Where("id = ?", userId).Update("phone", phone).Error
+	})
+}

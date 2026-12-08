@@ -529,6 +529,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"role":              user.Role,
 		"status":            user.Status,
 		"email":             user.Email,
+		"phone":             user.Phone, // [FORK] 个人中心回显并自助更换手机号
 		"github_id":         user.GitHubId,
 		"discord_id":        user.DiscordId,
 		"oidc_id":           user.OidcId,
@@ -886,6 +887,33 @@ func UpdateSelf(c *gin.Context) {
 	}
 
 	// 原有的用户信息更新逻辑
+	// [FORK] 自助更换手机号：不验短信、不验归属（产品决定）。归一与查重沿用建号规则，
+	// 唯一索引兜住并发；UpdateWithTx 的整行覆盖显式排除 phone，所以必须在这里单独写库。
+	if phoneValue, phoneExists := requestData["phone"]; phoneExists && !passwordRequested {
+		phoneStr, isString := phoneValue.(string)
+		if !isString {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		phone, err := normalizePhoneFork(phoneStr)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "PHONE_INVALID"})
+			return
+		}
+		userId := c.GetInt("id")
+		if err := updateSelfPhoneFork(userId, phone); err != nil {
+			if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
+				common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
+				return
+			}
+			common.ApiError(c, err)
+			return
+		}
+		recordUserSecurityAudit(c, userId, "user.phone_update", map[string]any{"success": true})
+		common.ApiSuccessT(c, "Update successful", gin.H{"phone": phone})
+		return
+	}
+
 	var user model.User
 	requestDataBytes, err := common.Marshal(requestData)
 	if err != nil {

@@ -174,7 +174,7 @@ func TestNormalizePhoneFork(t *testing.T) {
 	}
 }
 
-// 编辑路径一律不写 phone：产品决定建号后手机号不可改。
+// 管理端编辑路径一律不写 phone（自助改号走 PUT /api/user/self）。
 // 带 department_id 的 PUT /api/user/ 会走 fork 的合并编辑；body 里的 phone 必须被忽略。
 func TestEditingUserNeverChangesPhone(t *testing.T) {
 	_, identity := setupUserSearchControllerTest(t)
@@ -203,4 +203,110 @@ func TestEditingUserNeverChangesPhone(t *testing.T) {
 	assert.Equal(t, "13600136000", *stored.Phone, "编辑不得改动手机号")
 	require.NotNil(t, stored.DepartmentId, "部门应已生效，证明走的是合并编辑路径")
 	assert.Equal(t, dept.Id, *stored.DepartmentId)
+}
+
+// 自助换号：体里只带 phone，不要求 proof（产品决定不验短信/归属）。
+func TestUpdateSelfChangesPhone(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"13956026852"}`, "", identity, UpdateSelf)
+	var result struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Phone *string `json:"phone"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+	require.NotNil(t, result.Data.Phone)
+	assert.Equal(t, "13956026852", *result.Data.Phone)
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Phone)
+	assert.Equal(t, "13956026852", *stored.Phone)
+}
+
+// 重复提交当前号码不算冲突（预检必须排除自己）。
+func TestUpdateSelfKeepsSamePhone(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	phone := "13956026852"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
+
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"13956026852"}`, "", identity, UpdateSelf)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.True(t, result.Success, response.Body.String())
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Phone)
+	assert.Equal(t, phone, *stored.Phone)
+}
+
+// 格式错误：业务失败沿用 HTTP 200 + success:false，号码保持原值。
+func TestUpdateSelfRejectsInvalidPhone(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"1234567890"}`, "", identity, UpdateSelf)
+	var result struct {
+		Success bool   `json:"success"`
+		Code    string `json:"code"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.False(t, result.Success)
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Equal(t, "PHONE_INVALID", result.Code)
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	assert.Nil(t, stored.Phone)
+}
+
+// 号码已被他人占用（含软删用户的号码）时拒绝，且不改动自身号码。
+func TestUpdateSelfRejectsTakenPhone(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	other := &model.User{
+		Username: "phone-owner", Password: "password-123", DisplayName: "Phone Owner",
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "phone-owner",
+		Phone: func() *string { p := "13800138000"; return &p }(),
+	}
+	require.NoError(t, model.DB.Create(other).Error)
+
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"13800138000"}`, "", identity, UpdateSelf)
+	var result struct {
+		Success bool   `json:"success"`
+		Code    string `json:"code"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.False(t, result.Success)
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Equal(t, "PHONE_TAKEN", result.Code)
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	assert.Nil(t, stored.Phone)
+}
+
+// 空串等价于解绑：落 NULL，不占唯一索引。
+func TestUpdateSelfClearsPhoneWithBlank(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	phone := "13956026852"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
+
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"  "}`, "", identity, UpdateSelf)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+
+	stored, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	assert.Nil(t, stored.Phone)
 }
