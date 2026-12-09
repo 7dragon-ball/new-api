@@ -219,7 +219,8 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   查重（`ensurePhoneFreeWithTx` 传 `excludeUserID`，排除自己，重复提交当前号码不算冲突），成功后写
   `user.phone_update` 审计（模板见 `controller/audit.go` 与 `web/.../usage-logs/lib/format.ts`）。
   **真实尝试失败同样落审计**：`success:false` 与 `code` 写在 defer 里，覆盖校验失败、号码被占、
-  限流与写库失败；整对象回填的 phone 回显不写库、不审计。
+  限流与写库失败；params 另记 `change`（`set`/`changed`/`cleared`）与掩码号码 `phone_masked`，
+  便于排查且不落完整号码。整对象回填的 phone 回显不写库、不审计。
   产品决定不验短信、不验归属，因此该路径不要求 security proof、不发安全通知；这条口径的前提是
   **phone 只用于展示，不得作为登录、找回或 2FA 因子**——哪天它进入认证链路，必须先补归属验证、
   step-up 与安全通知，不能沿用当前实现。DB 写方仍只有本仓库 Go 代码。
@@ -233,8 +234,10 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   唯一例外是空值：`password: ""` / `null` 不算冲突。未知字段（`email`、`id`、`quota` 等）仍按原逻辑
   忽略。
 - **`{"phone":null}` 与 `""`、纯空白都表示解绑**：归一为 NULL，不占唯一索引。
-- **枚举防护**：真正尝试改号（含首次设置）按用户 ID 限流 5 次/10 分钟
-  （Redis 固定窗口，Redis 不可用时回退进程内计数），超限返回 HTTP 429 + `PHONE_RATE_LIMITED`
+- **枚举防护**：真正尝试改号（含首次设置）按用户 ID 限流 5 次/10 分钟，并叠加
+  20 次/10 分钟的 IP 桶——自助注册默认开放、账号可再生，只按用户计数的桶挡不住换账号枚举；
+  用户桶拒绝时不再消耗 IP 额度。Redis 固定窗口，Redis 不可用时回退进程内计数，
+  超限返回 HTTP 429 + `PHONE_RATE_LIMITED`
   与 `Retry-After`；回显请求不消耗额度，避免整对象回填的客户端保存几次资料就被限流。
   与其它字段同现但号码不同的混合请求在冲突检查处直接返回 `PHONE_CONFLICT`，不进入限流、
   不消耗额度——它不会到达查重，没有枚举价值。
@@ -1523,7 +1526,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `web/src/features/usage-logs/lib/format.ts` | `AUDIT_TEMPLATES` 加 `user.phone_update`（自助改号审计，见「四」） | 低 |
 | `web/src/features/profile/types.ts` | `UserProfile` 加 `phone?: string | null`，个人中心只读展示（见「四」） | 低 |
 | `web/src/features/auth/secure-verification/types.ts` | `SecurityProofScope` / `VerificationOperation` 联合类型加 `admin.user.management` 及 context | 低 |
-| `web/src/features/usage-logs/audit/lib/audit-details.ts` | `AUDIT_ROLE_NAMES` 加 `1000`，并把 3 处角色 allowlist 由 `[…100]` 扩成 `[…1000]`（见「十六」） | 低 |
+| `web/src/features/usage-logs/audit/lib/audit-details.ts` | `AUDIT_ROLE_NAMES` 加 `1000`，并把 3 处角色 allowlist 由 `[…100]` 扩成 `[…1000]`（见「十六」）；`auditFieldLabel` 加自助改号审计的 `change` / `phone_masked` 标签，并把 `change` 的 `set`/`changed`/`cleared` 渲染成可读文案（见「四」） | 低 |
 | `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十七」） | 中，逐请求选路热路径 |
 | `setting/operation_setting/channel_affinity_setting.go` | `ChannelAffinityKeySource.Type` 注释补 `gjson_hash`、`ChannelAffinityRule` 加 `ScopeSource` 字段（2 处 `[FORK]`，见「十七」） | 低 |
 | `service/channel_affinity_template_test.go` | 三处 `buildChannelAffinityCacheKeySuffix` 调用补第 5 参 `""`（3 处 `[FORK]`，见「十七」） | 低 |
@@ -1552,7 +1555,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `model/department_fork.go` | `Department` 模型、名字归一与校验、`LockDepartmentWithTx` / `EnsureDepartmentExistsWithTx` |
 | `model/user_phone_fork.go` | `IsPhoneDuplicate`：只认 `uk_users_phone` 唯一索引冲突（PG 看约束名、SQLite 看错误文本）；`GetUserPhoneFork` 读取当前号码供回显判定 |
 | `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验、`ensurePhoneFreeWithTx` 事务内预检（`excludeUserID` 供自助改号排除自己）、`updateSelfPhoneFork` 写号、四条 `common.Message` 错误（含 `PHONE_CONFLICT` 混合字段与 `PHONE_RATE_LIMITED` 限流） |
-| `middleware/phone-update-rate-limit_fork.go` | 自助改号按用户 ID 限流（Redis 固定窗口 + 内存回退）：`TakePhoneUpdateQuota`、`ResetPhoneUpdateRateLimitForTest`；回显请求不消耗额度（见「四」） |
+| `middleware/phone-update-rate-limit_fork.go` | 自助改号按用户 ID + IP 双桶限流（Redis 固定窗口 + 内存回退）：`TakePhoneUpdateQuota`、`ResetPhoneUpdateRateLimitForTest`；回显请求不消耗额度（见「四」） |
 | `model/goose_fork.go` | 内嵌 PG 迁移的 goose 集成：`Provider.Up()`、非 PG 库直接拒绝 |
 | `migrations/embed.go` | 内嵌 `migrations/postgres/*.sql`，导出 `migrations.Postgres` |
 | `migrations/postgres/20261117160000_create_department.sql` | 部门表建表迁移（仅 PG） |

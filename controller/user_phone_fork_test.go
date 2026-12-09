@@ -226,6 +226,15 @@ func TestUpdateSelfChangesPhone(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored.Phone)
 	assert.Equal(t, "13956026852", *stored.Phone)
+
+	// 审计要能区分「设置」并给出掩码号码，排查时不必回读 users.phone。
+	var auditLog model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ? AND user_id = ?", "user.phone_update", user.Id).
+		Order("created_at DESC").First(&auditLog).Error)
+	params := auditParamsOf(t, auditLog)
+	assert.Equal(t, "set", params["change"])
+	assert.Equal(t, "139****6852", params["phone_masked"])
+	assert.NotContains(t, params, "phone", "审计里不得出现完整号码")
 }
 
 // 重复提交当前号码是回显：不写库、不审计，也不消耗限流额度。
@@ -327,6 +336,9 @@ func TestUpdateSelfRejectsTakenPhone(t *testing.T) {
 		Order("created_at DESC").First(&failedAudit).Error)
 	assert.False(t, failedAudit.Success)
 	assert.Equal(t, http.StatusOK, failedAudit.Status)
+	failedParams := auditParamsOf(t, failedAudit)
+	assert.Equal(t, "set", failedParams["change"], "失败也要记录请求的目标动作")
+	assert.Equal(t, "138****8000", failedParams["phone_masked"])
 }
 
 // 空串等价于解绑：落 NULL，不占唯一索引。
@@ -346,6 +358,13 @@ func TestUpdateSelfClearsPhoneWithBlank(t *testing.T) {
 	stored, err := model.GetUserById(user.Id, false)
 	require.NoError(t, err)
 	assert.Nil(t, stored.Phone)
+
+	var auditLog model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ? AND user_id = ?", "user.phone_update", user.Id).
+		Order("created_at DESC").First(&auditLog).Error)
+	params := auditParamsOf(t, auditLog)
+	assert.Equal(t, "cleared", params["change"])
+	assert.NotContains(t, params, "phone_masked", "解绑没有新号码可记")
 }
 
 // JSON null 与空串等价：解绑并落 NULL。

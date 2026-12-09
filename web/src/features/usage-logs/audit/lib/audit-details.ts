@@ -92,6 +92,11 @@ export function auditFieldLabel(key: string, t: TFunction): string {
       return t('Changed Fields')
     case 'changed':
       return t('State changed')
+    // [FORK] 自助改号审计 params：变更类型与掩码号码。
+    case 'change':
+      return t('Change')
+    case 'phone_masked':
+      return t('Phone number')
     case 'count':
       return t('Count')
     case 'total':
@@ -584,6 +589,16 @@ export function buildAuditDetails(
     })
     delete params.count
     delete params.total
+  }
+  // [FORK] 自助改号审计：把 change 的机器值渲染成可读文案。
+  if (action === 'user.phone_update' && typeof params.change === 'string') {
+    const change = params.change
+    const changeLabels: Record<string, string> = {
+      set: t('Set'),
+      changed: t('Changed'),
+      cleared: t('Cleared'),
+    }
+    params.change = changeLabels[change] ?? change
   }
   for (const [key, value] of Object.entries(params)) {
     fields.push({ label: auditFieldLabel(key, t), value })

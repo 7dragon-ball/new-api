@@ -91,12 +91,25 @@ func updateSelfPhoneFork(userId int, phone *string) error {
 // 与其它字段同现，phone 已从 requestData 摘除，调用方应继续处理其余字段。
 func handleSelfPhoneUpdateFork(c *gin.Context, requestData map[string]any, passwordRequested bool) (handled bool) {
 	phoneValue := requestData["phone"]
+	userId := c.GetInt("id")
 	phoneSucceeded := false
 	phoneEcho := false
+	// change 描述本次提交想让号码变成什么（set/changed/cleared），失败请求同样记录，
+	// 便于回溯「试过把号码改成谁」；只存掩码号码，审计里不落完整号码。
+	phoneChange := ""
+	phoneMasked := ""
 	defer func() {
-		if !phoneEcho {
-			recordUserSecurityAudit(c, c.GetInt("id"), "user.phone_update", map[string]any{"success": phoneSucceeded})
+		if phoneEcho {
+			return
 		}
+		auditParams := map[string]any{"success": phoneSucceeded}
+		if phoneChange != "" {
+			auditParams["change"] = phoneChange
+		}
+		if phoneMasked != "" {
+			auditParams["phone_masked"] = phoneMasked
+		}
+		recordUserSecurityAudit(c, userId, "user.phone_update", auditParams)
 	}()
 
 	var phone *string
@@ -127,7 +140,10 @@ func handleSelfPhoneUpdateFork(c *gin.Context, requestData map[string]any, passw
 
 	// 回显判定必须独立于 conflictField：单独提交当前号码同样算回显，
 	// 否则会白扣一次限流额度、重复写库，并写出一条没有变化的审计。
-	userId := c.GetInt("id")
+	//
+	// 这次读取在写事务之外：并发两个请求可能读到旧值，从而多扣一次额度，或以后写者
+	// 覆盖先写者。号码唯一性始终由 uk_users_phone 兜住，回显本身是幂等语义，因此
+	// 不为此加锁，避免把一次读放大成串行事务。
 	storedPhone, err := model.GetUserPhoneFork(userId)
 	if err != nil {
 		c.Set("security_error_code", "PHONE_UPDATE_FAILED")
@@ -137,6 +153,18 @@ func handleSelfPhoneUpdateFork(c *gin.Context, requestData map[string]any, passw
 	samePhone := (phone == nil && storedPhone == nil) ||
 		(phone != nil && storedPhone != nil && *phone == *storedPhone)
 	phoneEcho = samePhone
+
+	switch {
+	case phone == nil:
+		phoneChange = "cleared"
+	case storedPhone == nil:
+		phoneChange = "set"
+	default:
+		phoneChange = "changed"
+	}
+	if phone != nil {
+		phoneMasked = (*phone)[:3] + "****" + (*phone)[7:]
+	}
 
 	if conflictField != "" {
 		if !samePhone {

@@ -881,6 +881,35 @@ it('labels account operation parameters', async () => {
   ])
 })
 
+// [FORK] 自助改号审计 params 的字段名与 change 取值都要可读。
+it.each([
+  ['set', 'Set'],
+  ['changed', 'Changed'],
+  ['cleared', 'Cleared'],
+])('labels the self-service phone audit change %s', async (change, label) => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: {} })
+  const detail = buildAuditDetails(
+    {
+      ...entry,
+      category: 'security',
+      action: 'user.phone_update',
+      other: {
+        op: {
+          action: 'user.phone_update',
+          params: { success: true, change, phone_masked: '139****6852' },
+        },
+      },
+    },
+    i18n.t
+  )
+  expect(detail.fields).toContainEqual({ label: 'Change', value: label })
+  expect(detail.fields).toContainEqual({
+    label: 'Phone number',
+    value: '139****6852',
+  })
+})
+
 it('loads scope labels for a generated token when its details open', async () => {
   const get = vi.spyOn(api, 'get').mockResolvedValue({
     data: { success: true, data: { resources: scopeResources } },
