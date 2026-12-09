@@ -82,7 +82,9 @@ func updateSelfPhoneFork(userId int, phone *string) error {
 }
 
 // handleSelfPhoneUpdateFork 处理 PUT /api/user/self 里携带 phone 的自助改号分支。
-// 不验短信、不验归属（产品决定）。归一与查重沿用建号规则，唯一索引兜住并发；
+// 不验短信、不验归属（产品决定，2026-12-09 owner 确认）；前提是 phone 只用于展示，
+// 不得作为登录、找回或 2FA 因子，一旦进入认证链路必须先补归属验证与 step-up。
+// 归一与查重沿用建号规则，唯一索引兜住并发；
 // UpdateWithTx 的整行覆盖显式排除 phone，所以必须在这里单独写库。
 //
 // 兼容整对象回填的客户端：phone 与库里当前值相同时视为回显——不写库、不审计，

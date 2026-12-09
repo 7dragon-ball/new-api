@@ -99,6 +99,7 @@ func (l *InMemoryRateLimiter) Init(expirationDuration time.Duration) {
 // Reset clears every bucket while keeping the initialized cleanup ticker.
 // Re-initializing a fresh limiter instead would start another ticker on each
 // reset, which leaks a goroutine when tests reset the limiter repeatedly.
+// [FORK] 供 fork 的限流测试在用例之间清空桶状态；上游没有该方法。
 func (l *InMemoryRateLimiter) Reset() {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
