@@ -597,3 +597,121 @@ func TestUnifiedUpdateEmptyPasswordDoesNotRewriteProfileColumns(t *testing.T) {
 		assert.NotContains(t, sql, "display_name", "空密码不得触发资料列写回: %s", sql)
 	}
 }
+
+// [FORK] 手机号在编辑路径可写：键不存在完全不动，显式 null 清空，字符串按 11 位口径归一。
+func TestUnifiedUpdateWritesAndClearsPhone(t *testing.T) {
+	identity, target, _ := setupUnifiedUpdateTest(t)
+
+	// 与 BFF 发的完全一致：纯改号时没有 role / department_id，靠 management_edit 标记
+	// 进入合并路径（BFF 只在两个键都不发时带它，见 token-master 的 managementBodyFields）。
+	body := fmt.Sprintf(`{"id":%d,"phone":"13900001111","management_edit":true}`, target.Id)
+	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
+	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
+	stored := model.User{}
+	require.NoError(t, model.DB.First(&stored, target.Id).Error)
+	require.NotNil(t, stored.Phone, "手机号没落库")
+	assert.Equal(t, "13900001111", *stored.Phone)
+
+	// 判据用回读列而不是「返回成功」：单列 Update 传 nil 指针若被当成零值跳过，
+	// 清空就会表现为静默不生效。
+	body = fmt.Sprintf(`{"id":%d,"phone":null,"management_edit":true}`, target.Id)
+	_, resp = unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
+	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
+	require.NoError(t, model.DB.First(&stored, target.Id).Error)
+	assert.Nil(t, stored.Phone, "显式 null 应清空手机号")
+}
+
+// 格式错误在任何写库之前就被拒：同一次请求里的角色/部门也不该落库。
+func TestUnifiedUpdateRejectsInvalidPhoneBeforeWriting(t *testing.T) {
+	identity, target, dept := setupUnifiedUpdateTest(t)
+
+	proof := unifiedUpdateProof(t, identity, service.AdminUserManagementContext{
+		UserID: target.Id, Changes: []string{"department", "role"},
+		Role: common.RoleAdminUser, DepartmentID: &dept.Id,
+	})
+	body := fmt.Sprintf(`{"id":%d,"role":%d,"department_id":%d,"phone":"123"}`, target.Id, common.RoleAdminUser, dept.Id)
+
+	_, resp := unifiedUpdateRequest(t, body, proof, identity, common.RoleSystemUser)
+	assert.Equal(t, false, resp["success"], "非法号码应被拒")
+	assert.Equal(t, "PHONE_INVALID", resp["code"])
+
+	stored := model.User{}
+	require.NoError(t, model.DB.First(&stored, target.Id).Error)
+	assert.Equal(t, common.RoleCommonUser, stored.Role, "号码校验失败，角色却已经改了")
+	assert.Nil(t, stored.DepartmentId, "号码校验失败，部门却已经改了")
+}
+
+// [FORK] phone 自己就是分流键：上游整行回写（EditWithTx）不写 phone，不接管就变成
+// 「返回 success 但号码没变」。没带 management_edit 标记也必须落库。
+func TestUnifiedUpdateAcceptsPhoneKeyAlone(t *testing.T) {
+	identity, target, _ := setupUnifiedUpdateTest(t)
+
+	body := fmt.Sprintf(`{"id":%d,"phone":"13900005555"}`, target.Id)
+	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
+	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
+
+	stored := model.User{}
+	require.NoError(t, model.DB.First(&stored, target.Id).Error)
+	require.NotNil(t, stored.Phone, "只发 phone 也必须落库")
+	assert.Equal(t, "13900005555", *stored.Phone)
+}
+
+// 与建号同一个错误码：号码被别人（含软删用户）占着时 PHONE_TAKEN，且不写库。
+func TestUnifiedUpdateRejectsTakenPhone(t *testing.T) {
+	identity, target, _ := setupUnifiedUpdateTest(t)
+	taken := "13900003333"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", target.Id).Update("phone", taken).Error)
+	other := &model.User{
+		Username: "phone-owner", Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+		Group: "default", AuthVersion: 1, AffCode: "phone-owner-aff",
+	}
+	require.NoError(t, model.DB.Create(other).Error)
+	otherPhone := "13900004444"
+	require.NoError(t, model.DB.Model(other).Update("phone", otherPhone).Error)
+
+	body := fmt.Sprintf(`{"id":%d,"phone":%q,"management_edit":true}`, other.Id, taken)
+	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
+	assert.Equal(t, false, resp["success"])
+	assert.Equal(t, "PHONE_TAKEN", resp["code"])
+
+	stored := model.User{}
+	require.NoError(t, model.DB.First(&stored, other.Id).Error)
+	require.NotNil(t, stored.Phone)
+	assert.Equal(t, otherPhone, *stored.Phone, "被拒的号码不能已写进去")
+}
+
+// 写成自己当前的值：预检必须排除目标自己（否则会误报 PHONE_TAKEN），且不产生审计噪音。
+func TestUnifiedUpdateKeepsSamePhoneWithoutAudit(t *testing.T) {
+	identity, target, _ := setupUnifiedUpdateTest(t)
+	current := "13900002222"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", target.Id).Update("phone", current).Error)
+
+	body := fmt.Sprintf(`{"id":%d,"phone":%q,"management_edit":true}`, target.Id, current)
+	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
+	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
+
+	stored := model.User{}
+	require.NoError(t, model.DB.First(&stored, target.Id).Error)
+	require.NotNil(t, stored.Phone)
+	assert.Equal(t, current, *stored.Phone)
+	var audits int64
+	require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action = ?", "user.update").Count(&audits).Error)
+	assert.Zero(t, audits, "号码没变不应留 user.update 审计")
+}
+
+// 改号必须留 `user.update` 审计（changed_fields 记列名），审计里不出现号码本身。
+func TestUnifiedUpdateRecordsPhoneAudit(t *testing.T) {
+	identity, target, _ := setupUnifiedUpdateTest(t)
+	const newPhone = "13900007777"
+
+	body := fmt.Sprintf(`{"id":%d,"phone":%q,"management_edit":true}`, target.Id, newPhone)
+	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
+	require.Equal(t, true, resp["success"], "message=%v", resp["message"])
+
+	var entry model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "user.update").Order("id DESC").First(&entry).Error)
+	assert.ElementsMatch(t, []any{"phone"}, auditParamsOf(t, entry)["changed_fields"])
+	auditJSON, err := common.Marshal(entry)
+	require.NoError(t, err)
+	assert.NotContains(t, string(auditJSON), newPhone, "审计只记列名，不记号码值")
+}

@@ -623,12 +623,13 @@ func TestDefaultPolicyReportsAllMemberCount(t *testing.T) {
 	seedDefaultPolicyRow(t)
 	// 清掉 setupSecurityEnrollmentTest 可能留下的用户，让「成员数」只由本用例决定。
 	require.NoError(t, model.DB.Exec("DELETE FROM users").Error)
-	// 造 3 个普通成员 + 1 个系统管理员（系统管理员不进策略，不该计入）
+	// 造 3 个普通成员 + 1 个超级管理员 + 1 个系统管理员（两者都不进策略，不该计入）
 	for _, u := range []model.User{
 		{Id: 301, Username: "m1", Password: "password", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "m1a"},
 		{Id: 302, Username: "m2", Password: "password", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "m2a"},
 		{Id: 303, Username: "m3", Password: "password", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "m3a"},
 		{Id: 304, Username: "sys", Password: "password", Role: common.RoleSystemUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "sysa"},
+		{Id: 305, Username: "root", Password: "password", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "roota"},
 	} {
 		require.NoError(t, model.DB.Create(&u).Error)
 	}
@@ -636,17 +637,21 @@ func TestDefaultPolicyReportsAllMemberCount(t *testing.T) {
 	_, read := policyRequest(t, http.MethodGet, "/api/model-policies/default", "", nil, GetDefaultModelPolicy)
 	data, _ := read["data"].(map[string]any)
 	assert.Equal(t, true, data["target_all"])
-	assert.Equal(t, float64(3), data["target_member_count"], "全部成员数应排除系统管理员")
+	assert.Equal(t, float64(3), data["target_member_count"], "全部成员数应排除超级管理员及以上")
 }
 
-// 系统管理员的 target 是历史脏数据：判定层（compileCustomPolicies）不认，
+// 超级管理员及以上的 target 是历史脏数据：判定层（compileCustomPolicies）不认，
 // 展示层也不能把它算进适用对象与受影响人数。
 func TestListModelPoliciesHidesSystemAdminTarget(t *testing.T) {
 	setupModelPolicyControllerTest(t)
 	modelID := seedModelRow(t, "sysadmin-target-model")
 	require.NoError(t, model.DB.Exec("DELETE FROM users").Error)
-	require.NoError(t, model.DB.Create(&model.User{Id: 401, Username: "sysuser", Password: "password",
-		Role: common.RoleSystemUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "sys4"}).Error)
+	for _, u := range []model.User{
+		{Id: 401, Username: "sysuser", Password: "password", Role: common.RoleSystemUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "sys4"},
+		{Id: 402, Username: "rootuser", Password: "password", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "root4"},
+	} {
+		require.NoError(t, model.DB.Create(&u).Error)
+	}
 
 	require.NoError(t, model.DB.Create(&model.ModelPolicy{
 		Name: "带管理员的历史策略", Effect: model.PolicyEffectDeny, Enabled: true, TargetAll: false,
@@ -654,9 +659,11 @@ func TestListModelPoliciesHidesSystemAdminTarget(t *testing.T) {
 	var policy model.ModelPolicy
 	require.NoError(t, model.DB.Where("name = ?", "带管理员的历史策略").First(&policy).Error)
 	require.NoError(t, model.DB.Create(&model.ModelPolicyModel{PolicyId: policy.Id, ModelId: modelID}).Error)
-	require.NoError(t, model.DB.Create(&model.ModelPolicyTarget{
-		PolicyId: policy.Id, SubjectType: model.PolicySubjectUser, SubjectId: 401,
-	}).Error)
+	for _, uid := range []int{401, 402} {
+		require.NoError(t, model.DB.Create(&model.ModelPolicyTarget{
+			PolicyId: policy.Id, SubjectType: model.PolicySubjectUser, SubjectId: uid,
+		}).Error)
+	}
 
 	_, listed := policyRequest(t, http.MethodGet, "/api/model-policies/?p=1&page_size=10", "", nil, ListModelPolicies)
 	require.Equal(t, true, listed["success"], "message=%v", listed["message"])
@@ -664,7 +671,7 @@ func TestListModelPoliciesHidesSystemAdminTarget(t *testing.T) {
 	items, _ := data["items"].([]any)
 	require.Len(t, items, 1)
 	item, _ := items[0].(map[string]any)
-	assert.Equal(t, float64(0), item["target_user_count"], "系统管理员不是策略适用对象")
+	assert.Equal(t, float64(0), item["target_user_count"], "超级管理员及以上不是策略适用对象")
 	assert.Equal(t, float64(0), item["target_member_count"])
 }
 

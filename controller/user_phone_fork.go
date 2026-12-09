@@ -48,7 +48,9 @@ func normalizePhoneFork(raw string) (*string, error) {
 // Unscoped() 是必需的：索引不过滤 deleted_at，软删用户仍占着号码，预检若只看未删除行，
 // 就会把「必然撞索引」的请求当成可通过。
 //
-// excludeUserID > 0 时允许号码仍属于该用户：自助改号重复提交当前号码不应被误判成占用。
+// excludeUserID > 0 时允许号码仍属于该用户：自助改号重复提交当前号码不应被误判成占用，
+// 管理端合并编辑也用它排除目标自己那一行（建号传 0）。注意「与当前值相同」在调用点就先判了、
+// 不会走到预检，所以这个参数实际只兜「库里存着未归一的旧值、与归一后的新值文本不等」这种情形。
 func ensurePhoneFreeWithTx(tx *gorm.DB, phone string, excludeUserID int) error {
 	query := tx.Model(&model.User{}).Unscoped().Where("phone = ?", phone)
 	if excludeUserID > 0 {

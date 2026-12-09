@@ -211,8 +211,20 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
 - **不过滤 `deleted_at`**：软删用户仍占着号码，与原 `user_profile_phone_key` 一致。
 - **`UpdateWithTx` 的 `Omit` 列表必须含 `"phone"`**：该路径用 `Updates(struct)` 整行覆盖，
   GORM 会写入**非 nil** 指针，不排除就会把调用方快照里的旧号码写回。
-- **管理端编辑路径不写 phone**：`user_management_fork.go` 的 `profileUpdates` 与 `EditWithTx`
-  的 updates map 都不含它，请求体里带了也忽略。
+- **编辑路径可改手机号，走合并编辑**：`user_management_fork.go` 把 `phone` 当资料列处理 ——
+  键不存在完全不动、显式 `null` 清空、字符串按建号同一套 11 位口径归一，格式错误在任何写库
+  之前拒掉；占用预检（`Unscoped()`，排除目标自己）与写入同事务，唯一索引兜住并发。
+  改号不推进 `auth_version`、也不要求 step-up：号码在本仓库与 token-master 都不是凭据
+  （没有手机号登录/找回，BFF 改号也不申请 proof）；审计 `changed_fields` 里记 `phone`，
+  不记值。若将来在任一系统里成为凭据，两侧要同时加 proof。
+  **分流认 `role` / `department_id` / `phone` 键，外加一个显式标记 `management_edit: true`**：
+  `phone` 单独也认，因为上游整行回写（`EditWithTx`）根本不写 phone，不认就是
+  「返回 success 但号码没变」；`display_name` 不单独认 —— 上游控制台保存资料时也发它，
+  放进来会把整行回写拖进这条路径，所以只发 `display_name` 的纯资料编辑由 BFF 带
+  `management_edit` 标记进入。标记本身不被当成任何字段写入；不带标记的老请求行为不变。
+  **进了合并编辑后 `phone` 照写**（与 `display_name` / `remark` 同口径，不像 `department_id`
+  那样被当作旧快照忽略）：目前没有客户端同时发 `username` 与 `phone`，真出现时是
+  last-write-wins —— 审计只记列名，区分不了「故意改号」与「回写旧快照」。
 - **自助改号走 `PUT /api/user/self`**：`UpdateSelf` 把请求体里的 `phone` 交给
   `controller/user_phone_fork.go` 的 `handleSelfPhoneUpdateFork`（`handled=false` 表示回显且带其它字段，
   摘掉 `phone` 后继续原分支），归一并做事务内
@@ -226,15 +238,15 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   step-up 与安全通知，不能沿用当前实现。DB 写方仍只有本仓库 Go 代码。
   `buildSelfUserData` / `GetSelfUserById` 同时回显 phone（登录与 refresh 响应同样带出），供个人中心展示；
   `web/src/features/profile/types.ts` 的 `UserProfile` 同步加 `phone?: string | null`（前端只读展示）。
-- **兼容整对象回填**：`phone` 与库里当前值相同（同为 NULL 也算）时视为回显——单独提交当前号码
-  直接成功返回，与其它字段同现则从请求里摘掉后继续原有分支；都不写库、不审计、不消耗额度。
+- **兼容整对象回填（自助路径）**：`phone` 与库里当前值相同（同为 NULL 也算）时视为回显——单独提交
+  当前号码直接成功返回，与其它字段同现则从请求里摘掉后继续原有分支；都不写库、不审计、不消耗额度。
   只有号码真的变化时才要求 `phone` 单独提交：
   与 `username`、`display_name`、`password`、`sidebar_modules`、`language` 同现返回 `PHONE_CONFLICT`
   （`field` 指出冲突字段），不再按分支优先级只生效一个而静默丢字段。
   唯一例外是空值：`password: ""` / `null` 不算冲突。未知字段（`email`、`id`、`quota` 等）仍按原逻辑
   忽略。
 - **`{"phone":null}` 与 `""`、纯空白都表示解绑**：归一为 NULL，不占唯一索引。
-- **枚举防护**：真正尝试改号（含首次设置）按用户 ID 限流 5 次/10 分钟，并叠加
+- **枚举防护（仅自助路径）**：真正尝试改号（含首次设置）按用户 ID 限流 5 次/10 分钟，并叠加
   20 次/10 分钟的 IP 桶——自助注册默认开放、账号可再生，只按用户计数的桶挡不住换账号枚举；
   用户桶拒绝时不再消耗 IP 额度。Redis 固定窗口，Redis 不可用时回退进程内计数，
   超限返回 HTTP 429 + `PHONE_RATE_LIMITED`
@@ -243,9 +255,10 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   不消耗额度——它不会到达查重，没有枚举价值。
   `PHONE_TAKEN` 仍会在额度内暴露单个号码的注册状态，这是不验归属产品决定下的已知残余风险；
   若号码未来承载任何认证语义，需先补归属验证再收紧。
-- **错误码**：`PHONE_INVALID` / `PHONE_TAKEN` / `PHONE_CONFLICT` / `PHONE_RATE_LIMITED`，前三个与
-  `CreateUser` 其它业务失败（含「部门不存在」）同一口径：HTTP 200 + `success:false`；限流沿用标准
-  429。web 控制台按 `message_key` 翻译（`message` 保持英文），BFF 按 `code` 映射。
+- **错误码**：`PHONE_INVALID` / `PHONE_TAKEN` 两条路径共用；`PHONE_CONFLICT` / `PHONE_RATE_LIMITED`
+  仅自助路径。前三个与 `CreateUser` 其它业务失败（含「部门不存在」）同一口径：HTTP 200 +
+  `success:false`；限流沿用标准 429。web 控制台按 `message_key` 翻译（`message` 保持英文），
+  BFF 按 `code` 映射。
 - **持久化从哪里来**：`users.phone` 由 AutoMigrate 建列与索引，**不需要 goose 迁移**。
   针对 AutoMigrate 所建表的 `ALTER TABLE` 不能放进 goose——goose 在 AutoMigrate 之前跑，
   空库上表还不存在；给它加 `to_regclass` 守卫又会被 goose 记为已应用、约束永久缺失。
@@ -1296,7 +1309,8 @@ BFF 的会话 7 天就到期、关浏览器也不通知上游，长期累积后�
 - 同一模型被允许策略和禁止策略同时命中时**禁止优先**；都没命中才回落默认策略。
 - 默认策略是 `is_default = true` 的唯一一行（部分唯一索引 `uk_model_policy_default`），不可删、
   不可停用，只能改效果与模型范围（`PUT /api/model-policies/default`）。
-- `role >= 1000`（系统管理员）短路放行，不进策略，也不计进「全部成员」。
+- `role >= 100`（超级管理员 100 与系统管理员 1000 同权）短路放行，不进策略，也不计进「全部成员」，
+  且不可作为策略的适用对象（`ValidatePolicySubjects` 拒收）。普通管理员 `role = 10` 仍受策略管控。
 
 **四个出口共用一份判定**，避免「广场看得见、一调就 403」：
 
