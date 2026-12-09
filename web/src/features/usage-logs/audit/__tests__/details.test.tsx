@@ -904,7 +904,7 @@ it.each([
     i18n.t
   )
   expect(detail.fields).toContainEqual({
-    label: 'Phone number change',
+    label: 'Operation',
     value: label,
   })
   expect(detail.fields).toContainEqual({

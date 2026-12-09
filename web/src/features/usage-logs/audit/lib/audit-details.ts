@@ -93,9 +93,10 @@ export function auditFieldLabel(key: string, t: TFunction): string {
     case 'changed':
       return t('State changed')
     // [FORK] 自助改号审计 params：变更类型与掩码号码。
-    // 只用专用标签，避免与参数值 Set/Changed/Cleared 拼出「更改：变更」这类读感。
+    // 与 action 共用中性标签「Operation」，避免中文里拼出「手机号变更：变更」的重复读感；
+    // 号码本身由 phone_masked 单独成行，标签不需要再重复“手机号”。
     case 'change':
-      return t('Phone number change')
+      return t('Operation')
     case 'phone_masked':
       return t('Phone number')
     case 'count':
