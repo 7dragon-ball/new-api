@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -47,7 +46,7 @@ func createUserOnce(t *testing.T, identity service.AuthIdentity, body string) cr
 	return result
 }
 
-// createBody 用 json.Marshal 拼 body：手机号用例要传真实的换行/制表符，
+// createBody 用 common.Marshal 拼 body：手机号用例要传真实的换行/制表符，
 // 手工拼串会把它们写成非法 JSON（字面换行不能出现在 JSON 字符串里）。
 func createBody(username, phone string) string {
 	payload := map[string]any{
@@ -56,7 +55,7 @@ func createBody(username, phone string) string {
 		"role":     1,
 		"phone":    phone,
 	}
-	encoded, err := json.Marshal(payload)
+	encoded, err := common.Marshal(payload)
 	if err != nil {
 		panic(err)
 	}

@@ -272,6 +272,18 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
 - **持久化从哪里来**：`users.phone` 由 AutoMigrate 建列与索引，**不需要 goose 迁移**。
   针对 AutoMigrate 所建表的 `ALTER TABLE` 不能放进 goose——goose 在 AutoMigrate 之前跑，
   空库上表还不存在；给它加 `to_regclass` 守卫又会被 goose 记为已应用、约束永久缺失。
+- **验证记录（2026-12-09，`feat/profile-phone`）**：覆盖自助改号写路径
+  （`updateSelfPhoneFork` 事务内 `ensurePhoneFreeWithTx` 预检，并发由 `uk_users_phone` 兜底）。
+  - SQLite（默认夹具）：
+    `go test ./controller -run 'TestUpdateSelf|TestCreateUser|TestEditingUser|TestNormalizePhoneFork|TestSoftDeleted|TestGetSelfReturnsPhone' -count=1`
+    → `ok github.com/QuantumNous/new-api/controller`。
+  - PostgreSQL 16.16（`TEST_SECURITY_DIALECT=postgres`，
+    `TEST_POSTGRES_DSN='postgres://tm:***@127.0.0.1:15432/newapi_cr_test?sslmode=disable'`）：
+    同一条 controller 命令 → `ok ... 21.923s`；
+    `go test ./model -run 'TestUserWithoutPhoneSerializesNullNotMissingKey|TestUserPhoneRoundTrips|TestMultipleUsersMayHaveNullPhone|TestDuplicateNonEmptyPhoneIsRejected|TestPhoneUniqueIndexOnPostgres|TestUpdateWithTxNeverWritesPhone' -count=1`
+    → `ok ... 1.252s`（含 `TestPhoneUniqueIndexOnPostgres`）。
+  - MySQL：未实跑。既有阻塞见 §十二——`*string` 在 MySQL 映射为 TEXT，`uniqueIndex` 报 `1170`；
+    本分支未改动该 tag，不新增验证，也不以“三库兼容”口径交付。
 
 ### 五、日志记录上游密钥指纹
 
