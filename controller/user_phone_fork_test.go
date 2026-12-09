@@ -323,21 +323,57 @@ func TestGetSelfReturnsPhone(t *testing.T) {
 
 // 格式错误：业务失败沿用 HTTP 200 + success:false，号码保持原值。
 func TestUpdateSelfRejectsInvalidPhone(t *testing.T) {
-	user, identity := setupPhoneForkTest(t)
-	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
-		`{"phone":"1234567890"}`, "", identity, UpdateSelf)
-	var result struct {
-		Success bool   `json:"success"`
-		Code    string `json:"code"`
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"ten_digits", `{"phone":"1234567890"}`},
+		{"number_type", `{"phone":12345678901}`},
+		{"bool_type", `{"phone":true}`},
 	}
-	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
-	assert.False(t, result.Success)
-	assert.Equal(t, http.StatusOK, response.Code)
-	assert.Equal(t, "PHONE_INVALID", result.Code)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			user, identity := setupPhoneForkTest(t)
+			response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+				tc.body, "", identity, UpdateSelf)
+			var result struct {
+				Success bool   `json:"success"`
+				Code    string `json:"code"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			assert.False(t, result.Success)
+			assert.Equal(t, http.StatusOK, response.Code)
+			assert.Equal(t, "PHONE_INVALID", result.Code)
 
-	stored, err := model.GetUserById(user.Id, false)
-	require.NoError(t, err)
-	assert.Nil(t, stored.Phone)
+			stored, err := model.GetUserById(user.Id, false)
+			require.NoError(t, err)
+			assert.Nil(t, stored.Phone)
+		})
+	}
+
+	// 非法请求也是一次真实的改号尝试：与改号共用额度，不能成为刷审计的免费通道。
+	t.Run("consumes_quota", func(t *testing.T) {
+		_, identity := setupPhoneForkTest(t)
+		for i := range 5 {
+			response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+				`{"phone":"1234567890"}`, "", identity, UpdateSelf)
+			require.Equal(t, http.StatusOK, response.Code, "第 %d 次: %s", i+1, response.Body.String())
+			var result struct {
+				Code string `json:"code"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			assert.Equal(t, "PHONE_INVALID", result.Code, "第 %d 次: %s", i+1, response.Body.String())
+		}
+
+		response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+			`{"phone":"1234567890"}`, "", identity, UpdateSelf)
+		var result struct {
+			Code string `json:"code"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		assert.Equal(t, http.StatusTooManyRequests, response.Code)
+		assert.Equal(t, "PHONE_RATE_LIMITED", result.Code)
+	})
 }
 
 // 号码已被他人占用时拒绝，且不改动自身号码（软删用户占用号码由建号路径的
@@ -459,8 +495,9 @@ func TestUpdateSelfRejectsMixedPhoneFields(t *testing.T) {
 			assert.Equal(t, originalUsername, stored.Username)
 			assert.Equal(t, originalDisplayName, stored.DisplayName)
 
-			// 混合请求在限流闸门之前返回，不消耗额度：再打 5 次也不应出现 429。
-			for range 5 {
+			// 冲突也计一次真实改号尝试：首次已扣 1 次，再打 4 次用满 5 次额度，
+			// 第 6 次应被限流，而不是无限次免费返回 PHONE_CONFLICT。
+			for range 4 {
 				repeat := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
 					tc.body, "", identity, UpdateSelf)
 				assert.Equal(t, http.StatusOK, repeat.Code, repeat.Body.String())
@@ -472,6 +509,14 @@ func TestUpdateSelfRejectsMixedPhoneFields(t *testing.T) {
 				assert.False(t, repeated.Success)
 				assert.Equal(t, "PHONE_CONFLICT", repeated.Code)
 			}
+			limited := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+				tc.body, "", identity, UpdateSelf)
+			var limitedResult struct {
+				Code string `json:"code"`
+			}
+			require.NoError(t, common.Unmarshal(limited.Body.Bytes(), &limitedResult))
+			assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+			assert.Equal(t, "PHONE_RATE_LIMITED", limitedResult.Code)
 		})
 	}
 }
