@@ -834,84 +834,8 @@ func UpdateSelf(c *gin.Context) {
 	// 兼容整对象回填的客户端：phone 与库里当前值相同时视为回显——不写库、不审计，
 	// 从请求里摘掉后继续走其它字段的原有分支。只有号码真的变化（或首次设置）时才要求
 	// phone 单独提交，避免命中其它早退分支后号码被静默丢掉（未知字段仍按原逻辑忽略）。
-	if phoneValue, phoneExists := requestData["phone"]; phoneExists {
-		phoneSucceeded := false
-		phoneEcho := false
-		defer func() {
-			if !phoneEcho {
-				recordUserSecurityAudit(c, c.GetInt("id"), "user.phone_update", map[string]any{"success": phoneSucceeded})
-			}
-		}()
-
-		var phone *string
-		if phoneValue != nil {
-			phoneStr, isString := phoneValue.(string)
-			if !isString {
-				c.Set("security_error_code", "PHONE_INVALID")
-				common.ApiErrorStatus(c, http.StatusOK, ErrInvalidPhoneFork, gin.H{"code": "PHONE_INVALID"})
-				return
-			}
-			var err error
-			phone, err = normalizePhoneFork(phoneStr)
-			if err != nil {
-				c.Set("security_error_code", "PHONE_INVALID")
-				common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "PHONE_INVALID"})
-				return
-			}
-		}
-
-		conflictField := ""
-		for _, field := range []string{"username", "display_name", "password", "sidebar_modules", "language"} {
-			if _, exists := requestData[field]; !exists || (field == "password" && !passwordRequested) {
-				continue
-			}
-			conflictField = field
-			break
-		}
-
-		userId := c.GetInt("id")
-		if conflictField != "" {
-			storedPhone, err := model.GetUserPhoneFork(userId)
-			if err != nil {
-				c.Set("security_error_code", "PHONE_UPDATE_FAILED")
-				common.ApiError(c, err)
-				return
-			}
-			samePhone := (phone == nil && storedPhone == nil) ||
-				(phone != nil && storedPhone != nil && *phone == *storedPhone)
-			if !samePhone {
-				c.Set("security_error_code", "PHONE_CONFLICT")
-				common.ApiErrorStatus(c, http.StatusOK, ErrPhoneMixedFieldsFork, gin.H{"code": "PHONE_CONFLICT", "field": conflictField})
-				return
-			}
-			phoneEcho = true
-			delete(requestData, "phone")
-		}
-
-		if !phoneEcho {
-			// 枚举防护：PHONE_TAKEN 会把号码是否已注册告诉调用方，逐个提交即可枚举。
-			// 只有真正尝试改号（含首次设置）才消耗额度；回显不消耗，否则整对象回填的
-			// 客户端保存几次资料就会撞上限流。
-			if allowed, retryAfter := middleware.TakePhoneUpdateQuota(c); !allowed {
-				if retryAfter > 0 {
-					c.Header("Retry-After", strconv.FormatInt(retryAfter, 10))
-				}
-				c.Set("security_error_code", "PHONE_RATE_LIMITED")
-				common.ApiErrorStatus(c, http.StatusTooManyRequests, ErrPhoneRateLimitedFork, gin.H{"code": "PHONE_RATE_LIMITED"})
-				return
-			}
-			if err := updateSelfPhoneFork(userId, phone); err != nil {
-				if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
-					c.Set("security_error_code", "PHONE_TAKEN")
-					common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
-					return
-				}
-				c.Set("security_error_code", "PHONE_UPDATE_FAILED")
-				common.ApiError(c, err)
-				return
-			}
-			phoneSucceeded = true
-			common.ApiSuccessT(c, "Update successful", gin.H{"phone": phone})
+	if _, phoneExists := requestData["phone"]; phoneExists {
+		if handleSelfPhoneUpdateFork(c, requestData, passwordRequested) {
 			return
 		}
 	}

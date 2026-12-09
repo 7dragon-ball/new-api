@@ -152,6 +152,13 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
                   <span className='truncate'>{profile.email}</span>
                 </>
               )}
+              {/* [FORK] 个人中心展示已绑定手机号，未绑定时不显示 */}
+              {profile.phone && (
+                <>
+                  <span>•</span>
+                  <span className='truncate'>{profile.phone}</span>
+                </>
+              )}
               {profile.group && (
                 <>
                   <span>•</span>

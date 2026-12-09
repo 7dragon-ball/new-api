@@ -1,12 +1,17 @@
 package controller
 
 import (
+	"errors"
+	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
@@ -21,7 +26,7 @@ var ErrPhoneTakenFork = common.NewMessage("Phone number is already used by anoth
 var ErrPhoneMixedFieldsFork = common.NewMessage("The phone number must be updated separately from other profile fields")
 var ErrPhoneRateLimitedFork = common.NewMessage("Too many phone number change attempts, please try again later")
 
-// normalizePhoneFork 归一建号请求里的手机号。
+// normalizePhoneFork 归一手机号：建号与自助改号共用同一套规则。
 // 返回 nil 表示「没有手机号」——空串与纯空白都归一成 nil，而不是空串（空串会占唯一索引）。
 func normalizePhoneFork(raw string) (*string, error) {
 	trimmed := strings.Trim(raw, phoneForkTrimChars)
@@ -72,4 +77,105 @@ func updateSelfPhoneFork(userId int, phone *string) error {
 		}
 		return tx.Model(&model.User{}).Where("id = ?", userId).Update("phone", phone).Error
 	})
+}
+
+// handleSelfPhoneUpdateFork 处理 PUT /api/user/self 里携带 phone 的自助改号分支。
+// 不验短信、不验归属（产品决定）。归一与查重沿用建号规则，唯一索引兜住并发；
+// UpdateWithTx 的整行覆盖显式排除 phone，所以必须在这里单独写库。
+//
+// 兼容整对象回填的客户端：phone 与库里当前值相同时视为回显——不写库、不审计，
+// 从请求里摘掉后继续走其它字段的原有分支。只有号码真的变化（或首次设置）时才要求
+// phone 单独提交，避免命中其它早退分支后号码被静默丢掉（未知字段仍按原逻辑忽略）。
+//
+// handled 为 true 表示响应已写出，调用方应立即 return；为 false 表示 phone 是回显且
+// 与其它字段同现，phone 已从 requestData 摘除，调用方应继续处理其余字段。
+func handleSelfPhoneUpdateFork(c *gin.Context, requestData map[string]any, passwordRequested bool) (handled bool) {
+	phoneValue := requestData["phone"]
+	phoneSucceeded := false
+	phoneEcho := false
+	defer func() {
+		if !phoneEcho {
+			recordUserSecurityAudit(c, c.GetInt("id"), "user.phone_update", map[string]any{"success": phoneSucceeded})
+		}
+	}()
+
+	var phone *string
+	if phoneValue != nil {
+		phoneStr, isString := phoneValue.(string)
+		if !isString {
+			c.Set("security_error_code", "PHONE_INVALID")
+			common.ApiErrorStatus(c, http.StatusOK, ErrInvalidPhoneFork, gin.H{"code": "PHONE_INVALID"})
+			return true
+		}
+		var err error
+		phone, err = normalizePhoneFork(phoneStr)
+		if err != nil {
+			c.Set("security_error_code", "PHONE_INVALID")
+			common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "PHONE_INVALID"})
+			return true
+		}
+	}
+
+	conflictField := ""
+	for _, field := range []string{"username", "display_name", "password", "sidebar_modules", "language"} {
+		if _, exists := requestData[field]; !exists || (field == "password" && !passwordRequested) {
+			continue
+		}
+		conflictField = field
+		break
+	}
+
+	// 回显判定必须独立于 conflictField：单独提交当前号码同样算回显，
+	// 否则会白扣一次限流额度、重复写库，并写出一条没有变化的审计。
+	userId := c.GetInt("id")
+	storedPhone, err := model.GetUserPhoneFork(userId)
+	if err != nil {
+		c.Set("security_error_code", "PHONE_UPDATE_FAILED")
+		common.ApiError(c, err)
+		return true
+	}
+	samePhone := (phone == nil && storedPhone == nil) ||
+		(phone != nil && storedPhone != nil && *phone == *storedPhone)
+	phoneEcho = samePhone
+
+	if conflictField != "" {
+		if !samePhone {
+			c.Set("security_error_code", "PHONE_CONFLICT")
+			common.ApiErrorStatus(c, http.StatusOK, ErrPhoneMixedFieldsFork, gin.H{"code": "PHONE_CONFLICT", "field": conflictField})
+			return true
+		}
+		// 与其它字段同现且号码未变：摘掉 phone，继续走其它字段的原有分支。
+		delete(requestData, "phone")
+		return false
+	}
+	if samePhone {
+		// 单独提交当前号码：直接按回显成功返回，不进入限流与写库。
+		common.ApiSuccessT(c, "Update successful", gin.H{"phone": phone})
+		return true
+	}
+
+	// 枚举防护：PHONE_TAKEN 会把号码是否已注册告诉调用方，逐个提交即可枚举。
+	// 只有真正尝试改号（含首次设置）才消耗额度；回显不消耗，否则整对象回填的
+	// 客户端保存几次资料就会撞上限流。
+	if allowed, retryAfter := middleware.TakePhoneUpdateQuota(c); !allowed {
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.FormatInt(retryAfter, 10))
+		}
+		c.Set("security_error_code", "PHONE_RATE_LIMITED")
+		common.ApiErrorStatus(c, http.StatusTooManyRequests, ErrPhoneRateLimitedFork, gin.H{"code": "PHONE_RATE_LIMITED"})
+		return true
+	}
+	if err := updateSelfPhoneFork(userId, phone); err != nil {
+		if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
+			c.Set("security_error_code", "PHONE_TAKEN")
+			common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
+			return true
+		}
+		c.Set("security_error_code", "PHONE_UPDATE_FAILED")
+		common.ApiError(c, err)
+		return true
+	}
+	phoneSucceeded = true
+	common.ApiSuccessT(c, "Update successful", gin.H{"phone": phone})
+	return true
 }

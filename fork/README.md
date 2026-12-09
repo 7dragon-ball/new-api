@@ -213,7 +213,9 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   GORM 会写入**非 nil** 指针，不排除就会把调用方快照里的旧号码写回。
 - **管理端编辑路径不写 phone**：`user_management_fork.go` 的 `profileUpdates` 与 `EditWithTx`
   的 updates map 都不含它，请求体里带了也忽略。
-- **自助改号走 `PUT /api/user/self`**：`UpdateSelf` 识别请求体里的 `phone`，归一并做事务内
+- **自助改号走 `PUT /api/user/self`**：`UpdateSelf` 把请求体里的 `phone` 交给
+  `controller/user_phone_fork.go` 的 `handleSelfPhoneUpdateFork`（`handled=false` 表示回显且带其它字段，
+  摘掉 `phone` 后继续原分支），归一并做事务内
   查重（`ensurePhoneFreeWithTx` 传 `excludeUserID`，排除自己，重复提交当前号码不算冲突），成功后写
   `user.phone_update` 审计（模板见 `controller/audit.go` 与 `web/.../usage-logs/lib/format.ts`）。
   **真实尝试失败同样落审计**：`success:false` 与 `code` 写在 defer 里，覆盖校验失败、号码被占、
@@ -221,17 +223,21 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   产品决定不验短信、不验归属，因此该路径不要求 security proof、不发安全通知；这条口径的前提是
   **phone 只用于展示，不得作为登录、找回或 2FA 因子**——哪天它进入认证链路，必须先补归属验证、
   step-up 与安全通知，不能沿用当前实现。DB 写方仍只有本仓库 Go 代码。
-  `buildSelfUserData` / `GetSelfUserById` 同时回显 phone（登录与 refresh 响应同样带出），供个人中心展示。
-- **兼容整对象回填**：`phone` 与库里当前值相同（同为 NULL 也算）时视为回显——从请求里摘掉，
-  继续按其它字段的原有分支处理，不写库、不审计。只有号码真的变化时才要求 `phone` 单独提交：
+  `buildSelfUserData` / `GetSelfUserById` 同时回显 phone（登录与 refresh 响应同样带出），供个人中心展示；
+  `web/src/features/profile/types.ts` 的 `UserProfile` 同步加 `phone?: string | null`（前端只读展示）。
+- **兼容整对象回填**：`phone` 与库里当前值相同（同为 NULL 也算）时视为回显——单独提交当前号码
+  直接成功返回，与其它字段同现则从请求里摘掉后继续原有分支；都不写库、不审计、不消耗额度。
+  只有号码真的变化时才要求 `phone` 单独提交：
   与 `username`、`display_name`、`password`、`sidebar_modules`、`language` 同现返回 `PHONE_CONFLICT`
   （`field` 指出冲突字段），不再按分支优先级只生效一个而静默丢字段。
   唯一例外是空值：`password: ""` / `null` 不算冲突。未知字段（`email`、`id`、`quota` 等）仍按原逻辑
   忽略。
 - **`{"phone":null}` 与 `""`、纯空白都表示解绑**：归一为 NULL，不占唯一索引。
-- **枚举防护**：真正尝试改号（含首次设置与携带不同号码的混合请求）按用户 ID 限流 5 次/10 分钟
+- **枚举防护**：真正尝试改号（含首次设置）按用户 ID 限流 5 次/10 分钟
   （Redis 固定窗口，Redis 不可用时回退进程内计数），超限返回 HTTP 429 + `PHONE_RATE_LIMITED`
   与 `Retry-After`；回显请求不消耗额度，避免整对象回填的客户端保存几次资料就被限流。
+  与其它字段同现但号码不同的混合请求在冲突检查处直接返回 `PHONE_CONFLICT`，不进入限流、
+  不消耗额度——它不会到达查重，没有枚举价值。
   `PHONE_TAKEN` 仍会在额度内暴露单个号码的注册状态，这是不验归属产品决定下的已知残余风险；
   若号码未来承载任何认证语义，需先补归属验证再收紧。
 - **错误码**：`PHONE_INVALID` / `PHONE_TAKEN` / `PHONE_CONFLICT` / `PHONE_RATE_LIMITED`，前三个与
@@ -1515,6 +1521,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `controller/token_test.go`、`controller/admin_user_verification_test.go`、`relay/responses_websocket_test.go`、`service/task_billing_test.go` | 对应测试：owner 用例、批量重置的 proof 前置断言、白名单断言、指纹断言 | 低 |
 | `web/src/i18n/locales/{en,zh,zh-TW,ja,ru,vi,fr}.json`、`web/src/i18n/static-keys.ts` | 新增错误文案的翻译键（部门、手机号、批量重置、单条优先级、令牌使用方等），`static-keys.ts` 同步白名单；另加 `System Admin` 角色标签键（见「十六」） | 低 |
 | `web/src/features/usage-logs/lib/format.ts` | `AUDIT_TEMPLATES` 加 `user.phone_update`（自助改号审计，见「四」） | 低 |
+| `web/src/features/profile/types.ts` | `UserProfile` 加 `phone?: string | null`，个人中心只读展示（见「四」） | 低 |
 | `web/src/features/auth/secure-verification/types.ts` | `SecurityProofScope` / `VerificationOperation` 联合类型加 `admin.user.management` 及 context | 低 |
 | `web/src/features/usage-logs/audit/lib/audit-details.ts` | `AUDIT_ROLE_NAMES` 加 `1000`，并把 3 处角色 allowlist 由 `[…100]` 扩成 `[…1000]`（见「十六」） | 低 |
 | `service/channel_affinity.go` | `gjson` 分支改用 `readAffinityJSONValue`、新增 `gjson_hash` 分支、建键加带长度前缀的 `scopeValue` 段、`GetPreferredChannelByAffinity` 取 scope 并对非法/缺失作用域跳过规则（5 处 `[FORK]`，见「十七」） | 中，逐请求选路热路径 |
@@ -1603,7 +1610,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 373 处、110 个文件（含本分支新增，见「十二」～「二十三」；口径见文末 `grep`）：
+**Go**：当前共 376 处、111 个文件（含本分支新增，见「十二」～「二十三」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -1655,22 +1662,22 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/token_test.go` | 3 |
 | `controller/audit.go` | 3 |
 | `controller/login_verification.go` | 3 |
-| `common/init.go`、`controller/auth_flow_test.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`controller/user_unified_update_fork_test.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
-| `common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `common/init.go`、`controller/auth_flow_test.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/security_enrollment_test.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`controller/user_unified_update_fork_test.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`model/user_phone_fork.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
+| `common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`middleware/phone-update-rate-limit_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .
 ```
 
-**web/（前端）**：当前共 26 处、19 个文件。上游 `web/` 原本一处标记都没有（本 fork 早先只改 i18n
+**web/（前端）**：当前共 28 处、21 个文件。上游 `web/` 原本一处标记都没有（本 fork 早先只改 i18n
 与类型联合，未标），自「十六」角色四档对齐起才首次给页面组件加标记，故单独统计：
 
 | 文件 | 处数 |
 |---|---|
 | `features/usage-logs/audit/lib/audit-details.ts` | 4 |
 | `lib/roles.ts`、`features/users/constants.ts`、`i18n/static-keys.ts`、`features/users/components/data-table-row-actions.tsx` | 各 2 |
-| `lib/admin-permissions.ts`、`components/profile-dropdown.tsx`、`features/users/components/users-mutate-drawer.tsx`、`features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、`features/model-pricing/api.ts`、`features/system-info/hooks/use-node-sync.ts`、`features/system-settings/request-policies/related-policy-link.tsx`、`features/usage-logs/components/usage-logs-provider.tsx`、`features/usage-logs/lib/format.ts`、`routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`、`routes/_authenticated/system-settings/route.tsx` | 各 1 |
+| `lib/admin-permissions.ts`、`components/profile-dropdown.tsx`、`features/users/components/users-mutate-drawer.tsx`、`features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、`features/model-pricing/api.ts`、`features/profile/types.ts`、`features/profile/components/profile-header.tsx`、`features/system-info/hooks/use-node-sync.ts`、`features/system-settings/request-policies/related-policy-link.tsx`、`features/usage-logs/components/usage-logs-provider.tsx`、`features/usage-logs/lib/format.ts`、`routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`、`routes/_authenticated/system-settings/route.tsx` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.ts" --include="*.tsx" web/src

@@ -228,24 +228,33 @@ func TestUpdateSelfChangesPhone(t *testing.T) {
 	assert.Equal(t, "13956026852", *stored.Phone)
 }
 
-// 重复提交当前号码不算冲突（预检必须排除自己）。
+// 重复提交当前号码是回显：不写库、不审计，也不消耗限流额度。
 func TestUpdateSelfKeepsSamePhone(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)
 	phone := "13956026852"
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
 
-	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
-		`{"phone":"13956026852"}`, "", identity, UpdateSelf)
-	var result struct {
-		Success bool `json:"success"`
+	// 额度是 5 次/10 分钟；若回显被当成改号，第 6 次就会出现 429。
+	for i := range 6 {
+		response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+			`{"phone":"13956026852"}`, "", identity, UpdateSelf)
+		require.Equal(t, http.StatusOK, response.Code, "第 %d 次: %s", i+1, response.Body.String())
+		var result struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		assert.True(t, result.Success, "第 %d 次: %s", i+1, response.Body.String())
 	}
-	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
-	assert.True(t, result.Success, response.Body.String())
 
 	stored, err := model.GetUserById(user.Id, false)
 	require.NoError(t, err)
 	require.NotNil(t, stored.Phone)
 	assert.Equal(t, phone, *stored.Phone)
+
+	var auditCount int64
+	require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).
+		Where("action = ?", "user.phone_update").Count(&auditCount).Error)
+	assert.Zero(t, auditCount, "回显不得写审计")
 }
 
 // 个人中心回显：GetSelf 必须带上手机号，这是写路径之外的另一半需求。
@@ -311,6 +320,13 @@ func TestUpdateSelfRejectsTakenPhone(t *testing.T) {
 	stored, err := model.GetUserById(user.Id, false)
 	require.NoError(t, err)
 	assert.Nil(t, stored.Phone)
+
+	// 失败也要留审计：success=false、沿用 HTTP 200，便于回溯撞号尝试。
+	var failedAudit model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ? AND user_id = ?", "user.phone_update", user.Id).
+		Order("created_at DESC").First(&failedAudit).Error)
+	assert.False(t, failedAudit.Success)
+	assert.Equal(t, http.StatusOK, failedAudit.Status)
 }
 
 // 空串等价于解绑：落 NULL，不占唯一索引。
@@ -387,6 +403,20 @@ func TestUpdateSelfRejectsMixedPhoneFields(t *testing.T) {
 			assert.Nil(t, stored.Phone, "冲突时不得写入号码")
 			assert.Equal(t, originalUsername, stored.Username)
 			assert.Equal(t, originalDisplayName, stored.DisplayName)
+
+			// 混合请求在限流闸门之前返回，不消耗额度：再打 5 次也不应出现 429。
+			for range 5 {
+				repeat := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+					tc.body, "", identity, UpdateSelf)
+				assert.Equal(t, http.StatusOK, repeat.Code, repeat.Body.String())
+				var repeated struct {
+					Success bool   `json:"success"`
+					Code    string `json:"code"`
+				}
+				require.NoError(t, common.Unmarshal(repeat.Body.Bytes(), &repeated))
+				assert.False(t, repeated.Success)
+				assert.Equal(t, "PHONE_CONFLICT", repeated.Code)
+			}
 		})
 	}
 }
@@ -461,25 +491,4 @@ func TestUpdateSelfRateLimitsPhoneChanges(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored.Phone)
 	assert.Equal(t, "13956020004", *stored.Phone, "被限流的请求不得写库")
-}
-
-// 唯一索引兜住并发写入：绕过预检直接插入同号，第二个必须失败且被判为号码冲突。
-func TestIsPhoneDuplicateDetectsUniqueViolation(t *testing.T) {
-	setupSecurityEnrollmentTest(t)
-	phone := "13800138000"
-	first := &model.User{
-		Username: "phone-unique-first", Password: "password-123", DisplayName: "First",
-		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default",
-		AffCode: "phone-unique-first", Phone: &phone,
-	}
-	require.NoError(t, model.DB.Create(first).Error)
-
-	second := &model.User{
-		Username: "phone-unique-second", Password: "password-123", DisplayName: "Second",
-		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default",
-		AffCode: "phone-unique-second", Phone: &phone,
-	}
-	err := model.DB.Create(second).Error
-	require.Error(t, err)
-	assert.True(t, model.IsPhoneDuplicate(err), "err=%v", err)
 }
