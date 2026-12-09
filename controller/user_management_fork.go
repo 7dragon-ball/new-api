@@ -2,7 +2,6 @@ package controller
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -299,13 +298,7 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 				same = *phoneToWrite == *current.Phone
 			}
 			if !same {
-				// 预检与写入同事务：并发窗口由 uk_users_phone 兜住（下面映射成 PHONE_TAKEN）。
-				if phoneToWrite != nil {
-					if err := ensurePhoneFreeWithTx(tx, *phoneToWrite, updatedUser.Id); err != nil {
-						return err
-					}
-				}
-				// 与部门同一写法：单列 Update 不会把 nil 当零值跳过，清空能落成 NULL。
+				// 不做占用预检（手机号不唯一）；单列 Update 才能把 nil 落成 NULL。
 				if err := tx.Model(&model.User{}).Where("id = ?", updatedUser.Id).
 					Update("phone", phoneToWrite).Error; err != nil {
 					return err
@@ -325,12 +318,6 @@ func updateUserManagement(c *gin.Context, updatedUser *model.User, keys map[stri
 		}
 		return nil
 	}); err != nil {
-		// [FORK] 手机号并发占用：预检命中与唯一索引兜住的两路都映射成同一个业务码，
-		// 与建号（CreateUser）一致。漏掉的话客户端收到 500 而不是可照着改表单的失败。
-		if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
-			common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
-			return
-		}
 		common.ApiError(c, err)
 		return
 	}

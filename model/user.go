@@ -115,9 +115,10 @@ type User struct {
 	// PUT /api/user/ 的合并编辑（BFF）两条路径改写，其它接口不写。
 	// 接口层允许缺省（自助注册、种子脚本），Web 表单的「必填」只是前端约束。
 	// 指针与 DepartmentId 同一条理由：值类型会被 Updates(struct) 当零值跳过。
-	// 唯一索引只覆盖有号码的行（NULL 之间不冲突）；不过滤 deleted_at，与旧
-	// user_profile_phone_key 一致。
-	Phone          *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:phone IS NOT NULL"`
+	// 不做唯一性：无任何索引，多个账号可共用同一号码。旧唯一索引 `uk_users_phone`
+	// 由 goose 迁移 20261209120000_drop_uk_users_phone.sql 显式删除 ——
+	// AutoMigrate 只建索引不删索引，只改 tag 清不掉存量库上的旧索引。
+	Phone          *string `json:"phone" gorm:"column:phone"`
 	StripeCustomer string  `json:"stripe_customer" gorm:"type:varchar(64);column:stripe_customer;index"`
 	CreatedAt      int64   `json:"created_at" gorm:"autoCreateTime;column:created_at"`
 	LastLoginAt    int64   `json:"last_login_at" gorm:"default:0;column:last_login_at"`

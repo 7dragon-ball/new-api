@@ -190,9 +190,10 @@ ac47e2383  feat(fork): 在 users 表记录真实的最近调用时刻
 被拆成两段——先建账号、再补写手机号，第二段失败就是「账号已存在但手机号没有」的半成功状态。
 
 **做法**：`users` 加一列 `phone`（`*string`），建号时与账号同一个 GORM 事务写入。
+手机号只是资料字段，**不做唯一性**：多个账号可以填同一号码，列上无任何索引。
 
 ```go
-Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:phone IS NOT NULL"`
+Phone *string `json:"phone" gorm:"column:phone"`
 ```
 
 - **只有这一个 tag，没有格式 CHECK —— 与 `department_id` / `last_called_at` 一致。** 三者都是
@@ -201,19 +202,15 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   （BFF 的网关库连接池带 `default_transaction_read_only=on`），没有绕过应用层的写入方；
   而加 CHECK 要多一个启动时 DDL、SQLite 测不到、CI 没有测试 job 设 `TEST_POSTGRES_DSN`
   （只有 `quay-publish.yml`），那条验证会永远 SKIP。全仓 `grep 'check:' model/` 零命中。
-- **`uniqueIndex` 是必需的**：应用层预检有并发窗口，唯一约束只能由索引兜住；索引由 AutoMigrate
-  建列时一并建出，零额外代码。
-- **`where:phone IS NOT NULL` 不是「放过多个 NULL」的开关**：PG / SQLite / MySQL 的唯一索引本就把
-  NULL 视为互不相等，去掉 WHERE 也能建出多个无号码用户（`TestMultipleUsersMayHaveNullPhone`
-  两种写法都通过）。保留它只为让索引只覆盖有号码的行、与旧 `user_profile_phone_key` 同口径。
-  另外只有 postgres 与 sqlite dialector 会把这个子句拼进 DDL，mysql dialector 静默丢弃、退化成
-  普通唯一索引——行为等价（NULL 仍互不冲突），但别以为 MySQL 上也建出了部分索引。
-- **不过滤 `deleted_at`**：软删用户仍占着号码，与原 `user_profile_phone_key` 一致。
+- **不做唯一性**（2026-12-09 产品决定）：手机号只是资料字段，多个账号填同一号码是正常录入。
+  建号与两条编辑路径都不做占用预检、不返回 `PHONE_TAKEN`；与唯一性相关的错误码只剩 `PHONE_INVALID`。
+  **回滚注意**：旧镜像的 AutoMigrate 会把 `uk_users_phone` 建回来，若库里已有重号则启动失败，
+  回滚前需先清重号。
 - **`UpdateWithTx` 的 `Omit` 列表必须含 `"phone"`**：该路径用 `Updates(struct)` 整行覆盖，
   GORM 会写入**非 nil** 指针，不排除就会把调用方快照里的旧号码写回。
 - **编辑路径可改手机号，走合并编辑**：`user_management_fork.go` 把 `phone` 当资料列处理 ——
   键不存在完全不动、显式 `null` 清空、字符串按建号同一套 11 位口径归一，格式错误在任何写库
-  之前拒掉；占用预检（`Unscoped()`，排除目标自己）与写入同事务，唯一索引兜住并发。
+  之前拒掉；不做占用预检（号码不唯一），单列 `Update` 才能把 `nil` 落成 `NULL`。
   改号不推进 `auth_version`、也不要求 step-up：号码在本仓库与 token-master 都不是凭据
   （没有手机号登录/找回，BFF 改号也不申请 proof）；审计 `changed_fields` 里记 `phone`，
   不记值。若将来在任一系统里成为凭据，两侧要同时加 proof。
@@ -227,8 +224,7 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   last-write-wins —— 审计只记列名，区分不了「故意改号」与「回写旧快照」。
 - **自助改号走 `PUT /api/user/self`**：`UpdateSelf` 把请求体里的 `phone` 交给
   `controller/user_phone_fork.go` 的 `handleSelfPhoneUpdateFork`（`handled=false` 表示回显且带其它字段，
-  摘掉 `phone` 后继续原分支），归一并做事务内
-  查重（`ensurePhoneFreeWithTx` 传 `excludeUserID`，排除自己，重复提交当前号码不算冲突），成功后写
+  摘掉 `phone` 后继续原分支），归一后直接写库（不查重），成功后写
   `user.phone_update` 审计（模板见 `controller/audit.go` 与 `web/.../usage-logs/lib/format.ts`）。
   **真实尝试失败同样落审计**：各分支用 `c.Set("security_error_code", ...)` 写错误码，defer 统一
   写 `success:false` 并从上下文取 `code`，覆盖校验失败、字段冲突、限流与写库失败；params 另记
@@ -260,45 +256,55 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   当前号码直接成功返回，与其它字段同现则从请求里摘掉后继续原有分支；都不写库、不审计、不消耗额度。
   判定先比原文、再做归一：库里可能存着未归一的旧值（`+86` 前缀、空格），若先严格校验，
   这类用户每次整对象保存都会收到 `PHONE_INVALID`，连其它字段也存不了。
-  旧值读取在写事务之外：并发两次改号可能各扣一次额度，且后写者覆盖先写者；号码唯一性始终由
-  `uk_users_phone` 兜住，回显是幂等语义，因此不为此加锁。
+  旧值读取在写事务之外：并发两次改号可能各扣一次额度，且后写者覆盖先写者（号码不唯一，
+  没有约束兜底，last-write-wins）；回显是幂等语义，因此不为此加锁。
   只有号码真的变化时才要求 `phone` 单独提交：
   与 `username`、`display_name`、`password`、`sidebar_modules`、`language` 同现返回 `PHONE_CONFLICT`
   （`field` 指出冲突字段），不再按分支优先级只生效一个而静默丢字段。
   唯一例外是空值：`password: ""` / `null` 不算冲突。未知字段（`email`、`id`、`quota` 等）仍按原逻辑
   忽略。
-- **`{"phone":null}` 与 `""`、纯空白都表示解绑**：归一为 NULL，不占唯一索引。
-- **枚举防护（仅自助路径）**：除回显外的每一次改号尝试（含首次设置、格式非法、与其它字段
+- **`{"phone":null}` 与 `""`、纯空白都表示解绑**：归一为 NULL。
+- **改号限流（仅自助路径）**：除回显外的每一次改号尝试（含首次设置、格式非法、与其它字段
   同现的冲突请求）都按用户 ID 限流 5 次/10 分钟，并叠加 20 次/10 分钟的 IP 桶——自助注册默认
-  开放、账号可再生，只按用户计数的桶挡不住换账号枚举；用户桶拒绝时不再消耗 IP 额度。
+  开放、账号可再生，只按用户计数的桶挡不住换账号刷。用户桶拒绝时不再消耗 IP 额度。
   Redis 固定窗口，Redis 不可用时回退进程内计数，超限返回 HTTP 429 + `PHONE_RATE_LIMITED`
   与 `Retry-After`。只有回显（号码与库中相同）不消耗额度，避免整对象回填的客户端保存几次
   资料就被限流；非法与冲突请求同样先扣额度再返回，否则它们既不消耗额度、又要在 defer 里
   同步写审计，已登录账号可用这类请求刷审计日志。
-  `PHONE_TAKEN` 仍会在额度内暴露单个号码的注册状态，这是不验归属产品决定下的已知残余风险
-  （owner 已确认接受，见上）；若号码未来承载任何认证语义，需先补归属验证再收紧。
-- **错误码**：`PHONE_INVALID` / `PHONE_TAKEN` 两条路径共用；`PHONE_CONFLICT` / `PHONE_RATE_LIMITED` /
-  `PHONE_UPDATE_FAILED` 仅自助路径。前三个与 `CreateUser` 其它业务失败（含「部门不存在」）同一口径：
+  号码不唯一后，「枚举号码注册状态」不再是风险（任何号码都能填），限流留着是为了限制审计与
+  写入的放大。
+- **错误码**：`PHONE_INVALID` 由建号与自助路径共用；`PHONE_CONFLICT` / `PHONE_RATE_LIMITED` /
+  `PHONE_UPDATE_FAILED` 仅自助路径。前两个与 `CreateUser` 其它业务失败（含「部门不存在」）同一口径：
   HTTP 200 + `success:false`；限流沿用标准 429。`PHONE_UPDATE_FAILED` 只返回固定文案
   `Update failed`，原始 DB 错误只进服务端日志，不回给客户端。web 控制台按 `message_key` 翻译
   （`message` 保持英文），BFF 按 `code` 映射。
-- **持久化从哪里来**：`users.phone` 由 AutoMigrate 建列与索引，**不需要 goose 迁移**。
-  针对 AutoMigrate 所建表的 `ALTER TABLE` 不能放进 goose——goose 在 AutoMigrate 之前跑，
-  空库上表还不存在；给它加 `to_regclass` 守卫又会被 goose 记为已应用、约束永久缺失。
-- **验证记录（2026-12-09，`feat/profile-phone`）**：覆盖自助改号写路径
-  （`updateSelfPhoneFork` 事务内 `ensurePhoneFreeWithTx` 预检，并发由 `uk_users_phone` 兜底）。
+- **列与索引：先建后删**：列仍由 AutoMigrate 建。旧唯一索引 `uk_users_phone` 只能靠 goose
+  显式 `DROP INDEX`（`migrations/postgres/20261209120000_drop_uk_users_phone.sql`）——
+  AutoMigrate 只建索引不删索引，只改 tag 清不掉存量库上的旧索引。这条 DROP 不引用表名，
+  空库上也是空操作，所以不踩下面那条禁忌。
+  **只对 PostgreSQL 生效，而这正好够用**：goose 迁移是 PG-only（`runForkMigrations` 在非 PG 库
+  直接报错）。产品只部署 PG，SQLite 只作为自动化测试的内存库（每次启动都从空库 AutoMigrate，
+  从未被旧镜像建过索引），MySQL 不在运行范围，因此**不存在需要清索引的非 PG 存量库**，
+  这条 DROP 覆盖了全部真实库。针对 AutoMigrate 所建表的 `ALTER TABLE` 不能放进 goose——
+  goose 在 AutoMigrate 之前跑，空库上表还不存在；给它加 `to_regclass` 守卫又会被 goose 记为已应用、
+  约束永久缺失。
+- **验证记录**：
   - SQLite（默认夹具）：
     `go test ./controller -run 'TestUpdateSelf|TestCreateUser|TestEditingUser|TestNormalizePhoneFork|TestSoftDeleted|TestGetSelfReturnsPhone' -count=1`
-    → `ok github.com/QuantumNous/new-api/controller`。
+    → `ok github.com/QuantumNous/new-api/controller`；`go test ./model -run 'Phone|ForkMigration' -count=1` → `ok`。
     其中 `TestUpdateSelfRejectsInvalidPhone/consumes_quota` 与
-    `TestUpdateSelfRejectsMixedPhoneFields` 钉住「非法/冲突请求同样消耗额度，第 6 次返回 429」。
-  - PostgreSQL 16.16（`TEST_SECURITY_DIALECT=postgres`，
-    `TEST_POSTGRES_DSN='postgres://tm:***@127.0.0.1:15432/newapi_cr_test?sslmode=disable'`）：
-    同一条 controller 命令 → `ok ... 21.923s`；
-    `go test ./model -run 'TestUserWithoutPhoneSerializesNullNotMissingKey|TestUserPhoneRoundTrips|TestMultipleUsersMayHaveNullPhone|TestDuplicateNonEmptyPhoneIsRejected|TestPhoneUniqueIndexOnPostgres|TestUpdateWithTxNeverWritesPhone' -count=1`
-    → `ok ... 1.252s`（含 `TestPhoneUniqueIndexOnPostgres`）。
-  - MySQL：未实跑。既有阻塞见 §十二——`*string` 在 MySQL 映射为 TEXT，`uniqueIndex` 报 `1170`；
-    本分支未改动该 tag，不新增验证，也不以“三库兼容”口径交付。
+    `TestUpdateSelfRejectsMixedPhoneFields` 钉住「非法/冲突请求同样消耗额度，第 6 次返回 429」；
+    `TestUpdateSelfAllowsPhoneUsedByAnotherUser` 与 `TestCreateUserAllowsDuplicatePhone` 钉住不查重。
+  - 升级路径：`TestPhoneUniqueIndexDroppedByForkMigration` 手建旧的部分唯一索引 →
+    `runForkMigrations()` → 断言索引消失、同号两条落库；`TestDropPhoneUniqueIndexMigration`
+    是 CI 无 PG 时的离线兜底，只钉 SQL 文本。
+  - PostgreSQL：`feat/profile-phone` 时期跑过同一条 controller 命令（`ok ... 21.923s`），但那轮仍
+    断言唯一性；手机号不唯一的改动按 owner 决定直接合入，`model` 侧旧断言
+    （`TestDuplicateNonEmptyPhoneIsRejected` / `TestPhoneUniqueIndexOnPostgres`）已改为
+    `TestDuplicateNonEmptyPhoneIsAllowed`，**发布前必须在本机 PG 上重跑**：
+    `TEST_POSTGRES_DSN='postgres://.../newapi_cr_test?sslmode=disable' go test ./model/ ./controller/ -run 'Phone|ForkMigration' -count=1`。
+  - MySQL：未实跑。旧 `uniqueIndex` 曾报 `1170`（`*string` 在 MySQL 映射为 TEXT，不能作唯一索引），
+    tag 已去掉，但本分支仍未在 MySQL 上验证，不以“三库兼容”口径交付。
 
 ### 五、日志记录上游密钥指纹
 
@@ -718,10 +724,14 @@ proof 只能用在签发时确认的那一批账号上。逐目标沿用 `canMan
 - MySQL 失败是**既有限制、与本分支无关**：共 12 处（`model` 1 处 + `controller` 11 处），报错一致为
   `Error 1170 (42000): BLOB/TEXT column 'phone' used in key specification without a key length`，
   源自 `model/user.go` 的 `Phone *string ... uniqueIndex:uk_users_phone`——MySQL 把 `*string` 渲染成
-  `TEXT`，唯一索引需要 key length（PG / SQLite 无此约束）。该 tag 在本分支未改动
-  （`git diff fork/main...HEAD -- model/user.go` 为空），并在 `fork/main` 的干净 worktree 上以同一 DSN
-  复现同一报错（`go test ./model/ -run TestAuthCacheIntegrityDatabaseMatrix`：`/mysql` FAIL，
+  `TEXT`，唯一索引需要 key length（PG / SQLite 无此约束）。该 tag 在**那次记录时**（2026-11-26）未改动，
+  并在 `fork/main` 的干净 worktree 上以同一 DSN 复现同一报错
+  （`go test ./model/ -run TestAuthCacheIntegrityDatabaseMatrix`：`/mysql` FAIL，
   `/sqlite`、`/postgres` PASS）。与上面「数据库」一节的「MySQL 不在运行范围」一致。
+  > **更新（2026-12-09，`feat/phone-no-unique`）**：该 `uniqueIndex` 已随「手机号不再唯一」删除，
+  > 上述 1170 的直接成因消失。但 MySQL 未重跑：既有失败点 12 处是整包 `model` / `controller` 的
+  > MySQL 子测试，是否还有别的 1170 来源（其它 `*string` + 索引的组合）未逐一核对，
+  > 因此「MySQL 不在运行范围」的结论不变。
 - `relaykit` / `tokenkit` 独立构建：各自 `GOWORK=off go build ./...` 通过。
 
 ### 十三、自动停用只放行秘钥类 `channel:*` 错误
@@ -1605,8 +1615,9 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | 文件 | 内容 |
 |---|---|
 | `model/department_fork.go` | `Department` 模型、名字归一与校验、`LockDepartmentWithTx` / `EnsureDepartmentExistsWithTx` |
-| `model/user_phone_fork.go` | `IsPhoneDuplicate`：只认 `uk_users_phone` 唯一索引冲突（PG 看约束名、SQLite 看错误文本）；`GetUserPhoneFork` 读取当前号码供回显判定 |
-| `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验、`ensurePhoneFreeWithTx` 事务内预检（`excludeUserID` 供自助改号与合并编辑排除目标自己）、`updateSelfPhoneFork` 写号、五条 `common.Message` 错误（含 `PHONE_UPDATE_FAILED` 固定文案、`PHONE_CONFLICT` 混合字段与 `PHONE_RATE_LIMITED` 限流）；回显先比原文再归一 |
+| `model/user_phone_fork.go` | `GetUserPhoneFork` 读取当前号码供回显判定（`IsPhoneDuplicate` 已随唯一性一起删除） |
+| `controller/user_phone_fork.go` | `normalizePhoneFork` 归一与 11 位校验（不查重）、`updateSelfPhoneFork` 写号、四条 `common.Message` 错误（`PHONE_INVALID` / `PHONE_CONFLICT` / `PHONE_RATE_LIMITED` / `PHONE_UPDATE_FAILED`）；回显先比原文再归一 |
+| `migrations/postgres/20261209120000_drop_uk_users_phone.sql` | 删旧唯一索引 `uk_users_phone`（AutoMigrate 只建索引不删索引，只能显式 DROP） |
 | `middleware/phone-update-rate-limit_fork.go` | 自助改号按用户 ID + IP 双桶限流（Redis 固定窗口 + 内存回退）：`TakePhoneUpdateQuota`、`ResetPhoneUpdateRateLimitForTest`；回显请求不消耗额度（见「四」） |
 | `middleware/phone-update-rate-limit_fork_test.go` | 双桶限流与内存回退用例（含 `Retry-After` 断言）；不塞进上游 `rate_limit_test.go` |
 | `model/goose_fork.go` | 内嵌 PG 迁移的 goose 集成：`Provider.Up()`、非 PG 库直接拒绝 |
@@ -1719,8 +1730,8 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/token_test.go` | 3 |
 | `controller/audit.go` | 3 |
 | `controller/login_verification.go` | 3 |
-| `common/init.go`、`controller/auth_flow_test.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/security_enrollment_test.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`model/user_phone_fork.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
-| `common/rate-limit.go`、`common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`middleware/phone-update-rate-limit_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `common/init.go`、`controller/auth_flow_test.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/security_enrollment_test.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
+| `common/rate-limit.go`、`common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`middleware/phone-update-rate-limit_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_phone_fork.go`、`model/user_department_fork_test.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 
 ```bash

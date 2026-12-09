@@ -139,10 +139,8 @@ func TestMigrateLegacyRootRoleFallsBackToSmallestID(t *testing.T) {
 // 时升级为 1000，重复执行保持幂等。PostgreSQL 通过 TEST_POSTGRES_DSN 指向真实
 // 实例，未配置时跳过；SQLite 始终运行。
 //
-// 不含 MySQL：本 fork 的 User.phone 带 `uniqueIndex:uk_users_phone` 且未设 size，
-// MySQL 上 AutoMigrate(&User{}) 会直接报 1170（BLOB/TEXT 列无长度不能建索引），
-// 即 MySQL 根本建不出 users 表，角色迁移无从执行。这是 fork 既有的 PostgreSQL-only
-// 限制（与 department、phone 的 pgconn 判重同源），非本次角色改造引入。
+// 不含 MySQL：本 fork 的既有 PostgreSQL-only 限制，与本改动无关。历史上 `User.phone` 曾带
+// `uniqueIndex:uk_users_phone` 导致 MySQL 建表报 1170，去掉该索引后原因已消失，但未在 MySQL 上重跑。
 func TestMigrateLegacyRootRoleDialects(t *testing.T) {
 	originalDB := DB
 	t.Cleanup(func() { DB = originalDB })
@@ -335,9 +333,8 @@ func TestMigrateLegacyRootRoleFallbackSkipsNonRootSmallestID(t *testing.T) {
 // `status=启用`）都必须在 SQLite 与 PostgreSQL 上行为一致——普通成员不计入守卫、禁用账号不被
 // 升级、启用与禁用并存时只升级启用账号。DSN 未配置的库按仓库约定跳过（同 auth_cache_integrity_test.go）。
 //
-// 不含 MySQL：`User.Phone`（`*string` + `uniqueIndex:uk_users_phone`）在 MySQL 上映射为 TEXT，
-// AutoMigrate 建唯一索引时报 1170（BLOB/TEXT column 'phone' used in key specification），
-// 与本改动无关；仓库既有 `TestAuthCacheIntegrityDatabaseMatrix` 的 MySQL 分支同样失败。
+// 不含 MySQL：只在 SQLite + PostgreSQL 上验证。`User.Phone` 曾因 `uniqueIndex:uk_users_phone`
+// 在 MySQL 报 1170，去掉该索引后原因已消失但未重跑；该分支历史上有既有失败。
 func TestRoleFixDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
