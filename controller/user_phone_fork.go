@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 
@@ -25,6 +26,7 @@ var ErrInvalidPhoneFork = common.NewMessage("Phone number must be 11 digits")
 var ErrPhoneTakenFork = common.NewMessage("Phone number is already used by another user")
 var ErrPhoneMixedFieldsFork = common.NewMessage("The phone number must be updated separately from other profile fields")
 var ErrPhoneRateLimitedFork = common.NewMessage("Too many phone number change attempts, please try again later")
+var ErrPhoneUpdateFailedFork = common.NewMessage("Update failed")
 
 // normalizePhoneFork 归一手机号：建号与自助改号共用同一套规则。
 // 返回 nil 表示「没有手机号」——空串与纯空白都归一成 nil，而不是空串（空串会占唯一索引）。
@@ -116,19 +118,13 @@ func handleSelfPhoneUpdateFork(c *gin.Context, requestData map[string]any, passw
 		recordUserSecurityAudit(c, userId, "user.phone_update", auditParams)
 	}()
 
-	var phone *string
+	var phoneStr string
 	if phoneValue != nil {
-		phoneStr, isString := phoneValue.(string)
+		var isString bool
+		phoneStr, isString = phoneValue.(string)
 		if !isString {
 			c.Set("security_error_code", "PHONE_INVALID")
 			common.ApiErrorStatus(c, http.StatusOK, ErrInvalidPhoneFork, gin.H{"code": "PHONE_INVALID"})
-			return true
-		}
-		var err error
-		phone, err = normalizePhoneFork(phoneStr)
-		if err != nil {
-			c.Set("security_error_code", "PHONE_INVALID")
-			common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "PHONE_INVALID"})
 			return true
 		}
 	}
@@ -150,10 +146,29 @@ func handleSelfPhoneUpdateFork(c *gin.Context, requestData map[string]any, passw
 	// 不为此加锁，避免把一次读放大成串行事务。
 	storedPhone, err := model.GetUserPhoneFork(userId)
 	if err != nil {
+		logger.LogError(c, common.LogText("read phone for user failed: %v", err))
 		c.Set("security_error_code", "PHONE_UPDATE_FAILED")
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusOK, ErrPhoneUpdateFailedFork, gin.H{"code": "PHONE_UPDATE_FAILED"})
 		return true
 	}
+
+	var phone *string
+	if phoneValue != nil {
+		// 先比对原文、再归一：库里可能存着未归一的旧值（带 "+86" 前缀、空格等），
+		// 整对象回填的客户端会把原值发回来。若先做严格校验，这类用户每次保存资料都会
+		// 收到 PHONE_INVALID，连手机号以外的字段也存不了。原文与库里完全一致即视为回显。
+		if storedPhone != nil && phoneStr == *storedPhone {
+			phone = storedPhone
+		} else {
+			phone, err = normalizePhoneFork(phoneStr)
+			if err != nil {
+				c.Set("security_error_code", "PHONE_INVALID")
+				common.ApiErrorStatus(c, http.StatusOK, err, gin.H{"code": "PHONE_INVALID"})
+				return true
+			}
+		}
+	}
+
 	samePhone := (phone == nil && storedPhone == nil) ||
 		(phone != nil && storedPhone != nil && *phone == *storedPhone)
 	phoneEcho = samePhone
@@ -166,7 +181,8 @@ func handleSelfPhoneUpdateFork(c *gin.Context, requestData map[string]any, passw
 	default:
 		phoneChange = "changed"
 	}
-	if phone != nil {
+	// 回显可能带回未归一的旧值，长度不一定是 11；只有通过正则校验的号码才做掩码。
+	if phone != nil && phoneForkRe.MatchString(*phone) {
 		phoneMasked = (*phone)[:3] + "****" + (*phone)[7:]
 	}
 
@@ -203,8 +219,9 @@ func handleSelfPhoneUpdateFork(c *gin.Context, requestData map[string]any, passw
 			common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
 			return true
 		}
+		logger.LogError(c, common.LogText("update phone for user failed: %v", err))
 		c.Set("security_error_code", "PHONE_UPDATE_FAILED")
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusOK, ErrPhoneUpdateFailedFork, gin.H{"code": "PHONE_UPDATE_FAILED"})
 		return true
 	}
 	phoneSucceeded = true

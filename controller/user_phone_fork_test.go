@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/stretchr/testify/assert"
@@ -22,6 +23,16 @@ type createUserResult struct {
 	Data    struct {
 		Id float64 `json:"id"`
 	} `json:"data"`
+}
+
+// setupPhoneForkTest 在公共夹具上复位改号限流桶：限流状态是进程内的，同一用户 ID
+// 在多个用例间复用，不复位会让后面的用例一开始就接近上限。放在 fork 测试文件里，
+// 避免改动上游 security_enrollment_test.go 的 fixture。
+func setupPhoneForkTest(t *testing.T) (*model.User, service.AuthIdentity) {
+	t.Helper()
+	user, identity := setupSecurityEnrollmentTest(t)
+	middleware.ResetPhoneUpdateRateLimitForTest()
+	return user, identity
 }
 
 // createUserOnce 发一次建号请求。**不调用夹具** —— setupUserSearchControllerTest
@@ -207,7 +218,7 @@ func TestEditingUserChangesPhone(t *testing.T) {
 
 // 自助换号：体里只带 phone，不要求 proof（产品决定不验短信/归属）。
 func TestUpdateSelfChangesPhone(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
 		`{"phone":"13956026852"}`, "", identity, UpdateSelf)
 	var result struct {
@@ -238,7 +249,7 @@ func TestUpdateSelfChangesPhone(t *testing.T) {
 
 // 重复提交当前号码是回显：不写库、不审计，也不消耗限流额度。
 func TestUpdateSelfKeepsSamePhone(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	phone := "13956026852"
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
 
@@ -265,9 +276,36 @@ func TestUpdateSelfKeepsSamePhone(t *testing.T) {
 	assert.Zero(t, auditCount, "回显不得写审计")
 }
 
+// 未归一的旧值（历史数据）：原样回填也必须视为回显，不能因先做严格校验而让整对象保存失败。
+func TestUpdateSelfEchoesUnnormalizedStoredPhone(t *testing.T) {
+	user, identity := setupPhoneForkTest(t)
+	stored := "+8613956026852"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", stored).Error)
+
+	// 与其它字段同现：应摘掉 phone 后继续，language 正常更新且不返回 PHONE_CONFLICT。
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
+		`{"phone":"+8613956026852","language":"en"}`, "", identity, UpdateSelf)
+	require.Equal(t, http.StatusOK, response.Code)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	assert.True(t, result.Success, response.Body.String())
+
+	after, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	require.NotNil(t, after.Phone)
+	assert.Equal(t, stored, *after.Phone, "回显不得改写未归一的旧值")
+
+	var auditCount int64
+	require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).
+		Where("action = ?", "user.phone_update").Count(&auditCount).Error)
+	assert.Zero(t, auditCount, "回显不得写审计")
+}
+
 // 个人中心回显：GetSelf 必须带上手机号，这是写路径之外的另一半需求。
 func TestGetSelfReturnsPhone(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	phone := "13956026852"
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
 
@@ -286,7 +324,7 @@ func TestGetSelfReturnsPhone(t *testing.T) {
 
 // 格式错误：业务失败沿用 HTTP 200 + success:false，号码保持原值。
 func TestUpdateSelfRejectsInvalidPhone(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
 		`{"phone":"1234567890"}`, "", identity, UpdateSelf)
 	var result struct {
@@ -306,7 +344,7 @@ func TestUpdateSelfRejectsInvalidPhone(t *testing.T) {
 // 号码已被他人占用时拒绝，且不改动自身号码（软删用户占用号码由建号路径的
 // TestSoftDeletedUserStillOccupiesPhone 覆盖）。
 func TestUpdateSelfRejectsTakenPhone(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	other := &model.User{
 		Username: "phone-owner", Password: "password-123", DisplayName: "Phone Owner",
 		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "phone-owner",
@@ -342,7 +380,7 @@ func TestUpdateSelfRejectsTakenPhone(t *testing.T) {
 
 // 空串等价于解绑：落 NULL，不占唯一索引。
 func TestUpdateSelfClearsPhoneWithBlank(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	phone := "13956026852"
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
 
@@ -368,7 +406,7 @@ func TestUpdateSelfClearsPhoneWithBlank(t *testing.T) {
 
 // JSON null 与空串等价：解绑并落 NULL。
 func TestUpdateSelfClearsPhoneWithNull(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	phone := "13956026852"
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
 
@@ -400,7 +438,7 @@ func TestUpdateSelfRejectsMixedPhoneFields(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			user, identity := setupSecurityEnrollmentTest(t)
+			user, identity := setupPhoneForkTest(t)
 			originalUsername, originalDisplayName := user.Username, user.DisplayName
 
 			response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
@@ -441,7 +479,7 @@ func TestUpdateSelfRejectsMixedPhoneFields(t *testing.T) {
 
 // 整对象回填：phone 与当前值相同时视为回显，不得与其它字段冲突，其它字段照常生效。
 func TestUpdateSelfAllowsEchoingPhoneWithOtherFields(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	phone := "13956026852"
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("phone", phone).Error)
 
@@ -464,7 +502,7 @@ func TestUpdateSelfAllowsEchoingPhoneWithOtherFields(t *testing.T) {
 
 // 空密码表示「不改密码」，与 phone 同现不算冲突（README 里的回填例外）。
 func TestUpdateSelfAllowsPhoneWithBlankPassword(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
 		`{"phone":"13956026852","password":""}`, "", identity, UpdateSelf)
 	var result struct {
@@ -481,7 +519,7 @@ func TestUpdateSelfAllowsPhoneWithBlankPassword(t *testing.T) {
 
 // 改号限流：PHONE_TAKEN 会泄露号码注册状态，必须限制枚举速率。
 func TestUpdateSelfRateLimitsPhoneChanges(t *testing.T) {
-	user, identity := setupSecurityEnrollmentTest(t)
+	user, identity := setupPhoneForkTest(t)
 	for i := range 5 {
 		body := fmt.Sprintf(`{"phone":"1395602%04d"}`, i)
 		response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
