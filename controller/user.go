@@ -529,6 +529,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"role":              user.Role,
 		"status":            user.Status,
 		"email":             user.Email,
+		"phone":             user.Phone, // [FORK] 个人中心回显并自助更换手机号
 		"github_id":         user.GitHubId,
 		"discord_id":        user.DiscordId,
 		"oidc_id":           user.OidcId,
@@ -828,6 +829,18 @@ func UpdateSelf(c *gin.Context) {
 		password, isString := value.(string)
 		passwordRequested = !isString || password != ""
 	}
+	// [FORK] 自助更换手机号：不验短信、不验归属（产品决定）。归一与查重沿用建号规则，
+	// 唯一索引兜住并发；UpdateWithTx 的整行覆盖显式排除 phone，所以必须在这里单独写库。
+	//
+	// 兼容整对象回填的客户端：phone 与库里当前值相同时视为回显——不写库、不审计，
+	// 从请求里摘掉后继续走其它字段的原有分支。只有号码真的变化（或首次设置）时才要求
+	// phone 单独提交，避免命中其它早退分支后号码被静默丢掉（未知字段仍按原逻辑忽略）。
+	if _, phoneExists := requestData["phone"]; phoneExists {
+		if handleSelfPhoneUpdateFork(c, requestData, passwordRequested) {
+			return
+		}
+	}
+
 	succeeded, notificationFailed := false, false
 	if passwordRequested {
 		defer func() {
@@ -1088,7 +1101,7 @@ func CreateUser(c *gin.Context) {
 		Role:        user.Role, // 保持管理员设置的角色
 		// [FORK] 部门归属随建号一并写上游，与 users 同一事务
 		DepartmentId: user.DepartmentId,
-		// [FORK] 手机号同一事务写入（编辑路径另走合并编辑，见 user_management_fork.go）
+		// [FORK] 手机号同一事务写入；建号后仅自助改号与合并编辑路径可改
 		Phone: phone,
 	}
 	// [FORK] 部门存在性校验与建号放进同一事务，被拒时 users 表不得新增行。

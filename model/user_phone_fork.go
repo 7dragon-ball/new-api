@@ -7,6 +7,16 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// [FORK] GetUserPhoneFork 读取用户当前手机号；NULL 返回 nil。
+// 仅用于把「与当前值相同的 phone」识别成回显，不参与任何写路径。
+func GetUserPhoneFork(userId int) (*string, error) {
+	var user User
+	if err := DB.Select("phone").First(&user, userId).Error; err != nil {
+		return nil, err
+	}
+	return user.Phone, nil
+}
+
 // [FORK] 手机号唯一索引冲突判定。
 //
 // 只认 uk_users_phone：users 表上还有其它唯一索引（username、aff_code、

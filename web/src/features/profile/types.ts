@@ -47,6 +47,9 @@ export interface UserProfile {
   role: number
   /** Email address */
   email?: string
+  // [FORK] 自助改号只经 PUT /api/user/self；phone 仅展示，不参与登录/找回/2FA。
+  /** Phone number (null when unbound) */
+  phone?: string | null
   /** User group */
   group: string
   /** Current quota balance */
