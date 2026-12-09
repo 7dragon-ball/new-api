@@ -230,9 +230,10 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   摘掉 `phone` 后继续原分支），归一并做事务内
   查重（`ensurePhoneFreeWithTx` 传 `excludeUserID`，排除自己，重复提交当前号码不算冲突），成功后写
   `user.phone_update` 审计（模板见 `controller/audit.go` 与 `web/.../usage-logs/lib/format.ts`）。
-  **真实尝试失败同样落审计**：`success:false` 与 `code` 写在 defer 里，覆盖校验失败、号码被占、
-  限流与写库失败；params 另记 `change`（`set`/`changed`/`cleared`）与掩码号码 `phone_masked`，
-  便于排查且不落完整号码。整对象回填的 phone 回显不写库、不审计。
+  **真实尝试失败同样落审计**：各分支用 `c.Set("security_error_code", ...)` 写错误码，defer 统一
+  写 `success:false` 并从上下文取 `code`，覆盖校验失败、字段冲突、限流与写库失败；params 另记
+  `change`（`set`/`changed`/`cleared`）与掩码号码 `phone_masked`，便于排查且不落完整号码。
+  整对象回填的 phone 回显不写库、不审计。
   产品决定不验短信、不验归属，因此该路径不要求 security proof、不发安全通知；这条口径的前提是
   **phone 只用于展示，不得作为登录、找回或 2FA 因子**——哪天它进入认证链路，必须先补归属验证、
   step-up 与安全通知，不能沿用当前实现。DB 写方仍只有本仓库 Go 代码。
@@ -241,6 +242,18 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   step-up / 归属验证 / 安全通知。若前置条件被打破，必须先撤回此例外。
   该例外的残余风险是**改号没有外部感知渠道**（不发通知）：账号被盗后换号不会触发任何用户可见提醒，
   目前的缓解只有「phone 仅展示 + 审计留痕」；前置条件一旦被打破，随 step-up 一并补安全通知。
+  - **OWASP 对照记录（ASVS 5.0.0，2026-12-09）**：审查基准为
+    [Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、
+    [Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+    以及 ASVS 5.0.0 V6 Authentication / V7 Session Management 中「敏感账户变更应再认证」的要求。
+    本路径**未满足**再认证要求，按 owner 决定记为书面例外，不宣称 ASVS 合规；未逐条映射
+    requirement ID（将来需要合规声明时先补这份映射，再做完整复核）。
+  - **CSRF 论证**：`PUT /api/user/self` 的 body 是 JSON，跨站表单无法构造该方法与 content-type，
+    跨源 fetch 会先发预检；会话 Cookie 为 `SameSite=Strict`（`service/auth_session.go`）。
+    全局 CORS 是 `AllowAllOrigins=true` + `AllowCredentials=true`（`middleware/cors.go`），
+    浏览器按规范拒绝 `Access-Control-Allow-Origin: *` 下的带凭据跨源请求，因此当前不依赖
+    CSRF token 不构成可利用缺口。但这是配置组合的副作用，不是显式控制：若改成反射 Origin、
+    允许简单请求，或把该端点改为表单可提交的 content-type，必须补 CSRF 控制并重新评估本例外。
   `buildSelfUserData` / `GetSelfUserById` 同时回显 phone（登录与 refresh 响应同样带出），供个人中心展示；
   `web/src/features/profile/types.ts` 的 `UserProfile` 同步加 `phone?: string | null`（前端只读展示）。
 - **兼容整对象回填（自助路径）**：`phone` 与库里当前值相同（同为 NULL 也算）时视为回显——单独提交
@@ -255,13 +268,13 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   唯一例外是空值：`password: ""` / `null` 不算冲突。未知字段（`email`、`id`、`quota` 等）仍按原逻辑
   忽略。
 - **`{"phone":null}` 与 `""`、纯空白都表示解绑**：归一为 NULL，不占唯一索引。
-- **枚举防护（仅自助路径）**：真正尝试改号（含首次设置）按用户 ID 限流 5 次/10 分钟，并叠加
-  20 次/10 分钟的 IP 桶——自助注册默认开放、账号可再生，只按用户计数的桶挡不住换账号枚举；
-  用户桶拒绝时不再消耗 IP 额度。Redis 固定窗口，Redis 不可用时回退进程内计数，
-  超限返回 HTTP 429 + `PHONE_RATE_LIMITED`
-  与 `Retry-After`；回显请求不消耗额度，避免整对象回填的客户端保存几次资料就被限流。
-  与其它字段同现但号码不同的混合请求在冲突检查处直接返回 `PHONE_CONFLICT`，不进入限流、
-  不消耗额度——它不会到达查重，没有枚举价值。
+- **枚举防护（仅自助路径）**：除回显外的每一次改号尝试（含首次设置、格式非法、与其它字段
+  同现的冲突请求）都按用户 ID 限流 5 次/10 分钟，并叠加 20 次/10 分钟的 IP 桶——自助注册默认
+  开放、账号可再生，只按用户计数的桶挡不住换账号枚举；用户桶拒绝时不再消耗 IP 额度。
+  Redis 固定窗口，Redis 不可用时回退进程内计数，超限返回 HTTP 429 + `PHONE_RATE_LIMITED`
+  与 `Retry-After`。只有回显（号码与库中相同）不消耗额度，避免整对象回填的客户端保存几次
+  资料就被限流；非法与冲突请求同样先扣额度再返回，否则它们既不消耗额度、又要在 defer 里
+  同步写审计，已登录账号可用这类请求刷审计日志。
   `PHONE_TAKEN` 仍会在额度内暴露单个号码的注册状态，这是不验归属产品决定下的已知残余风险
   （owner 已确认接受，见上）；若号码未来承载任何认证语义，需先补归属验证再收紧。
 - **错误码**：`PHONE_INVALID` / `PHONE_TAKEN` 两条路径共用；`PHONE_CONFLICT` / `PHONE_RATE_LIMITED` /
@@ -277,6 +290,8 @@ Phone *string `json:"phone" gorm:"column:phone;uniqueIndex:uk_users_phone,where:
   - SQLite（默认夹具）：
     `go test ./controller -run 'TestUpdateSelf|TestCreateUser|TestEditingUser|TestNormalizePhoneFork|TestSoftDeleted|TestGetSelfReturnsPhone' -count=1`
     → `ok github.com/QuantumNous/new-api/controller`。
+    其中 `TestUpdateSelfRejectsInvalidPhone/consumes_quota` 与
+    `TestUpdateSelfRejectsMixedPhoneFields` 钉住「非法/冲突请求同样消耗额度，第 6 次返回 429」。
   - PostgreSQL 16.16（`TEST_SECURITY_DIALECT=postgres`，
     `TEST_POSTGRES_DSN='postgres://tm:***@127.0.0.1:15432/newapi_cr_test?sslmode=disable'`）：
     同一条 controller 命令 → `ok ... 21.923s`；
