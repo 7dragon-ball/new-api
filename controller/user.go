@@ -1081,7 +1081,7 @@ func CreateUser(c *gin.Context) {
 		}
 		auditParams["verification_method"] = authorization.Method
 	}
-	// [FORK] 手机号：归一 + 格式校验放在任何写库之前，失败时 users 表不新增行。
+	// [FORK] 手机号：归一 + 格式校验放在任何写库之前，失败时不新增行。不做唯一性。
 	var phoneRaw string
 	if user.Phone != nil {
 		phoneRaw = *user.Phone
@@ -1112,12 +1112,6 @@ func CreateUser(c *gin.Context) {
 				return err
 			}
 		}
-		// [FORK] 手机号唯一性预检，与建号同一事务
-		if phone != nil {
-			if err := ensurePhoneFreeWithTx(tx, *phone, 0); err != nil {
-				return err
-			}
-		}
 		if err := cleanUser.InsertWithTx(tx, 0); err != nil {
 			return err
 		}
@@ -1125,14 +1119,6 @@ func CreateUser(c *gin.Context) {
 		authzTouched = touched
 		return err
 	}); err != nil {
-		// [FORK] 两种来源都要映射成业务错误：
-		//   - ensurePhoneFreeWithTx 的预检命中（ErrPhoneTakenFork，事务内冒出来）
-		//   - 预检窗口内被唯一索引兜住（并发建号抢同一号码）
-		// 漏掉的话客户端收到 500，而不是可以照着改表单的 PHONE_TAKEN 业务失败。
-		if errors.Is(err, ErrPhoneTakenFork) || model.IsPhoneDuplicate(err) {
-			common.ApiErrorStatus(c, http.StatusOK, ErrPhoneTakenFork, gin.H{"code": "PHONE_TAKEN"})
-			return
-		}
 		common.ApiError(c, err)
 		return
 	}

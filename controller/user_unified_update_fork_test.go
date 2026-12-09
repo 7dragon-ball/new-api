@@ -656,8 +656,8 @@ func TestUnifiedUpdateAcceptsPhoneKeyAlone(t *testing.T) {
 	assert.Equal(t, "13900005555", *stored.Phone)
 }
 
-// 与建号同一个错误码：号码被别人（含软删用户）占着时 PHONE_TAKEN，且不写库。
-func TestUnifiedUpdateRejectsTakenPhone(t *testing.T) {
+// 手机号不唯一：编辑成别人已在用的号码必须成功并落库。
+func TestUnifiedUpdateAllowsTakenPhone(t *testing.T) {
 	identity, target, _ := setupUnifiedUpdateTest(t)
 	taken := "13900003333"
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", target.Id).Update("phone", taken).Error)
@@ -671,16 +671,15 @@ func TestUnifiedUpdateRejectsTakenPhone(t *testing.T) {
 
 	body := fmt.Sprintf(`{"id":%d,"phone":%q,"management_edit":true}`, other.Id, taken)
 	_, resp := unifiedUpdateRequest(t, body, "", identity, common.RoleSystemUser)
-	assert.Equal(t, false, resp["success"])
-	assert.Equal(t, "PHONE_TAKEN", resp["code"])
+	assert.Equal(t, true, resp["success"], "号码不唯一，共用号码必须允许，message=%v", resp["message"])
 
 	stored := model.User{}
 	require.NoError(t, model.DB.First(&stored, other.Id).Error)
 	require.NotNil(t, stored.Phone)
-	assert.Equal(t, otherPhone, *stored.Phone, "被拒的号码不能已写进去")
+	assert.Equal(t, taken, *stored.Phone, "新号码必须真的写进去")
 }
 
-// 写成自己当前的值：预检必须排除目标自己（否则会误报 PHONE_TAKEN），且不产生审计噪音。
+// 写成自己当前的值：号码没变就不产生审计噪音。
 func TestUnifiedUpdateKeepsSamePhoneWithoutAudit(t *testing.T) {
 	identity, target, _ := setupUnifiedUpdateTest(t)
 	current := "13900002222"

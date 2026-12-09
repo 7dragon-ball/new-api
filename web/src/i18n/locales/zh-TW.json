@@ -2001,7 +2001,6 @@
     "Department name must be 1-30 characters (spaces are trimmed)": "部門名稱必須為 1-30 個字元（前後空白會被去除）",
     "Department not found": "部門不存在",
     "Department still has {{count}} users": "該部門仍有 {{count}} 個使用者",
-    "Phone number is already used by another user": "該手機號碼已被其他使用者佔用",
     "Phone number must be 11 digits": "手機號碼必須為 11 位數字",
     "Phone number change": "手機號碼變更",
     "The phone number must be updated separately from other profile fields": "手機號必須單獨修改，不能與其他資料欄位同時提交",

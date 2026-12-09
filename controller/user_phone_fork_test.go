@@ -106,22 +106,20 @@ func TestCreateUserRejectsNonElevenDigitPhoneWithoutInsertingRow(t *testing.T) {
 	}
 }
 
-func TestCreateUserRejectsDuplicatePhoneWithoutInsertingRow(t *testing.T) {
+// 手机号不唯一：同一号码可以被多个账号共用。
+func TestCreateUserAllowsDuplicatePhone(t *testing.T) {
 	_, identity := setupUserSearchControllerTest(t)
 	first := createUserOnce(t, identity, createBody("phone-first", "13800138000"))
 	require.True(t, first.Success, "message=%s", first.Message)
 
 	before := countUsers(t)
 	second := createUserOnce(t, identity, createBody("phone-second", "13800138000"))
-	assert.False(t, second.Success)
-	assert.Equal(t, http.StatusOK, second.Status, "业务失败沿用 HTTP 200 + success:false")
-	assert.Equal(t, "PHONE_TAKEN", second.Code)
-	assert.EqualValues(t, before, countUsers(t), "号码冲突时不得新增行")
+	assert.True(t, second.Success, "同一号码的第二个账号必须能建，message=%s", second.Message)
+	assert.EqualValues(t, before+1, countUsers(t), "第二条账号必须真的落库")
 }
 
-// 软删用户仍占着号码：唯一索引不过滤 deleted_at，与旧 user_profile_phone_key 一致。
-// 这条也钉住「不得给索引加 deleted_at 过滤」这个产品口径。
-func TestSoftDeletedUserStillOccupiesPhone(t *testing.T) {
+// 软删用户不再占着号码：号码不唯一，删掉一个后另一个照样能用同一号码建出来。
+func TestSoftDeletedUserDoesNotBlockPhone(t *testing.T) {
 	_, identity := setupUserSearchControllerTest(t)
 	first := createUserOnce(t, identity, createBody("phone-deleted", "13700137001"))
 	require.True(t, first.Success, "message=%s", first.Message)
@@ -129,9 +127,8 @@ func TestSoftDeletedUserStillOccupiesPhone(t *testing.T) {
 
 	before := countUsers(t)
 	second := createUserOnce(t, identity, createBody("phone-reuse", "13700137001"))
-	assert.False(t, second.Success, "软删用户的号码不得被重新占用")
-	assert.Equal(t, "PHONE_TAKEN", second.Code)
-	assert.EqualValues(t, before, countUsers(t), "号码冲突时不得新增行")
+	assert.True(t, second.Success, "软删用户的号码应可重新使用，message=%s", second.Message)
+	assert.EqualValues(t, before+1, countUsers(t))
 }
 
 // 自助注册、种子脚本都不带 phone：必须照常成功，号码为 NULL。
@@ -145,7 +142,7 @@ func TestCreateUserWithoutPhoneSucceeds(t *testing.T) {
 	assert.Nil(t, stored.Phone)
 }
 
-// 空串与纯空白等价于「没有手机号」，不能落成 ”（会占掉唯一索引）。
+// 空串与纯空白等价于「没有手机号」
 func TestCreateUserTreatsBlankPhoneAsNull(t *testing.T) {
 	_, identity := setupUserSearchControllerTest(t)
 	for i, phone := range []string{"", "   ", "\t\n"} {
@@ -157,7 +154,8 @@ func TestCreateUserTreatsBlankPhoneAsNull(t *testing.T) {
 	}
 }
 
-// 部门校验失败必须仍然优先于手机号写入，且不新增行（回归：新增的预检不能改变既有事务语义）。
+// 部门校验失败必须仍然优先于手机号写入，且不新增行：号码与账号在同一个事务里写，
+// 被部门拒掉时不能留下一条只有号码的记录。
 func TestCreateUserUnknownDepartmentStillRejectsBeforePhone(t *testing.T) {
 	_, identity := setupUserSearchControllerTest(t)
 	before := countUsers(t)
@@ -178,6 +176,12 @@ func TestNormalizePhoneFork(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "13956026852", *got)
+
+	// 空白集合必须与 BFF 的 btrim 逐字一致：NBSP(U+00A0) 也要被去掉，否则两侧「没填」判定分叉。
+	got, err = normalizePhoneFork(" 13956026852 ")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "13956026852", *got, "NBSP 必须算空白")
 
 	for _, raw := range []string{"1234567890", "123456789012", "abc", "１３９５６０２６８５２"} {
 		_, err := normalizePhoneFork(raw)
@@ -376,44 +380,42 @@ func TestUpdateSelfRejectsInvalidPhone(t *testing.T) {
 	})
 }
 
-// 号码已被他人占用时拒绝，且不改动自身号码（软删用户占用号码由建号路径的
-// TestSoftDeletedUserStillOccupiesPhone 覆盖）。
-func TestUpdateSelfRejectsTakenPhone(t *testing.T) {
+// 号码不唯一：他人已占用同一号码时仍可写入（与建号规则一致，`TestCreateUserAllowsDuplicatePhone`）。
+func TestUpdateSelfAllowsPhoneUsedByAnotherUser(t *testing.T) {
 	user, identity := setupPhoneForkTest(t)
+	sharedPhone := "13800138000"
 	other := &model.User{
 		Username: "phone-owner", Password: "password-123", DisplayName: "Phone Owner",
 		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "phone-owner",
-		Phone: func() *string { p := "13800138000"; return &p }(),
+		Phone: &sharedPhone,
 	}
 	require.NoError(t, model.DB.Create(other).Error)
 
 	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self",
 		`{"phone":"13800138000"}`, "", identity, UpdateSelf)
 	var result struct {
-		Success bool   `json:"success"`
-		Code    string `json:"code"`
+		Success bool `json:"success"`
 	}
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
-	assert.False(t, result.Success)
-	assert.Equal(t, http.StatusOK, response.Code)
-	assert.Equal(t, "PHONE_TAKEN", result.Code)
+	require.True(t, result.Success, response.Body.String())
 
 	stored, err := model.GetUserById(user.Id, false)
 	require.NoError(t, err)
-	assert.Nil(t, stored.Phone)
+	require.NotNil(t, stored.Phone)
+	assert.Equal(t, sharedPhone, *stored.Phone)
 
-	// 失败也要留审计：success=false、沿用 HTTP 200，便于回溯撞号尝试。
-	var failedAudit model.AuditLog
+	var reloadedOther model.User
+	require.NoError(t, model.DB.First(&reloadedOther, other.Id).Error)
+	require.NotNil(t, reloadedOther.Phone)
+	assert.Equal(t, sharedPhone, *reloadedOther.Phone, "原持有者的号码不受影响")
+
+	var auditLog model.AuditLog
 	require.NoError(t, model.LOG_DB.Where("action = ? AND user_id = ?", "user.phone_update", user.Id).
-		Order("created_at DESC").First(&failedAudit).Error)
-	assert.False(t, failedAudit.Success)
-	assert.Equal(t, http.StatusOK, failedAudit.Status)
-	failedParams := auditParamsOf(t, failedAudit)
-	assert.Equal(t, "set", failedParams["change"], "失败也要记录请求的目标动作")
-	assert.Equal(t, "138****8000", failedParams["phone_masked"])
+		Order("created_at DESC").First(&auditLog).Error)
+	assert.True(t, auditLog.Success)
 }
 
-// 空串等价于解绑：落 NULL，不占唯一索引。
+// 空串等价于解绑：落 NULL。
 func TestUpdateSelfClearsPhoneWithBlank(t *testing.T) {
 	user, identity := setupPhoneForkTest(t)
 	phone := "13956026852"
@@ -561,7 +563,7 @@ func TestUpdateSelfAllowsPhoneWithBlankPassword(t *testing.T) {
 	assert.Equal(t, "13956026852", *stored.Phone)
 }
 
-// 改号限流：PHONE_TAKEN 会泄露号码注册状态，必须限制枚举速率。
+// 改号限流：每次真实尝试（无论成败）都会写库与记审计，必须限制频率。
 func TestUpdateSelfRateLimitsPhoneChanges(t *testing.T) {
 	user, identity := setupPhoneForkTest(t)
 	for i := range 5 {

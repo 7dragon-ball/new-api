@@ -2001,7 +2001,6 @@
     "Department name must be 1-30 characters (spaces are trimmed)": "Название отдела должно содержать от 1 до 30 символов (пробелы по краям удаляются)",
     "Department not found": "Отдел не найден",
     "Department still has {{count}} users": "В отделе всё ещё {{count}} пользователей",
-    "Phone number is already used by another user": "Этот номер телефона уже используется другим пользователем",
     "Phone number must be 11 digits": "Номер телефона должен содержать 11 цифр",
     "Phone number change": "Изменение номера телефона",
     "The phone number must be updated separately from other profile fields": "Номер телефона необходимо обновлять отдельно от других полей профиля",

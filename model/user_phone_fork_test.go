@@ -2,11 +2,15 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/migrations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -57,73 +61,114 @@ func TestMultipleUsersMayHaveNullPhone(t *testing.T) {
 	}
 }
 
-func TestDuplicateNonEmptyPhoneIsRejected(t *testing.T) {
+// 手机号不唯一：多个账号可共用同一号码。
+func TestDuplicateNonEmptyPhoneIsAllowed(t *testing.T) {
 	truncateTables(t)
 	phone := "13900139000"
-	mk := func(name string) *User {
-		return &User{
-			Username: name, Password: "password123",
-			Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
-			Group: "default", AffCode: name + "-aff", Phone: &phone,
-		}
-	}
-	require.NoError(t, DB.Create(mk("dup-a")).Error)
+	require.NoError(t, DB.Create(newPhoneTestUser("dup-a", &phone)).Error)
+	require.NoError(t, DB.Create(newPhoneTestUser("dup-b", &phone)).Error, "相同非空手机号必须允许共存")
 
-	err := DB.Create(mk("dup-b")).Error
-	require.Error(t, err, "相同非空手机号必须被唯一索引拒绝")
-	assert.True(t, IsPhoneDuplicate(err), "应被 IsPhoneDuplicate 识别，实际 %v", err)
+	var count int64
+	require.NoError(t, DB.Model(&User{}).Where("phone = ?", phone).Count(&count).Error)
+	assert.EqualValues(t, 2, count, "两行都要真的落库")
 }
 
-// Postgres 上真正跑一遍三件 SQLite 证不了的事：AutoMigrate 建出的确实是部分唯一索引；
-// 23505 的约束名是 uk_users_phone（IsPhoneDuplicate 的 pgconn 分支）；username 这类
-// 其它唯一索引的冲突不得被误判成号码冲突。TEST_POSTGRES_DSN 未配置时跳过；
-// 本用例会 DROP users 表，所以库名必须含 test（与 TestConcurrentRevokeLeavesOneEnabledRoot 同护栏）。
-func TestPhoneUniqueIndexOnPostgres(t *testing.T) {
+// newPhoneTestUser 造一条可指定号码的账号。PG 用例要在隔离 schema 里重复造同类行，
+// 这条构造与 TestDuplicateNonEmptyPhoneIsAllowed 共用。
+func newPhoneTestUser(username string, phone *string) *User {
+	return &User{
+		Username: username, Password: "password123",
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+		Group: "default", AffCode: username + "-aff", Phone: phone,
+	}
+}
+
+// countPhoneUniqueIndex 数当前 schema 里名为 uk_users_phone 的索引条数。
+// 按名字查 pg_indexes 而不是 Migrator().HasIndex：tag 已删，升级后索引是否真的消失只能问库。
+func countPhoneUniqueIndex(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, db.Raw(
+		`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'uk_users_phone'`).
+		Scan(&n).Error)
+	return n
+}
+
+// Postgres 上验证两件事：空库 AutoMigrate 不再建 uk_users_phone；存量库（旧镜像建出的部分
+// 唯一索引还在）跑一次内嵌 goose 迁移后索引被删掉、同号账号能落库。
+//
+// 只验空库是不够的：AutoMigrate 只建索引、从不删索引，去掉 tag 清不掉存量库，真正保证
+// 「号码不唯一」的是那条 DROP 迁移 —— 所以这条用例走升级路径，先手建旧索引再跑迁移。
+// 需要 TEST_POSTGRES_DSN；用独立 schema 隔离（要真建 users 表，goose 还要建版本表）。
+func TestPhoneUniqueIndexDroppedByForkMigration(t *testing.T) {
 	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
 	if dsn == "" {
 		t.Skip("TEST_POSTGRES_DSN is not configured")
 	}
-	require.True(t, strings.Contains(strings.ToLower(dsn), "test"),
-		"TEST_POSTGRES_DSN 必须指向专用测试库（库名需含 test），该用例会 DROP users 表")
+
+	previousDB := DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+	})
+
+	schema := fmt.Sprintf("phone_goose_%d", time.Now().UnixNano())
 	db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
+	// SET search_path 只对执行它的那条连接有效。锁成单连接，后续查询（含 goose 的）
+	// 才都落在隔离 schema 里，不会把 users 与版本表建到共享测试库的 public 下。
+	sqlDB.SetMaxOpenConns(1)
 
-	require.NoError(t, db.Migrator().DropTable(&User{}))
+	require.NoError(t, db.Exec("CREATE SCHEMA IF NOT EXISTS "+schema).Error)
+	require.NoError(t, db.Exec("SET search_path TO "+schema).Error)
+	t.Cleanup(func() { db.Exec("DROP SCHEMA " + schema + " CASCADE") })
+
+	DB = db
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+
+	// 空库：tag 已删，AutoMigrate 不该再建这个索引。
 	require.NoError(t, db.AutoMigrate(&User{}))
-	t.Cleanup(func() { _ = db.Migrator().DropTable(&User{}) })
+	assert.EqualValues(t, 0, countPhoneUniqueIndex(t, db), "AutoMigrate 不应再建出 uk_users_phone")
 
-	var indexDef string
-	require.NoError(t, db.Raw(
-		`SELECT indexdef FROM pg_indexes WHERE tablename = 'users' AND indexname = 'uk_users_phone'`).
-		Scan(&indexDef).Error)
-	require.NotEmpty(t, indexDef, "AutoMigrate 没有建出 uk_users_phone")
-	assert.Contains(t, indexDef, "UNIQUE INDEX")
-	assert.Contains(t, indexDef, "WHERE (phone IS NOT NULL)",
-		"索引必须是部分索引，实际 %s", indexDef)
+	// 存量库：旧镜像的 AutoMigrate 建出的是部分唯一索引。
+	require.NoError(t, db.Exec(
+		`CREATE UNIQUE INDEX uk_users_phone ON users (phone) WHERE phone IS NOT NULL`).Error)
+	require.EqualValues(t, 1, countPhoneUniqueIndex(t, db))
 
-	mk := func(username string, phone *string) *User {
-		return &User{
-			Username: username, Password: "password123",
-			Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
-			Group: "default", AffCode: username + "-aff", Phone: phone,
-		}
-	}
+	// 升级：只跑内嵌迁移。这条索引只能由 goose 删，AutoMigrate 帮不上。
+	require.NoError(t, runForkMigrations())
+	assert.EqualValues(t, 0, countPhoneUniqueIndex(t, db), "goose 迁移必须删掉存量库的旧唯一索引")
+
+	// 幂等：多节点启动各跑一次，第二次不能报错。
+	require.NoError(t, runForkMigrations())
+
 	// 多个无号码用户必须能共存。
-	require.NoError(t, db.Create(mk("pg-null-a", nil)).Error)
-	require.NoError(t, db.Create(mk("pg-null-b", nil)).Error)
+	require.NoError(t, db.Create(newPhoneTestUser("pg-null-a", nil)).Error)
+	require.NoError(t, db.Create(newPhoneTestUser("pg-null-b", nil)).Error)
 
+	// 索引没了，同号账号必须能落库。
 	phone := "13900139000"
-	require.NoError(t, db.Create(mk("pg-phone-a", &phone)).Error)
-	err = db.Create(mk("pg-phone-b", &phone)).Error
-	require.Error(t, err, "相同非空手机号必须被唯一索引拒绝")
-	assert.True(t, IsPhoneDuplicate(err), "约束名必须是 uk_users_phone，实际 %v", err)
+	require.NoError(t, db.Create(newPhoneTestUser("pg-phone-a", &phone)).Error)
+	require.NoError(t, db.Create(newPhoneTestUser("pg-phone-b", &phone)).Error, "相同非空手机号必须允许共存")
 
-	err = db.Create(mk("pg-phone-a", nil)).Error
+	// username 的唯一约束不受影响，仍须拒绝重名。
+	err = db.Create(newPhoneTestUser("pg-phone-a", nil)).Error
 	require.Error(t, err, "username 重复必须被拒")
-	assert.False(t, IsPhoneDuplicate(err), "username 冲突不得被当成号码冲突，实际 %v", err)
+}
+
+// CI 里没有 PG（PG 用例会 SKIP），这条做离线的便宜兜底：语句必须真的在 Up 段里。
+// 断言锚定整行，注释掉 `-- DROP INDEX ...` 会失败 —— 只 Contains 子串的话注释也算命中。
+func TestDropPhoneUniqueIndexMigration(t *testing.T) {
+	entry, err := fs.ReadFile(migrations.Postgres, "20261209120000_drop_uk_users_phone.sql")
+	require.NoError(t, err, "删索引迁移必须保留在 migrations/postgres 下")
+
+	up := strings.Split(string(entry), "-- +goose Down")[0]
+	assert.Regexp(t, `(?m)^DROP INDEX IF EXISTS uk_users_phone;$`, up,
+		"必须显式 DROP，且带 IF EXISTS 以便在全新库上成为空操作")
 }
 
 // 整行覆盖的写路径（UpdateWithTx）不得改动手机号。
