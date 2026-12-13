@@ -115,7 +115,10 @@ func PostSetup(c *gin.Context) {
 			Status:      common.UserStatusEnabled,
 			DisplayName: "Root User",
 			AccessToken: nil,
-			Quota:       100000000,
+			// [FORK] 上游写死 100000000（$200）。SaaS 交付时这笔预置额度会被前端按汇率
+			// 折算成真实余额展示（$200 × 7.3 = ￥1460），容易被误读成系统自带余额，
+			// 故内置管理员初始化额度直接置 0；需要测试额度时用兑换码或后台调整。
+			Quota: 0,
 		}
 		err = model.DB.Create(&rootUser).Error
 		if err != nil {
