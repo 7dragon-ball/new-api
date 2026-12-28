@@ -86,8 +86,8 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 	return nil
 }
 
-// [FORK] DeleteAbility 删除一条供应关系。与 AddAbility 对称：从 channels.models 里
-// 摘掉模型名（同时清掉 model_mapping 里对应的键），再重建该渠道的 abilities 行。
+// [FORK] DeleteAbility 删除一条供应关系：别名从 channels.models 摘掉模型名（同时清掉
+// model_mapping 里对应的键）并重建 abilities；原生同名只写停供清单，models 不动。
 //
 // 已知边界：channels.models 是渠道级而不是 group 级的列，多 group 渠道删一条会
 // 连带移除其它 group 下的同名行——这与「在渠道接入改模型清单」的行为一致。
