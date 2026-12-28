@@ -1,0 +1,121 @@
+package model
+
+import (
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+// [FORK] other_info 的形态矩阵：只有「suppressed_models 是对象」才认停供，
+// 其余（空串 / NULL / 非法 JSON / 标量 / 旧数组）一律视为无停供 —— 宁可多供。
+func TestSuppressedSetOfShapes(t *testing.T) {
+	cases := []struct {
+		raw      string
+		expected []string
+	}{
+		{``, nil},
+		{`{broken json`, nil},
+		{`{"status_reason":"x"}`, nil},
+		{`{"suppressed_models":"ddd"}`, nil},
+		{`{"suppressed_models":["ddd"]}`, nil},
+		{`{"suppressed_models":[1,2]}`, nil},
+		{`{"suppressed_models":{}}`, nil},
+		{`{"suppressed_models":{"ddd":true}}`, []string{"ddd"}},
+		{`{"status_reason":"x","suppressed_models":{"ddd":true,"gpt-4o":true}}`, []string{"ddd", "gpt-4o"}},
+	}
+	for _, tc := range cases {
+		got := suppressedSetOf(&Channel{OtherInfo: tc.raw})
+		assert.Len(t, got, len(tc.expected), tc.raw)
+		for _, name := range tc.expected {
+			assert.Contains(t, got, name, tc.raw)
+		}
+	}
+}
+
+func TestSuppressAndRestoreAreIdempotent(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{Name: "suppress-idem", Key: "k", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "ddd")
+	}))
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Contains(t, suppressedSetOf(stored), "ddd")
+
+	// 再停一次不报错、不重复
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "ddd")
+	}))
+	stored, err = GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Len(t, suppressedSetOf(stored), 1)
+
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return RestoreModelTx(tx, channel, "ddd")
+	}))
+	stored, err = GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Empty(t, suppressedSetOf(stored))
+}
+
+// channels.models 里带空格的名字（" a, b"）与 trim 后的名字必须命中同一条停供。
+func TestSuppressionTrimsModelNames(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{Name: "suppress-space", Key: "k", Models: " ddd ,other", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "ddd")
+	}))
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	// 写进去的是 trim 过的名字
+	assert.Contains(t, suppressedSetOf(stored), "ddd")
+	// 读侧无论传原始带空格的还是 trim 过的都命中
+	assert.True(t, isModelSuppressed(stored, "ddd"))
+	assert.True(t, isModelSuppressed(stored, " ddd "))
+}
+
+// 写入必须保留 other_info 里别的键（status_reason / status_time / balance_detail）。
+func TestSuppressPreservesExistingOtherInfoKeys(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{
+		Name: "suppress-preserve", Key: "k", Models: "ddd", Group: "default",
+		Status:    common.ChannelStatusEnabled,
+		OtherInfo: `{"status_reason":"quota","status_time":123,"balance_detail":{"x":1}}`,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "ddd")
+	}))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	info := stored.GetOtherInfo()
+	assert.Equal(t, "quota", info["status_reason"])
+	assert.EqualValues(t, 123, info["status_time"])
+	assert.NotNil(t, info["balance_detail"])
+	// 落库形态必须是对象，否则 BFF 的文本 ? 查询命不中（§9-2）
+	assert.Contains(t, stored.OtherInfo, `"suppressed_models":{"ddd":true}`)
+}
+
+// other_info 是非法 JSON 时写入不能把它整个丢掉，也不能 panic。
+func TestSuppressOnCorruptOtherInfo(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{Name: "suppress-corrupt", Key: "k", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled, OtherInfo: `{broken`}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "ddd")
+	}))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Contains(t, suppressedSetOf(stored), "ddd", "corrupt other_info is replaced, not kept")
+}
