@@ -119,3 +119,27 @@ func TestSuppressOnCorruptOtherInfo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, suppressedSetOf(stored), "ddd", "corrupt other_info is replaced, not kept")
 }
+
+// 停供后该渠道不能出现在选路候选里；同名的另一个渠道不受影响。
+func TestInitChannelCacheSkipsSuppressedModel(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	suppressed := &Channel{Name: "ch-suppressed", Key: "k1", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled}
+	other := &Channel{Name: "ch-other", Key: "k2", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(suppressed).Error)
+	require.NoError(t, DB.Create(other).Error)
+	require.NoError(t, suppressed.AddAbilities(nil))
+	require.NoError(t, other.AddAbilities(nil))
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, suppressed, "ddd")
+	}))
+
+	common.MemoryCacheEnabled = true
+	InitChannelCache()
+
+	assert.False(t, IsChannelEnabledForGroupModel("default", "ddd", suppressed.Id))
+	assert.True(t, IsChannelEnabledForGroupModel("default", "ddd", other.Id))
+	// abilities 行仍在：停供不是删除关系
+	var count int64
+	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ? AND model = ?", suppressed.Id, "ddd").Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+}

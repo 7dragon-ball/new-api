@@ -68,6 +68,11 @@ func InitChannelCache() {
 		for group := range groups {
 			models := channel.GetModels()
 			for _, model := range models {
+				// [FORK] 停供清单里的 (渠道, 模型) 不参与选路。abilities 行仍在，
+				// 只是这个渠道不该被派单到这个模型。
+				if isModelSuppressed(channel, model) {
+					continue
+				}
 				if _, ok := newGroup2model2channels[group][model]; !ok {
 					newGroup2model2channels[group][model] = make([]int, 0)
 				}
