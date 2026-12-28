@@ -11,7 +11,6 @@ import (
 // [FORK] 模型上架页「添加 / 删除供应关系」的错误。与优先级写接口同一种写法：
 // 用 common.NewMessage 让 message 同时是前端 locale 文件里的 key（message_key）。
 var (
-	ErrAbilityAlreadyExists   = common.NewMessage("The supply relation already exists")
 	ErrAbilityChannelNotFound = common.NewMessage("Channel does not exist")
 	ErrAbilityGroupNotFound   = common.NewMessage("The channel does not provide this group")
 	ErrAbilityMappingInvalid  = common.NewMessage("The channel model mapping is not valid JSON")

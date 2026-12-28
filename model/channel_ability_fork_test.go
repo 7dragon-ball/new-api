@@ -193,7 +193,7 @@ func TestDeleteAbilityRemovesModelWhenAbilityRowMissing(t *testing.T) {
 	require.NoError(t, err)
 	// [FORK] 原生同名只停供，models 逐字不变（重新绑定的依据还在）。
 	assert.Equal(t, []string{"keep-me", "drop-me"}, stored.GetModels())
-	assert.True(t, isModelSuppressed(stored, "drop-me"))
+	assert.True(t, isModelSuppressed(suppressedSetOf(stored), "drop-me"))
 
 	InitChannelCache()
 	picked, err := GetRandomSatisfiedChannel("default", "drop-me", 0, nil)
@@ -249,7 +249,7 @@ func TestAbilityWritesResolvePaddedGroupToken(t *testing.T) {
 	require.NoError(t, err)
 	// [FORK] 原生同名只停供：models 不变、abilities 行仍在。
 	assert.Contains(t, stored.GetModels(), "vip-model")
-	assert.True(t, isModelSuppressed(stored, "vip-model"))
+	assert.True(t, isModelSuppressed(suppressedSetOf(stored), "vip-model"))
 	require.NoError(t, DB.Model(&Ability{}).Where("model = ? AND channel_id = ?", "vip-model", channel.Id).Count(&count).Error)
 	assert.Equal(t, int64(2), count)
 }

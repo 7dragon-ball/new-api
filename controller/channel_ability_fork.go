@@ -82,12 +82,11 @@ func DeleteChannelAbility(c *gin.Context) {
 	}})
 }
 
-// [FORK] 两个写接口共用的错误映射：优先级越界与「已存在」是 400，
+// [FORK] 两个写接口共用的错误映射：优先级越界与映射非法是 400，
 // 目标不存在（渠道 / 分组 / 供应关系）是 404，其余按上游惯例回 200 + success:false。
 func abilityWriteError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, model.ErrAbilityPriorityRange),
-		errors.Is(err, model.ErrAbilityAlreadyExists),
 		errors.Is(err, model.ErrAbilityMappingInvalid):
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 	case errors.Is(err, model.ErrAbilityPriorityNotFound),
