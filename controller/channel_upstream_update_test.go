@@ -378,7 +378,8 @@ func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	body, err := common.Marshal(map[string]any{
-		"base_url": server.URL,
+		// [FORK] Anthropic 的 base_url 已含 /v1，上游仍应收到 /v1/models。
+		"base_url": server.URL + "/v1",
 		"type":     constant.ChannelTypeAnthropic,
 		"key":      "first-key\nsecond-key",
 	})

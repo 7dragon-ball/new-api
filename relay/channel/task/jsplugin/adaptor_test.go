@@ -2959,3 +2959,29 @@ export function buildContentRequest(ctx) {
 		})
 	}
 }
+
+func TestPluginBaseURLHandsPluginsTheHostRoot(t *testing.T) {
+	cases := []struct {
+		name        string
+		channelType int
+		baseURL     string
+		want        string
+	}{
+		{"xai versioned base", constant.ChannelTypeXai, "https://api.x.ai/v1", "https://api.x.ai"},
+		{"minimax versioned base", constant.ChannelTypeMiniMax, "https://api.minimax.chat/v1", "https://api.minimax.chat"},
+		{"sora host-only base", constant.ChannelTypeSora, "https://api.openai.com", "https://api.openai.com"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:    tc.channelType,
+				ChannelBaseUrl: tc.baseURL,
+			}}
+			adaptor := &TaskAdaptor{}
+			adaptor.Init(info)
+			if got := adaptor.pluginBaseURL(); got != tc.want {
+				t.Fatalf("pluginBaseURL = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

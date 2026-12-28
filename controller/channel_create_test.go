@@ -196,7 +196,7 @@ func TestAddChannelPersistsBaseURLWithoutSurroundingWhitespace(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
 	request, err := common.Marshal(AddChannelRequest{Mode: "single", Channel: &model.Channel{
 		Name: "padded-base-url", Type: constant.ChannelTypeOpenAI, Key: "sk-padded",
-		BaseURL: common.GetPointer("  https://api.example.com  "), Models: "test-model", Group: "default",
+		BaseURL: common.GetPointer("  https://api.example.com/v1  "), Models: "test-model", Group: "default",
 	}})
 	require.NoError(t, err)
 	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
@@ -212,7 +212,55 @@ func TestAddChannelPersistsBaseURLWithoutSurroundingWhitespace(t *testing.T) {
 	require.NoError(t, model.DB.Where("name = ?", "padded-base-url").First(&stored).Error)
 	require.NotNil(t, stored.BaseURL)
 	// 落库的值必须已去掉首尾空白：留着它会让上游请求在 http.NewRequest 处解析失败。
-	assert.Equal(t, "https://api.example.com", *stored.BaseURL)
+	assert.Equal(t, "https://api.example.com/v1", *stored.BaseURL)
+}
+
+// [FORK] 局部更新可以不带 type，版本前缀必须按存量类型校验，否则只改 base_url 能绕过。
+func TestUpdateChannelPartialBaseURLValidatesStoredType(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	storedBase := "https://api.openai.com/v1"
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "partial-base-url", Key: "sk-partial", BaseURL: &storedBase, Models: "gpt-4o", Group: "default"}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	rejected := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"base_url":"https://api.openai.com"}`, channel.Id))
+	assert.Contains(t, rejected.Body.String(), "Base URL must end with")
+	var afterReject model.Channel
+	require.NoError(t, model.DB.First(&afterReject, channel.Id).Error)
+	assert.Equal(t, storedBase, *afterReject.BaseURL)
+
+	accepted := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"base_url":"https://api.openai.com/v1/"}`, channel.Id))
+	assert.Contains(t, accepted.Body.String(), `"success":true`)
+	var afterAccept model.Channel
+	require.NoError(t, model.DB.First(&afterAccept, channel.Id).Error)
+	assert.Equal(t, constant.ChannelTypeOpenAI, afterAccept.Type)
+	assert.Equal(t, "https://api.openai.com/v1", *afterAccept.BaseURL)
+}
+
+// [FORK] 只改 type 时，存量地址也要按「生效后的类型」校验：兼容的版本根放行，
+// 缺版本段的遗留地址拒绝。
+func TestUpdateChannelTypeChangeValidatesEffectiveBaseURL(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+
+	compatibleBase := "https://api.openai.com/v1"
+	compatible := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "type-switch-compatible", Key: "sk-switch", BaseURL: &compatibleBase, Models: "gpt-4o", Group: "default"}
+	require.NoError(t, model.DB.Create(compatible).Error)
+	accepted := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"type":%d}`, compatible.Id, constant.ChannelTypeDeepSeek))
+	assert.Contains(t, accepted.Body.String(), `"success":true`)
+	var acceptedStored model.Channel
+	require.NoError(t, model.DB.First(&acceptedStored, compatible.Id).Error)
+	assert.Equal(t, constant.ChannelTypeDeepSeek, acceptedStored.Type)
+	assert.Equal(t, compatibleBase, *acceptedStored.BaseURL)
+
+	// 直写库模拟迁移漏掉的 host-only 遗留值。
+	legacyBase := "https://legacy.example"
+	legacy := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "type-switch-legacy", Key: "sk-legacy", BaseURL: &legacyBase, Models: "gpt-4o", Group: "default"}
+	require.NoError(t, model.DB.Create(legacy).Error)
+	rejected := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"type":%d}`, legacy.Id, constant.ChannelTypeDeepSeek))
+	assert.Contains(t, rejected.Body.String(), "Base URL must end with")
+	var rejectedStored model.Channel
+	require.NoError(t, model.DB.First(&rejectedStored, legacy.Id).Error)
+	assert.Equal(t, constant.ChannelTypeOpenAI, rejectedStored.Type)
+	assert.Equal(t, legacyBase, *rejectedStored.BaseURL)
 }
 
 func TestAddChannelRollbackDoesNotReturnIDs(t *testing.T) {

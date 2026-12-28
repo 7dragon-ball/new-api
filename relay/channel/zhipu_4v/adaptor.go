@@ -59,32 +59,34 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		baseURL = channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeZhipu_v4)
 	}
 	specialPlan, hasSpecialPlan := channelconstant.ChannelSpecialBases[baseURL]
+	// [FORK] base_url 已含 /api/paas/v4；/api/anthropic、/api/v1 等根路径从这里回退。
+	rootBase := relaycommon.RootBaseURL(baseURL, info.ChannelType)
 
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:
 		if hasSpecialPlan && specialPlan.ClaudeBaseURL != "" {
 			return fmt.Sprintf("%s/v1/messages", specialPlan.ClaudeBaseURL), nil
 		}
-		return fmt.Sprintf("%s/api/anthropic/v1/messages", baseURL), nil
+		return fmt.Sprintf("%s/api/anthropic/v1/messages", rootBase), nil
 	default:
 		switch info.RelayMode {
 		case relayconstant.RelayModeEmbeddings:
 			if hasSpecialPlan && specialPlan.OpenAIBaseURL != "" {
 				return fmt.Sprintf("%s/embeddings", specialPlan.OpenAIBaseURL), nil
 			}
-			return fmt.Sprintf("%s/api/paas/v4/embeddings", baseURL), nil
+			return fmt.Sprintf("%s/embeddings", baseURL), nil
 		case relayconstant.RelayModeImagesGenerations:
 			if hasSpecialPlan && specialPlan.OpenAIBaseURL != "" {
 				return fmt.Sprintf("%s/images/generations", specialPlan.OpenAIBaseURL), nil
 			}
-			return fmt.Sprintf("%s/api/paas/v4/images/generations", baseURL), nil
+			return fmt.Sprintf("%s/images/generations", baseURL), nil
 		case relayconstant.RelayModeResponses:
-			return fmt.Sprintf("%s/api/v1/responses", baseURL), nil
+			return fmt.Sprintf("%s/api/v1/responses", rootBase), nil
 		default:
 			if hasSpecialPlan && specialPlan.OpenAIBaseURL != "" {
 				return fmt.Sprintf("%s/chat/completions", specialPlan.OpenAIBaseURL), nil
 			}
-			return fmt.Sprintf("%s/api/paas/v4/chat/completions", baseURL), nil
+			return fmt.Sprintf("%s/chat/completions", baseURL), nil
 		}
 	}
 }

@@ -27,14 +27,29 @@ func GetFullRequestURL(baseURL string, requestURL string, channelType int) strin
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
 
 	if strings.HasPrefix(baseURL, "https://gateway.ai.cloudflare.com") {
-		switch channelType {
-		case constant.ChannelTypeOpenAI:
-			fullRequestURL = fmt.Sprintf("%s%s", baseURL, strings.TrimPrefix(requestURL, "/v1"))
-		case constant.ChannelTypeAzure:
+		// [FORK] OpenAI 的 Cloudflare 路径已由 openai adaptor 归一，这里只留 Azure。
+		if channelType == constant.ChannelTypeAzure {
 			fullRequestURL = fmt.Sprintf("%s%s", baseURL, strings.TrimPrefix(requestURL, "/openai/deployments"))
 		}
 	}
 	return fullRequestURL
+}
+
+// [FORK] RootBaseURL strips the API version segment that versioned channel types keep
+// in base_url (for example https://api.openai.com/v1 -> https://api.openai.com).
+//
+// Task plugins build their own versioned paths (/v1/videos, /v1/video_generation)
+// on top of the channel base, so they must receive the host root rather than the
+// versioned base the relay adaptors use.
+func RootBaseURL(baseURL string, channelType int) string {
+	if _, ok := constant.ChannelBaseURLVersion(channelType); !ok {
+		return baseURL
+	}
+	trimmed := strings.TrimRight(baseURL, "/")
+	if suffix, ok := constant.ChannelBaseURLVersionSuffix(trimmed); ok {
+		return strings.TrimSuffix(trimmed, suffix)
+	}
+	return trimmed
 }
 
 func SanitizeURLForLog(rawURL string) string {

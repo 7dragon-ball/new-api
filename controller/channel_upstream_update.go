@@ -422,6 +422,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		return service.FetchCodexChannelModels(channel)
 	}
 
+	// [FORK] 版本段在 base_url 里，拉模型清单只补 /models；特殊套餐键仍走它们的 URL。
 	var url string
 	switch channel.Type {
 	case constant.ChannelTypeAli:
@@ -430,7 +431,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
 			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
 		} else {
-			url = fmt.Sprintf("%s/api/paas/v4/models", baseURL)
+			url = fmt.Sprintf("%s/models", baseURL)
 		}
 	case constant.ChannelTypeVolcEngine:
 		// 火山方舟 OpenAI 兼容 API 根路径是 /api/v3（chat/embeddings 均为
@@ -445,10 +446,14 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
 			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
 		} else {
-			url = fmt.Sprintf("%s/v1/models", baseURL)
+			url = fmt.Sprintf("%s/models", baseURL)
 		}
 	default:
-		url = fmt.Sprintf("%s/v1/models", baseURL)
+		if _, versionedBase := constant.ChannelBaseURLVersion(channel.Type); versionedBase {
+			url = fmt.Sprintf("%s/models", baseURL)
+		} else {
+			url = fmt.Sprintf("%s/v1/models", baseURL)
+		}
 	}
 
 	key, _, apiErr := channel.GetNextEnabledKey()

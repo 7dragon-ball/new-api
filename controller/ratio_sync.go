@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 
 	"github.com/QuantumNous/new-api/model"
@@ -302,7 +303,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 			endpoint := chItem.Endpoint
 			var fullURL string
 			if isOpenRouter {
-				fullURL = chItem.BaseURL + "/v1/models"
+				fullURL = openRouterModelsURL(chItem.BaseURL)
 			} else if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
 				fullURL = endpoint
 			} else {
@@ -311,7 +312,18 @@ func FetchUpstreamRatios(c *gin.Context) {
 				} else if !strings.HasPrefix(endpoint, "/") {
 					endpoint = "/" + endpoint
 				}
-				fullURL = chItem.BaseURL + endpoint
+				baseURL := chItem.BaseURL
+				if isHostRootRatioEndpoint(endpoint) {
+					// [FORK] /api/pricing 挂在主机根，版本化 base_url 要先去掉版本段，
+					// 否则会拼成 /api/v1/api/pricing。
+					trimmed := strings.TrimRight(baseURL, "/")
+					if suffix, ok := constant.ChannelBaseURLVersionSuffix(trimmed); ok {
+						baseURL = strings.TrimSuffix(trimmed, suffix)
+					} else {
+						baseURL = trimmed
+					}
+				}
+				fullURL = baseURL + endpoint
 			}
 			isModelsDev := isModelsDevAPIEndpoint(fullURL)
 
@@ -856,6 +868,29 @@ func isModelsDevAPIEndpoint(rawURL string) bool {
 		path = "/"
 	}
 	return path == modelsDevPath
+}
+
+// [FORK] OpenRouter 的模型清单位于 {base}/models。base_url 契约已改为带版本段
+// （默认 https://openrouter.ai/api/v1），但存量渠道可能还是旧的域名或 /api，
+// 这里按后缀兼容，避免拼出 /api/v1/v1/models 这种 404 地址。
+func openRouterModelsURL(baseURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	// 版本化 base_url（含自有代理的 /v1、/v2 等）只补端点名。
+	if _, ok := constant.ChannelBaseURLVersionSuffix(base); ok {
+		return base + "/models"
+	}
+	// 存量旧值：host/api 还差一段 /v1，host-only 或缺省按官方根补全。
+	if strings.HasSuffix(base, "/api") {
+		return base + "/v1/models"
+	}
+	return base + "/api/v1/models"
+}
+
+// [FORK] /api/pricing 与 /api/ratio_config 挂在主机根，不在渠道的版本前缀下。
+// 手输的 endpoint 可能带尾斜杠或大小写差异，判定前先归一，但拼接仍用原值。
+func isHostRootRatioEndpoint(endpoint string) bool {
+	trimmed := strings.TrimRight(endpoint, "/")
+	return strings.EqualFold(trimmed, "/api/pricing") || strings.EqualFold(trimmed, "/api/ratio_config")
 }
 
 // convertOpenRouterToRatioData parses OpenRouter's /v1/models response and converts

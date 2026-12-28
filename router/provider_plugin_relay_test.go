@@ -2089,6 +2089,9 @@ export function egress(ctx, req) {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
 	})
 	channel := harness.newChannel(constant.ChannelTypeOpenAI, "sk-upstream")
+	// [FORK] base_url 已含 /v1，插件仍应收到 /v1/responses 的旧路径。
+	versionedBase := harness.upstream.URL + "/v1"
+	channel.BaseURL = &versionedBase
 	paramOverride, headerOverride := `{"temperature":0.2}`, `{"X-Foo":"b"}`
 	channel.ParamOverride, channel.HeaderOverride = &paramOverride, &headerOverride
 	harness.install(t, channel)

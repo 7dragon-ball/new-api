@@ -345,7 +345,7 @@ func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, erro
 		applyTaskCredential(a.credential, target, http.Header{})
 		requestURL = target.String()
 	}
-	return requestURL, pluginruntime.ValidateRequestURL(requestURL, info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts)
+	return requestURL, pluginruntime.ValidateRequestURL(requestURL, relaycommon.RootBaseURL(info.ChannelBaseUrl, info.ChannelType), a.plugin.Meta.AllowedHosts)
 }
 
 func (a *TaskAdaptor) BuildRequestHeader(c *gin.Context, req *http.Request, _ *relaycommon.RelayInfo) error {
@@ -808,7 +808,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		Properties: model.Properties{OriginModelName: info.OriginModelName, UpstreamModelName: info.UpstreamModelName}}
 	task.PrivateData.UpstreamTaskID = parsed.TaskID
 	task.PrivateData.PluginState = pluginState
-	ctx, err := a.queryContext(task, info.ApiKey, info.ChannelBaseUrl, info.ChannelSetting.Proxy)
+	ctx, err := a.queryContext(task, info.ApiKey, relaycommon.RootBaseURL(info.ChannelBaseUrl, info.ChannelType), info.ChannelSetting.Proxy)
 	if err != nil {
 		logger.LogWarn(c, common.LogText("task plugin %s completion context failed; retaining reserved quota: %v", a.plugin.Meta.Key, err))
 		return response, nil
@@ -829,6 +829,8 @@ func (a *TaskAdaptor) GetChannelName() string { return a.plugin.Meta.Name }
 func (a *TaskAdaptor) FetchMode() string      { return a.plugin.Meta.FetchMode }
 
 func (a *TaskAdaptor) FetchBatchTasks(baseURL, key string, tasks []*model.Task, proxy string) (*http.Response, error) {
+	// [FORK] 插件自己拼 /v1，这里只给域名根。
+	baseURL = relaycommon.RootBaseURL(baseURL, a.channelType())
 	// The host batches only tasks one credential account submitted, so the
 	// first task's account polls them all.
 	var first *model.Task
@@ -860,6 +862,8 @@ func (a *TaskAdaptor) FetchBatchTasks(baseURL, key string, tasks []*model.Task, 
 }
 
 func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	// [FORK] 插件自己拼 /v1，这里只给域名根。
+	baseURL = relaycommon.RootBaseURL(baseURL, a.channelType())
 	if task != nil && task.PrivateData.Key != "" {
 		key = task.PrivateData.Key
 	}
@@ -1306,7 +1310,7 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 	}
 	hookContext["upstreamTaskId"] = task.GetUpstreamTaskID()
 	hookContext["artifactKey"] = artifactKey
-	hookContext["baseUrl"] = a.info.ChannelBaseUrl
+	hookContext["baseUrl"] = a.pluginBaseURL()
 	hookContext["clientRequest"] = jsonValue(clientRequest)
 	key, err := a.taskCredentialLine(ctx, a.info.ApiKey, task)
 	if err != nil {
@@ -1315,7 +1319,7 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 	if err = a.applyUpstreamCredentials(hookContext, a.info.ChannelType, key, a.info.ChannelSetting.Proxy); err != nil {
 		return nil, err
 	}
-	fetchContext := pluginruntime.WithFetcher(ctx, a.hookFetcher(a.info.ChannelBaseUrl, a.info.ChannelSetting.Proxy))
+	fetchContext := pluginruntime.WithFetcher(ctx, a.hookFetcher(a.pluginBaseURL(), a.info.ChannelSetting.Proxy))
 	descriptor, err := a.requestDescriptor(fetchContext, "buildContentRequest", hookContext)
 	if err != nil {
 		return nil, err
@@ -1341,7 +1345,7 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 		if parseErr != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 			return nil, fmt.Errorf("credentialless artifact request URL must be absolute HTTP(S)")
 		}
-	} else if err = pluginruntime.ValidateRequestURL(descriptor.URL, a.info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts); err != nil {
+	} else if err = pluginruntime.ValidateRequestURL(descriptor.URL, a.pluginBaseURL(), a.plugin.Meta.AllowedHosts); err != nil {
 		return nil, err
 	}
 	var body []byte
@@ -1391,7 +1395,7 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 					header.Set(name, value)
 				}
 			}
-			if err = a.signTaskRequest(ctx, a.info.ChannelType, a.info.ChannelBaseUrl, key, credential, method, target, header, bodySHA256(body)); err != nil {
+			if err = a.signTaskRequest(ctx, a.info.ChannelType, a.pluginBaseURL(), key, credential, method, target, header, bodySHA256(body)); err != nil {
 				return nil, err
 			}
 			requestURL = target.String()
@@ -1516,7 +1520,7 @@ func (a *TaskAdaptor) queryCredentials() (key, baseURL, proxy string) {
 	if key == "" {
 		key = a.info.ApiKey
 	}
-	return key, a.info.ChannelBaseUrl, a.info.ChannelSetting.Proxy
+	return key, relaycommon.RootBaseURL(a.info.ChannelBaseUrl, a.info.ChannelType), a.info.ChannelSetting.Proxy
 }
 
 // channelType is the executing channel's type when polling or content
@@ -1526,6 +1530,16 @@ func (a *TaskAdaptor) channelType() int {
 		return 0
 	}
 	return a.info.ChannelType
+}
+
+// [FORK] pluginBaseURL is the host root a task plugin builds its own versioned paths
+// on (/v1/videos, /v1/video_generation). Versioned channel types keep the
+// version in base_url, so hand the plugin the root instead.
+func (a *TaskAdaptor) pluginBaseURL() string {
+	if a.info == nil {
+		return ""
+	}
+	return relaycommon.RootBaseURL(a.info.ChannelBaseUrl, a.info.ChannelType)
 }
 
 // channelSetting is the executing channel's settings when the adaptor runs
@@ -1735,7 +1749,7 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 	// costs nothing; requests that start vendor work stay the descriptor.
 	fetchContext := c.Request.Context()
 	if info.HasChannelMeta() {
-		fetchContext = pluginruntime.WithFetcher(fetchContext, a.hookFetcher(info.ChannelBaseUrl, info.ChannelSetting.Proxy))
+		fetchContext = pluginruntime.WithFetcher(fetchContext, a.hookFetcher(relaycommon.RootBaseURL(info.ChannelBaseUrl, info.ChannelType), info.ChannelSetting.Proxy))
 	}
 	descriptor, err := a.requestDescriptor(fetchContext, "buildSubmitRequest", a.submitContext(c, info))
 	if err != nil {
@@ -1767,7 +1781,7 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 		logger.LogDebug(c, "task_plugin subsystem=adaptor event=build_submit_failed plugin=%q stage=validate_url reason=empty_url", a.plugin.Meta.Key)
 		return nil, fmt.Errorf("plugin returned an empty submit URL")
 	}
-	if err = pluginruntime.ValidateRequestURL(descriptor.URL, info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts); err != nil {
+	if err = pluginruntime.ValidateRequestURL(descriptor.URL, relaycommon.RootBaseURL(info.ChannelBaseUrl, info.ChannelType), a.plugin.Meta.AllowedHosts); err != nil {
 		logger.LogDebug(c, "task_plugin subsystem=adaptor event=build_submit_failed plugin=%q stage=validate_url reason=url_not_allowed", a.plugin.Meta.Key)
 		return nil, err
 	}
@@ -1923,7 +1937,8 @@ func (a *TaskAdaptor) submitContext(c *gin.Context, info *relaycommon.RelayInfo)
 	ctx["publicTaskId"] = info.PublicTaskID
 	ctx["model"] = info.OriginModelName
 	ctx["upstreamModel"] = info.UpstreamModelName
-	ctx["baseUrl"] = info.ChannelBaseUrl
+	// [FORK] 插件自己拼 /v1，这里只给域名根。
+	ctx["baseUrl"] = relaycommon.RootBaseURL(info.ChannelBaseUrl, info.ChannelType)
 	ctx["userSetting"] = info.UserSetting
 	if err := a.applyUpstreamCredentials(ctx, info.ChannelType, info.ApiKey, info.ChannelSetting.Proxy); err != nil {
 		ctx["authError"] = err.Error()

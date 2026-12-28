@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	appconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -73,24 +74,32 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
-	fimBaseUrl := info.ChannelBaseUrl
+	// [FORK] base_url 已含 /v1；/anthropic、/beta、/responses 等根路径从这里回退。
+	_, versionedBase := appconstant.ChannelBaseURLVersion(info.ChannelType)
+	// rootBase is the host root used by endpoints that do not live under the
+	// OpenAI-compatible version prefix (/anthropic, /beta, /responses).
+	rootBase := relaycommon.RootBaseURL(info.ChannelBaseUrl, info.ChannelType)
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:
-		return fmt.Sprintf("%s/anthropic/v1/messages", info.ChannelBaseUrl), nil
+		return fmt.Sprintf("%s/anthropic/v1/messages", rootBase), nil
 	default:
-		if !strings.HasSuffix(info.ChannelBaseUrl, "/beta") {
+		fimBaseUrl := rootBase
+		if !strings.HasSuffix(fimBaseUrl, "/beta") {
 			fimBaseUrl += "/beta"
 		}
 		switch info.RelayMode {
 		case constant.RelayModeCompletions:
 			return fmt.Sprintf("%s/completions", fimBaseUrl), nil
 		case constant.RelayModeResponses:
-			return fmt.Sprintf("%s/responses", info.ChannelBaseUrl), nil
+			return fmt.Sprintf("%s/responses", rootBase), nil
 		case constant.RelayModeToolsSearch:
-			return fmt.Sprintf("%s/v1/tools/search", info.ChannelBaseUrl), nil
+			return fmt.Sprintf("%s/v1/tools/search", rootBase), nil
 		case constant.RelayModeToolsFetch:
-			return fmt.Sprintf("%s/v1/tools/fetch", info.ChannelBaseUrl), nil
+			return fmt.Sprintf("%s/v1/tools/fetch", rootBase), nil
 		default:
+			if versionedBase {
+				return fmt.Sprintf("%s/chat/completions", info.ChannelBaseUrl), nil
+			}
 			return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
 		}
 	}

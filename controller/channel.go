@@ -582,14 +582,17 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		return fmt.Errorf("channel cannot be empty")
 	}
 
-	// [FORK] 首尾空白在保存时清掉，不落库。上游拼请求是纯 `fmt.Sprintf(base, path)` +
-	// `http.NewRequest`，地址里带空格会让它在那里解析失败并只报 `do request failed`，
-	// 真正原因（invalid character " " in host name）用户看不到。管理端表单已拦，
+	// [FORK] 首尾空白和尾部斜杠在保存时清掉，不落库。上游拼请求是纯
+	// `fmt.Sprintf(base, path)` + `http.NewRequest`：空格会让它解析失败并只报
+	// `do request failed`；尾斜杠会拼出 `//chat/completions`。管理端表单已拦，
 	// 这里兜底另外两种来源：别的客户端/脚本直接调接口，以及历史遗留值。
 	if channel.BaseURL != nil {
-		if trimmed := strings.TrimSpace(*channel.BaseURL); trimmed != *channel.BaseURL {
-			channel.BaseURL = &trimmed
+		if normalized := normalizeChannelBaseURL(*channel.BaseURL); normalized != *channel.BaseURL {
+			channel.BaseURL = &normalized
 		}
+	}
+	if err := validateVersionedBaseURL(channel); err != nil {
+		return err
 	}
 
 	// 校验 channel settings
@@ -749,6 +752,51 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	}
 
 	return nil
+}
+
+// [FORK] base_url 在保存、测试和拉模型预览前统一口径：去掉首尾空白与尾斜杠。
+func normalizeChannelBaseURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+// [FORK] 版本化渠道的 base_url 必须带版本段；缺了会在请求时静默少一段路径。
+// 只要求「末尾是版本段」而不限定具体前缀：自有兼容代理可以用它自己的版本根
+// （OpenRouter 常见 /v1，智谱兼容代理可能是 /v4），与 openRouterModelsURL 的兼容
+// 口径一致。这里只拒绝，不自动补。Cloudflare AI Gateway（type=1）和特殊套餐键
+// （如 glm-coding-plan）不是「域名+版本」形态，按各自规则放行。
+func validateVersionedBaseURL(channel *model.Channel) error {
+	prefix, versioned := constant.ChannelBaseURLVersion(channel.Type)
+	if !versioned || channel.BaseURL == nil {
+		return nil
+	}
+	base := strings.TrimSpace(*channel.BaseURL)
+	if base == "" || !strings.Contains(base, "://") {
+		return nil
+	}
+	if channel.Type == constant.ChannelTypeOpenAI && strings.HasPrefix(base, "https://gateway.ai.cloudflare.com/") {
+		return nil
+	}
+	if _, ok := constant.ChannelBaseURLVersionSuffix(base); ok {
+		return nil
+	}
+	return common.NewMessage("Base URL must end with a version segment (for example {{prefix}}, current: {{base_url}})", map[string]any{"prefix": prefix, "base_url": base})
+}
+
+// [FORK] 局部更新可以省略 type / base_url，只按提交值校验会漏掉版本前缀：
+// 只改地址时类型取自存量行，只改类型时地址取自存量行；两者都没提交就不涉及新地址。
+func validateEffectiveVersionedBaseURL(submitted *model.Channel, stored *model.Channel) error {
+	typeChanged := submitted.Type != 0 && submitted.Type != stored.Type
+	if submitted.BaseURL == nil && !typeChanged {
+		return nil
+	}
+	effectiveType, effectiveBaseURL := submitted.Type, submitted.BaseURL
+	if effectiveType == 0 {
+		effectiveType = stored.Type
+	}
+	if effectiveBaseURL == nil {
+		effectiveBaseURL = stored.BaseURL
+	}
+	return validateVersionedBaseURL(&model.Channel{Type: effectiveType, BaseURL: effectiveBaseURL})
 }
 
 func RefreshCodexChannelCredential(c *gin.Context) {
@@ -1400,6 +1448,12 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// [FORK] 局部更新省略字段时，用存量值补出这次保存后真正生效的类型与地址再校验一次；
+	// 放在凭据检查之后，凭据问题优先报给调用方。
+	if err := validateEffectiveVersionedBaseURL(&channel.Channel, originChannel); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	// validateChannel checks the plugin config of a request that names type
 	// 61; settings sent without the type are checked against the kept plugin.
 	if channel.Type == 0 && keptType == constant.ChannelTypeTaskPlugin && channel.OtherSettings != "" {
@@ -1719,7 +1773,7 @@ func FetchModels(c *gin.Context) {
 	} else {
 		baseURL := ""
 		if req.BaseURL != nil {
-			baseURL = strings.TrimSpace(*req.BaseURL)
+			baseURL = normalizeChannelBaseURL(*req.BaseURL)
 		}
 		if baseURL == "" {
 			baseURL = constant.GetChannelBaseURL(req.Type)
@@ -1738,6 +1792,11 @@ func FetchModels(c *gin.Context) {
 				common.ApiError(c, err)
 				return
 			}
+		}
+		// [FORK] 预览路径与保存路径同口径：缺版本段先拒绝，不去打错误的 404 地址。
+		if err := validateVersionedBaseURL(channel); err != nil {
+			common.ApiError(c, err)
+			return
 		}
 	}
 

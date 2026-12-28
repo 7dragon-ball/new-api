@@ -128,7 +128,7 @@ export function ingress() { return {action: "continue"}; }`, jsplugin.Options{})
 	t.Cleanup(func() {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
 	})
-	baseURL := "https://example.com"
+	baseURL := "https://example.com/v1"
 
 	// A plugin that only processes requests is no channel type.
 	bound := `{"task_plugin_key":"rp-channel"}`

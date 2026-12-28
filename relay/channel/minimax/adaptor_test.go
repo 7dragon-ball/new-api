@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -21,7 +22,9 @@ func TestGetRequestURLForImageGeneration(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		RelayMode: relayconstant.RelayModeImagesGenerations,
 		ChannelMeta: &relaycommon.ChannelMeta{
-			ChannelBaseUrl: "https://api.minimax.chat",
+			ChannelType: constant.ChannelTypeMiniMax,
+			// [FORK] base_url 已含 /v1，只补 /image_generation。
+			ChannelBaseUrl: "https://api.minimax.chat/v1",
 		},
 	}
 

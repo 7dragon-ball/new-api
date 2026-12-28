@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -148,4 +150,111 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 	assert.NotContains(t, response.Data.Prices, "sync-unpriced")
 	assert.NotContains(t, response.Data.Prices, "sync-invalid-expression")
 	assert.NotContains(t, response.Data.Differences, "sync-already")
+}
+
+func TestOpenRouterModelsURLFollowsVersionedBaseURLContract(t *testing.T) {
+	cases := []struct {
+		name    string
+		baseURL string
+		want    string
+	}{
+		{"default base_url", constant.ChannelBaseURLs[constant.ChannelTypeOpenRouter], "https://openrouter.ai/api/v1/models"},
+		{"trailing slash trimmed", constant.ChannelBaseURLs[constant.ChannelTypeOpenRouter] + "/", "https://openrouter.ai/api/v1/models"},
+		{"legacy api base", "https://openrouter.ai/api", "https://openrouter.ai/api/v1/models"},
+		{"legacy host only", "https://openrouter.ai", "https://openrouter.ai/api/v1/models"},
+		{"proxy keeps its own version root", "https://proxy.example.com/openrouter/v1", "https://proxy.example.com/openrouter/v1/models"},
+		{"proxy with a custom version root", "https://proxy.example.com/openrouter/v2", "https://proxy.example.com/openrouter/v2/models"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, openRouterModelsURL(tc.baseURL))
+		})
+	}
+}
+
+// TestFetchUpstreamRatiosOpenRouterRequestsModelsUnderVersionRoot guards the
+// regression where the OpenRouter branch appended /v1 to a base_url that
+// already carried the version, requesting /api/v1/v1/models and getting a 404.
+// The console sends the channel's base_url (default included) as an upstream,
+// so the request below mirrors that payload with the default version root.
+func TestFetchUpstreamRatiosOpenRouterRequestsModelsUnderVersionRoot(t *testing.T) {
+	setupSub2APIBalanceTest(t)
+
+	var requestedPath, requestedAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPath, requestedAuth = r.URL.Path, r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"openrouter/model","pricing":{"prompt":"0.000001","completion":"0.000002"}}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	channel := &model.Channel{Type: constant.ChannelTypeOpenRouter, Name: "openrouter-ratio-sync", Key: "sk-or-test"}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	var response struct {
+		Success bool
+		Data    struct {
+			Prices map[string]struct {
+				Upstreams map[string]map[string]any `json:"upstreams"`
+			}
+			TestResults []dto.TestResult `json:"test_results"`
+		}
+	}
+	body := map[string]any{"timeout": 5, "upstreams": []map[string]any{{
+		"id":       channel.Id,
+		"name":     channel.Name,
+		"base_url": server.URL + "/api/v1",
+		"endpoint": "openrouter",
+	}}}
+	recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
+	// Close waits for the handler goroutine, so the recorded fields below can be
+	// read without racing it.
+	server.Close()
+	require.True(t, response.Success, recorder.Body.String())
+	require.Len(t, response.Data.TestResults, 1)
+	require.Equal(t, "success", response.Data.TestResults[0].Status, response.Data.TestResults[0].Error)
+	assert.Equal(t, "/api/v1/models", requestedPath)
+	assert.Equal(t, "Bearer sk-or-test", requestedAuth)
+	assert.Contains(t, response.Data.Prices, "openrouter/model")
+}
+
+// TestFetchUpstreamRatiosVersionedBaseURLUsesHostRootForHostEndpoints guards
+// the regression where a host-root endpoint was appended to a versioned
+// base_url, requesting /v1/api/pricing (or /api/v1/api/pricing) and getting a
+// 404.
+func TestFetchUpstreamRatiosVersionedBaseURLUsesHostRootForHostEndpoints(t *testing.T) {
+	for _, endpoint := range []string{"/api/pricing", "/api/pricing/", "/api/ratio_config"} {
+		t.Run(endpoint, func(t *testing.T) {
+			var requestedPath string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestedPath = r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"data":{"model_ratio":{"sync-versioned":1}}}`))
+			}))
+			t.Cleanup(server.Close)
+
+			var response struct {
+				Success bool
+				Data    struct {
+					Prices map[string]struct {
+						Upstreams map[string]map[string]any `json:"upstreams"`
+					}
+					TestResults []dto.TestResult `json:"test_results"`
+				}
+			}
+			body := map[string]any{"timeout": 5, "upstreams": []map[string]any{{
+				"name":     "Versioned",
+				"base_url": server.URL + "/api/v1",
+				"endpoint": endpoint,
+			}}}
+			recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
+			// Close waits for the handler goroutine before the fields below are read.
+			server.Close()
+			require.True(t, response.Success, recorder.Body.String())
+			require.Len(t, response.Data.TestResults, 1)
+			require.Equal(t, "success", response.Data.TestResults[0].Status, response.Data.TestResults[0].Error)
+			assert.Equal(t, endpoint, requestedPath)
+			assert.Contains(t, response.Data.Prices, "sync-versioned")
+		})
+	}
 }

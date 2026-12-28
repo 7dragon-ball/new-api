@@ -172,8 +172,9 @@ func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 		OriginModelName:        "gpt-5.6-sol",
 		RequestConversionChain: []relaytypes.RelayFormat{relaytypes.RelayFormatClaude},
 		ChannelMeta: &relaycommon.ChannelMeta{
-			ChannelType:       constant.ChannelTypeOpenAI,
-			ChannelBaseUrl:    server.URL,
+			ChannelType: constant.ChannelTypeOpenAI,
+			// [FORK] base_url 已含 /v1，adaptor 只补 /responses。
+			ChannelBaseUrl:    server.URL + "/v1",
 			ApiKey:            "test-key",
 			UpstreamModelName: "gpt-5.6-sol",
 		},

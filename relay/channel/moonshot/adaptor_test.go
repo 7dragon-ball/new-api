@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -77,7 +78,12 @@ func TestResponsesRequestPassesThroughToV1Responses(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		RelayMode:   relayconstant.RelayModeResponses,
 		RelayFormat: types.RelayFormatOpenAIResponses,
-		ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://api.moonshot.invalid", UpstreamModelName: "kimi-k3"},
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType: constant.ChannelTypeMoonshot,
+			// [FORK] base_url 已含 /v1，只补 /responses。
+			ChannelBaseUrl:    "https://api.moonshot.invalid/v1",
+			UpstreamModelName: "kimi-k3",
+		},
 	}
 	url, err := (&Adaptor{}).GetRequestURL(info)
 	require.NoError(t, err)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -42,10 +43,121 @@ func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	require.True(t, response.Success)
 	assert.Equal(t, "https://deepseek.server.example", response.Data[constant.ChannelTypeDeepSeek])
-	assert.Equal(t, "https://api.openai.com", response.Data[constant.ChannelTypeOpenAI])
+	assert.Equal(t, "https://api.openai.com/v1", response.Data[constant.ChannelTypeOpenAI])
 	assert.NotContains(t, response.Data, constant.ChannelTypeAzure)
 	assert.NotContains(t, response.Data, constant.ChannelTypeNewAPI)
 	assert.NotContains(t, response.Data, constant.ChannelTypeTaskPlugin)
+}
+
+// [FORK] base_url 语义改为含版本段后，保存时同时裁尾斜杠。
+func TestValidateChannelTrimsBaseURLTrailingSlash(t *testing.T) {
+	baseURL := "https://api.openai.com/v1///  "
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Key: "sk-test", BaseURL: &baseURL}
+
+	require.NoError(t, validateChannel(channel, true))
+	require.NotNil(t, channel.BaseURL)
+	assert.Equal(t, "https://api.openai.com/v1", *channel.BaseURL)
+}
+
+func TestValidateChannelRequiresVersionPrefixForVersionedTypes(t *testing.T) {
+	cases := []struct {
+		name        string
+		channelType int
+		baseURL     string
+		wantErr     string
+	}{
+		{"openai missing /v1", constant.ChannelTypeOpenAI, "https://api.openai.com", "/v1"},
+		{"openai with /v1", constant.ChannelTypeOpenAI, "https://api.openai.com/v1", ""},
+		{"openai proxy keeps its own version", constant.ChannelTypeOpenAI, "https://proxy.example.com/v1beta", ""},
+		{"openai proxy dotted version", constant.ChannelTypeOpenAI, "https://proxy.example.com/v1.0", ""},
+		{"openai cloudflare gateway", constant.ChannelTypeOpenAI, "https://gateway.ai.cloudflare.com/v1/acct/gw/openai", ""},
+		{"openrouter proxy /v1", constant.ChannelTypeOpenRouter, "https://proxy.example.com/openrouter/v1", ""},
+		{"zhipu special plan key", constant.ChannelTypeZhipu_v4, "glm-coding-plan", ""},
+		{"zhipu with native prefix", constant.ChannelTypeZhipu_v4, "https://open.bigmodel.cn/api/paas/v4", ""},
+		{"zhipu proxy /v4", constant.ChannelTypeZhipu_v4, "https://proxy.example.com/v4", ""},
+		{"deepseek missing /v1", constant.ChannelTypeDeepSeek, "https://api.deepseek.com", "/v1"},
+		{"empty base uses default", constant.ChannelTypeOpenAI, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := tc.baseURL
+			channel := &model.Channel{Type: tc.channelType, Key: "sk-test", BaseURL: &base}
+			err := validateChannel(channel, true)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// [FORK] 保存校验的错误走 Web 控制台 i18n 约定：英文源文本 key + 参数，前端按当前语言翻译。
+func TestValidateChannelVersionPrefixErrorUsesWebConsoleMessage(t *testing.T) {
+	base := "https://api.openai.com"
+	err := validateChannel(&model.Channel{Type: constant.ChannelTypeOpenAI, Key: "sk-test", BaseURL: &base}, true)
+	require.Error(t, err)
+	var message *common.Message
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Base URL must end with a version segment (for example {{prefix}}, current: {{base_url}})", message.Key)
+	assert.Equal(t, "/v1", message.Params["prefix"])
+	assert.Equal(t, base, message.Params["base_url"])
+}
+
+// [FORK] 版本前缀表与内置默认地址必须自洽：表单占位、保存校验和 adaptor 都依赖这条不变量。
+func TestVersionedChannelDefaultsEndWithTheirVersionPrefix(t *testing.T) {
+	for channelType, prefix := range constant.VersionedBaseURLPrefixes {
+		name := constant.GetChannelTypeName(channelType)
+		defaultBase := constant.ChannelBaseURLs[channelType]
+		require.NotEmpty(t, defaultBase, name)
+		assert.True(t, strings.HasSuffix(defaultBase, prefix), "%s default %q must end with %q", name, defaultBase, prefix)
+	}
+}
+
+// [FORK] 拉模型预览与保存同口径：缺版本段的 base_url 直接拒绝，不去打错误的 404 地址。
+func TestFetchModelsPreviewRejectsVersionedBaseURLWithoutVersion(t *testing.T) {
+	var requested atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	payload := fmt.Sprintf(`{"type":%d,"key":"sk-test","base_url":%q}`, constant.ChannelTypeOpenAI, server.URL)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(payload))
+	c.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(c)
+	server.Close()
+
+	assert.False(t, requested.Load(), "preview must not hit the upstream with a host-only base_url")
+	assert.Contains(t, recorder.Body.String(), "Base URL must end with a version segment")
+}
+
+// [FORK] 预览路径同样裁尾斜杠，否则版本化地址会拼成 /v1//models。
+func TestFetchModelsPreviewTrimsTrailingSlashBeforeVersionedRequest(t *testing.T) {
+	var requestedPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	payload := fmt.Sprintf(`{"type":%d,"key":"sk-test","base_url":%q}`, constant.ChannelTypeOpenAI, server.URL+"/v1/")
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(payload))
+	c.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(c)
+	server.Close()
+
+	require.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Equal(t, "/v1/models", requestedPath)
 }
 
 func TestValidateChannelProxy(t *testing.T) {
@@ -118,10 +230,10 @@ func TestValidateChannelNormalizesBaseURLWhitespace(t *testing.T) {
 		in   string
 		want string
 	}{
-		{name: "leading", in: "   https://api.example.com", want: "https://api.example.com"},
-		{name: "trailing", in: "https://api.example.com   ", want: "https://api.example.com"},
-		{name: "both", in: "\t https://api.example.com \n", want: "https://api.example.com"},
-		{name: "clean", in: "https://api.example.com", want: "https://api.example.com"},
+		{name: "leading", in: "   https://api.example.com/v1", want: "https://api.example.com/v1"},
+		{name: "trailing", in: "https://api.example.com/v1   ", want: "https://api.example.com/v1"},
+		{name: "both", in: "\t https://api.example.com/v1 \n", want: "https://api.example.com/v1"},
+		{name: "clean", in: "https://api.example.com/v1", want: "https://api.example.com/v1"},
 		{name: "empty", in: "", want: ""},
 		{name: "blank becomes empty", in: "   ", want: ""},
 	} {

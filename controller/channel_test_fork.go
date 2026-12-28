@@ -57,8 +57,9 @@ func TestChannelByCredentials(c *gin.Context) {
 
 	// 复用保存渠道时的前置校验（代理格式、HTTP transport 设置等）。
 	// 注意两点：
-	//   - 它**不校验 base_url 格式**（`controller/channel.go:580-700`），非法地址会在
-	//     testChannel 的 adaptor 阶段或 DoRequest 处失败，最终以 success:false 回给前端。
+	//   - 它会裁掉 base_url 的首尾空白与尾斜杠，并对版本化渠道校验版本段；缺版本段
+	//     直接返回 400，不再等到 adaptor 阶段才失败。其余非法地址仍会在 DoRequest
+	//     处失败，最终以 success:false 回给前端。
 	//   - 它要求依赖渠道 settings/Other 的类型带上对应配置，而本接口只收
 	//     type/base_url/key/model，所以 TaskPlugin（缺 task_plugin_key）与 VertexAI
 	//     （缺部署区域）等类型会在这里返回 400，测不到连通性。save 之后走
