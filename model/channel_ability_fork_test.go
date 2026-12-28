@@ -6,6 +6,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // [FORK] 新增供应关系：channels.models 是权威，abilities 是重建产物。
@@ -45,13 +46,31 @@ func TestAddAbilityWritesChannelModelsAndAbilities(t *testing.T) {
 	assert.Equal(t, int64(7), *kept.Priority)
 }
 
-func TestAddAbilityRejectsDuplicateExistingRelation(t *testing.T) {
+// [FORK] 关系已存在时幂等成功：不报错、不覆盖库里的 priority，并清掉停供标记。
+// 前端靠这条 200 走完「新增成功」的清理路径，不再留下永不消失的新增行。
+func TestAddAbilityIsIdempotentWhenRelationExists(t *testing.T) {
 	useScheduledChannelDatabase(t)
-	channel := &Channel{Name: "ability-dup", Key: "k", Models: "dup-model", Group: "default", Status: common.ChannelStatusEnabled}
+	priority := int64(3)
+	channel := &Channel{Name: "ability-dup", Key: "k", Models: "dup-model", Group: "default", Status: common.ChannelStatusEnabled, Priority: &priority}
 	require.NoError(t, DB.Create(channel).Error)
 	require.NoError(t, channel.AddAbilities(nil))
+	// 先把这条关系标成停供
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "dup-model")
+	}))
 
-	assert.ErrorIs(t, AddAbility("dup-model", channel.Id, "default", "", 1), ErrAbilityAlreadyExists)
+	// 调用方传界面 1（库值 999），但库里已是 3 —— 必须保留 3
+	require.NoError(t, AddAbility("dup-model", channel.Id, "default", "", 999))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.NotContains(t, suppressedSetOf(stored), "dup-model", "re-binding clears the suppression")
+	assert.Equal(t, "dup-model", stored.Models, "models unchanged")
+
+	var row Ability
+	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", "default", "dup-model", channel.Id).First(&row).Error)
+	require.NotNil(t, row.Priority)
+	assert.Equal(t, int64(3), *row.Priority, "the stored priority wins over the request")
 }
 
 func TestAddAbilityWritesModelMapping(t *testing.T) {

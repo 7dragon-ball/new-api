@@ -39,11 +39,13 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 		if !ok {
 			return ErrAbilityGroupNotFound
 		}
-		// 重复新增不静默成功：前端靠这条 400 判断「这条供应关系已经有了」。
-		// 存在性看 channels.models，不看 abilities 行：后者是重建产物，可能留下
-		// 孤儿行（models 里没有该模型），用行数判断会把新增挡在 400。
+		// [FORK] 关系已存在时幂等成功，而不是 400：
+		//  1. 前端靠 200 走完 applyWriteDone + reset，否则那条「新增行」永远清不掉；
+		//  2. 顺手清掉停供标记，让「重新绑定」真的恢复供给；
+		//  3. 不写 priority —— 请求里的值来自界面默认 1，写下去会覆盖库里的真实优先级、
+		//     改变派单顺序。
 		if channelHasAbilityModel(channel, resolvedModel) {
-			return ErrAbilityAlreadyExists
+			return RestoreModelTx(tx, channel, resolvedModel)
 		}
 		if err := applyAbilityChannelModel(tx, channel, resolvedModel, upstreamModel, true); err != nil {
 			return err

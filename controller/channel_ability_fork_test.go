@@ -62,10 +62,10 @@ func TestChannelAbilityEndpointAddAndDelete(t *testing.T) {
 	require.NotNil(t, row.Priority)
 	assert.Equal(t, int64(1), *row.Priority)
 
-	// Duplicate add is a 400, not a silent success.
+	// [FORK] Re-binding an existing relation is idempotent: 200, not 400.
+	// priority 回显的是请求值；库里真实优先级由 GetChannelById 侧验（见 model 包测试）。
 	dup := call(http.MethodPost, fmt.Sprintf(`{"model":"brand-new","channel_id":%d}`, channel.Id))
-	assert.Equal(t, http.StatusBadRequest, dup.Code)
-	assert.Contains(t, dup.Body.String(), `"message_key":"The supply relation already exists"`)
+	require.Equal(t, http.StatusOK, dup.Code, dup.Body.String())
 
 	deleted := call(http.MethodDelete, fmt.Sprintf(`{"model":"brand-new","channel_id":%d}`, channel.Id))
 	require.Equal(t, http.StatusOK, deleted.Code, deleted.Body.String())
