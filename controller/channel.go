@@ -772,7 +772,7 @@ func validateVersionedBaseURL(channel *model.Channel) error {
 	if strings.HasSuffix(base, prefix) {
 		return nil
 	}
-	return fmt.Errorf("base_url 必须以 %s 结尾（当前：%q）", prefix, base)
+	return common.NewMessage("Base URL must end with {{prefix}} (current: {{base_url}})", map[string]any{"prefix": prefix, "base_url": base})
 }
 
 func RefreshCodexChannelCredential(c *gin.Context) {

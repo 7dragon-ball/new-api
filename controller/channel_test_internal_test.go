@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -84,6 +85,28 @@ func TestValidateChannelRequiresVersionPrefixForVersionedTypes(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.wantErr)
 		})
+	}
+}
+
+// [FORK] 保存校验的错误走 Web 控制台 i18n 约定：英文源文本 key + 参数，前端按当前语言翻译。
+func TestValidateChannelVersionPrefixErrorUsesWebConsoleMessage(t *testing.T) {
+	base := "https://api.openai.com"
+	err := validateChannel(&model.Channel{Type: constant.ChannelTypeOpenAI, Key: "sk-test", BaseURL: &base}, true)
+	require.Error(t, err)
+	var message *common.Message
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Base URL must end with {{prefix}} (current: {{base_url}})", message.Key)
+	assert.Equal(t, "/v1", message.Params["prefix"])
+	assert.Equal(t, base, message.Params["base_url"])
+}
+
+// [FORK] 版本前缀表与内置默认地址必须自洽：表单占位、保存校验和 adaptor 都依赖这条不变量。
+func TestVersionedChannelDefaultsEndWithTheirVersionPrefix(t *testing.T) {
+	for channelType, prefix := range constant.VersionedBaseURLPrefixes {
+		name := constant.GetChannelTypeName(channelType)
+		defaultBase := constant.ChannelBaseURLs[channelType]
+		require.NotEmpty(t, defaultBase, name)
+		assert.True(t, strings.HasSuffix(defaultBase, prefix), "%s default %q must end with %q", name, defaultBase, prefix)
 	}
 }
 

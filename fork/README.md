@@ -1484,9 +1484,13 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   智谱的 `/api/anthropic`、`/api/v1`，Moonshot/MiniMax 的 `/anthropic`）用
   `relaycommon.RootBaseURL` 回退。
 - 任务插件（Sora、海螺、xAI 视频）自己拼 `/v1`，所有插件入口统一注入域名根，避免 `/v1/v1`。
-- 拉模型清单、OpenAI 账单、渠道测试按同一口径取根/端点。
+- 拉模型清单、OpenAI 账单、渠道测试按同一口径取根/端点；上游倍率同步的 OpenRouter
+  模型清单取 `{base}/models`，并兼容存量 `host` / `host/api` 值，不再多拼一段 `/v1`。
+- 管理端表单按两组写清契约：上面 13 个版本化类型要填到版本号，其余类型（含 vLLM、
+  SGLang、Xinference 等 OpenAI 兼容别名）仍只填域名。
 - 保存渠道时裁尾斜杠，并校验版本化类型的 `base_url` 必须以该类型版本前缀结尾；
-  缺前缀直接拒绝（不自动补），Cloudflare type=1 与特殊套餐键例外。历史值由部署仓迁移
+  缺前缀直接拒绝（不自动补），错误走 `common.NewMessage` 的英文 key + 参数，由前端按
+  当前语言翻译；Cloudflare type=1 与特殊套餐键例外。历史值由部署仓迁移
   `token-master/migrations/gateway/*_channel_base_url_version_prefix.sql` 补版本前缀并清理。
 - 特殊协议——Ali、火山、Gemini、百度、腾讯、讯飞、Cloudflare 类型 39——版本段不在请求路径
   开头，保持上游行为；唯一例外是 type=1 的 Cloudflare AI Gateway 地址，迁移时跳过补前缀，
@@ -1505,6 +1509,10 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
 **测试**：`relay/channel_base_url_fork_test.go` 用一张表覆盖 13 类的新旧 URL 等价
 （含 Cloudflare 两种类型、DeepSeek 五路、智谱三路、Moonshot/MiniMax 的 Claude 分支）；
 迁移结构由部署仓 `migrations/gateway/channel-base-url-version-migration.test.mjs` 断言。
+`controller/ratio_sync_test.go` 断言 OpenRouter 默认 base_url 只补 `/models`（含旧值与
+代理版本根的兼容），并用 httptest 跑通 `FetchUpstreamRatios` 的实际请求路径与鉴权头；
+`controller/channel_test_internal_test.go` 断言保存校验的报错是 `common.Message` key，
+并锁住「13 个内置默认地址各自以版本前缀结尾」这条不变量。
 
 ## 数据库
 
@@ -1727,11 +1735,11 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 405 处、136 个文件（含本分支新增，见「十二」～「二十四」；口径见文末 `grep`）：
+**Go**：当前共 409 处、137 个文件（含本分支新增，见「十二」～「二十四」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
-| `controller/user.go` | 30 |
+| `controller/user.go` | 28 |
 | `model/user.go` | 22 |
 | `model/role_migration_fork_test.go` | 15 |
 | `model/user_session_device_fork_test.go` | 14 |
@@ -1761,7 +1769,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `model/log.go` | 4 |
 | `model/channel_priority_fork.go` | 4 |
 | `controller/user_unified_update_fork_test.go` | 4 |
-| `controller/user_management_fork.go` | 4 |
+| `relay/channel/task/jsplugin/adaptor.go` | 4 |
 | `controller/model_meta.go` | 4 |
 | `controller/channel_ability_fork.go` | 4 |
 | `constant/context_key.go` | 4 |
@@ -1780,22 +1788,25 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/token_test.go` | 3 |
 | `controller/audit.go` | 3 |
 | `controller/login_verification.go` | 3 |
-| `common/init.go`、`controller/auth_flow_test.go`、`controller/channel.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/security_enrollment_test.go`、`controller/setup.go`、`controller/setup_fork_test.go`、`controller/token.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
-| `common/rate-limit.go`、`common/random_password_fork.go`、`common/user_session_test.go`、`controller/channel_test_fork.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`middleware/phone-update-rate-limit_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_phone_fork.go`、`model/user_department_fork_test.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
-
+| `controller/channel.go` | 3 |
+| `controller/setup.go` | 3 |
+| `controller/user_management_fork.go` | 3 |
+| `controller/channel_test_internal_test.go` | 3 |
+| `common/init.go`、`constant/channel.go`、`controller/auth_flow_test.go`、`controller/channel_ability_fork_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup_fork_test.go`、`controller/token.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`relay/common/relay_utils.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
+| `common/random_password_fork.go`、`common/rate-limit.go`、`common/user_session_test.go`、`controller/channel-billing.go`、`controller/channel_test_fork.go`、`controller/channel_upstream_update.go`、`controller/channel_upstream_update_test.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/ratio_sync.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`middleware/phone-update-rate-limit_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/channel/claude/adaptor.go`、`relay/channel/cohere/adaptor.go`、`relay/channel/deepseek/adaptor.go`、`relay/channel/jina/adaptor.go`、`relay/channel/minimax/adaptor_test.go`、`relay/channel/minimax/relay-minimax.go`、`relay/channel/mistral/adaptor.go`、`relay/channel/moonshot/adaptor.go`、`relay/channel/moonshot/adaptor_test.go`、`relay/channel/openai/adaptor.go`、`relay/channel/siliconflow/adaptor.go`、`relay/channel/task/jsplugin/credential.go`、`relay/channel/xai/adaptor.go`、`relay/channel/zhipu_4v/adaptor.go`、`relay/channel_base_url_fork_test.go`、`relay/chat_completions_via_responses_test.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/provider_plugin_relay_test.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .
 ```
 
-**web/（前端）**：当前共 31 处、22 个文件。上游 `web/` 原本一处标记都没有（本 fork 早先只改 i18n
+**web/（前端）**：当前共 32 处、22 个文件。上游 `web/` 原本一处标记都没有（本 fork 早先只改 i18n
 与类型联合，未标），自「十六」角色四档对齐起才首次给页面组件加标记，故单独统计：
 
 | 文件 | 处数 |
 |---|---|
 | `features/usage-logs/audit/lib/audit-details.ts` | 6 |
-| `lib/roles.ts`、`features/users/constants.ts`、`i18n/static-keys.ts`、`features/users/components/data-table-row-actions.tsx` | 各 2 |
-| `lib/admin-permissions.ts`、`components/profile-dropdown.tsx`、`features/users/components/users-mutate-drawer.tsx`、`features/channels/index.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx`、`features/model-pricing/api.ts`、`features/profile/types.ts`、`features/profile/components/profile-header.tsx`、`features/system-info/hooks/use-node-sync.ts`、`features/system-settings/request-policies/related-policy-link.tsx`、`features/usage-logs/audit/__tests__/details.test.tsx`、`features/usage-logs/components/usage-logs-provider.tsx`、`features/usage-logs/lib/format.ts`、`routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`、`routes/_authenticated/system-settings/route.tsx` | 各 1 |
+| `lib/roles.ts`、`features/users/constants.ts`、`i18n/static-keys.ts`、`features/users/components/data-table-row-actions.tsx`、`features/channels/components/drawers/channel-mutate-drawer.tsx` | 各 2 |
+| `lib/admin-permissions.ts`、`components/profile-dropdown.tsx`、`features/users/components/users-mutate-drawer.tsx`、`features/channels/index.tsx`、`features/model-pricing/api.ts`、`features/profile/types.ts`、`features/profile/components/profile-header.tsx`、`features/system-info/hooks/use-node-sync.ts`、`features/system-settings/request-policies/related-policy-link.tsx`、`features/usage-logs/audit/__tests__/details.test.tsx`、`features/usage-logs/components/usage-logs-provider.tsx`、`features/usage-logs/lib/format.ts`、`routes/_authenticated/{system-info,request-processing,task-plugins}/index.tsx`、`routes/_authenticated/system-settings/route.tsx` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.ts" --include="*.tsx" web/src

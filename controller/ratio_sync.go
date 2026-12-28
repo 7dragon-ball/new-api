@@ -302,7 +302,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 			endpoint := chItem.Endpoint
 			var fullURL string
 			if isOpenRouter {
-				fullURL = chItem.BaseURL + "/v1/models"
+				fullURL = openRouterModelsURL(chItem.BaseURL)
 			} else if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
 				fullURL = endpoint
 			} else {
@@ -856,6 +856,21 @@ func isModelsDevAPIEndpoint(rawURL string) bool {
 		path = "/"
 	}
 	return path == modelsDevPath
+}
+
+// [FORK] OpenRouter 的模型清单位于 {base}/models。base_url 契约已改为带版本段
+// （默认 https://openrouter.ai/api/v1），但存量渠道可能还是旧的域名或 /api，
+// 这里按后缀兼容，避免拼出 /api/v1/v1/models 这种 404 地址。
+func openRouterModelsURL(baseURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	switch {
+	case strings.HasSuffix(base, "/api/v1"), strings.HasSuffix(base, "/v1"):
+		return base + "/models"
+	case strings.HasSuffix(base, "/api"):
+		return base + "/v1/models"
+	default:
+		return base + "/api/v1/models"
+	}
 }
 
 // convertOpenRouterToRatioData parses OpenRouter's /v1/models response and converts

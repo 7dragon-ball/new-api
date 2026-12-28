@@ -931,4 +931,6 @@ export const STATIC_I18N_KEYS = [
   'The supply relation already exists',
   'The channel does not provide this group',
   'The channel model mapping is not valid JSON',
+  // Channel base URL contract API errors.
+  'Base URL must end with {{prefix}} (current: {{base_url}})',
 ] as const

@@ -4401,12 +4401,20 @@ export function ChannelMutateDrawer({
                       <Input placeholder={baseUrlPlaceholder} {...field} />
                     </FormControl>
                     {currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
-                      <FormDescription>
-                        {/* [FORK] base_url 填到版本号；特殊协议仍填域名 */}
-                        {t(
-                          'Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Include the version prefix for OpenAI-compatible and Zhipu channels (for example /v1 or /api/paas/v4); Ali, Volcengine, Gemini, Baidu, Tencent, Xunfei and Cloudflare still use the domain only. Do not add a trailing slash.'
-                        )}
-                      </FormDescription>
+                      <>
+                        {/* [FORK] base_url 填到版本号：只有 constant.VersionedBaseURLPrefixes
+                            里的类型要带版本段，其余仍填域名。增删类型时两处一起改。 */}
+                        <FormDescription>
+                          {t(
+                            'Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Versioned types (OpenAI, Anthropic, OpenRouter, Moonshot, Zhipu GLM, LingYiWanWu, Cohere, MiniMax, Jina, SiliconFlow, Mistral, DeepSeek, xAI): enter the URL up to the API version, for example /v1 or /api/paas/v4. For the OpenAI type, a Cloudflare AI Gateway address stays exactly as Cloudflare gives it. Do not add a trailing slash.'
+                          )}
+                        </FormDescription>
+                        <FormDescription>
+                          {t(
+                            'All other types (for example Ali, Baidu, Tencent, Gemini, Xunfei, VolcEngine, Cloudflare, vLLM, SGLang, Xinference, Ollama, OhMyGPT, OpenAIMax, AILS, AIProxy, API2GPT, AIGC2D): enter the domain only, without /v1.'
+                          )}
+                        </FormDescription>
+                      </>
                     )}
                     {currentType === CHANNEL_TYPE_TASK_PLUGIN &&
                       !boundTaskPlugin?.baseUrl && (

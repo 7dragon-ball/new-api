@@ -678,10 +678,7 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 		return 0, common.NewMessage("Not implemented yet")
 	}
 	// [FORK] base_url 已含 /v1，但 OpenAI 账单仍在 /v1/dashboard 下，先回退版本再拼。
-	rootBase := baseURL
-	if versionPrefix, versionedBase := constant.ChannelBaseURLVersion(channel.Type); versionedBase {
-		rootBase = strings.TrimSuffix(rootBase, versionPrefix)
-	}
+	rootBase := relaycommon.RootBaseURL(baseURL, channel.Type)
 	url := fmt.Sprintf("%s/v1/dashboard/billing/subscription", rootBase)
 
 	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
