@@ -1485,7 +1485,8 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   `relaycommon.RootBaseURL` 回退。
 - 任务插件（Sora、海螺、xAI 视频）自己拼 `/v1`，所有插件入口统一注入域名根，避免 `/v1/v1`。
 - 拉模型清单、OpenAI 账单、渠道测试按同一口径取根/端点。
-- 保存渠道时裁尾斜杠（`validateChannel`），历史值由部署仓迁移
+- 保存渠道时裁尾斜杠，并校验版本化类型的 `base_url` 必须以该类型版本前缀结尾；
+  缺前缀直接拒绝（不自动补），Cloudflare type=1 与特殊套餐键例外。历史值由部署仓迁移
   `token-master/migrations/gateway/*_channel_base_url_version_prefix.sql` 补版本前缀并清理。
 - 特殊协议——Ali、火山、Gemini、百度、腾讯、讯飞、Cloudflare 类型 39——版本段不在请求路径
   开头，保持上游行为；唯一例外是 type=1 的 Cloudflare AI Gateway 地址，迁移时跳过补前缀，

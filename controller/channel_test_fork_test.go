@@ -93,7 +93,7 @@ func TestTestChannelByCredentialsRejectsBadInputBeforeUpstream(t *testing.T) {
 	defer upstream.Close()
 
 	for _, tc := range []struct{ name, body string }{
-		{"空 model", `{"type":1,"base_url":"` + upstream.URL + `","key":"sk-a","model":"  "}`},
+		{"空 model", `{"type":1,"base_url":"` + upstream.URL + `/v1","key":"sk-a","model":"  "}`},
 		{"非法 type", `{"type":0,"base_url":"` + upstream.URL + `","key":"sk-a","model":"m"}`},
 		{"body 非 JSON", `not-json`},
 	} {
@@ -124,7 +124,7 @@ func TestTestChannelByCredentialsAllowsEmptyKey(t *testing.T) {
 	upstream := chatOK(t, &hits)
 	defer upstream.Close()
 
-	body := `{"type":1,"base_url":"` + upstream.URL + `","key":"","model":"local-model"}`
+	body := `{"type":1,"base_url":"` + upstream.URL + `/v1","key":"","model":"local-model"}`
 	recorder, parsed := callTestByCredentials(t, body)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
@@ -143,7 +143,7 @@ func TestTestChannelByCredentialsDoesNotTouchChannelsTable(t *testing.T) {
 	var before model.Channel
 	require.NoError(t, model.DB.First(&before, 1).Error)
 
-	body := `{"type":1,"base_url":"` + upstream.URL + `","key":"sk-a","model":"gpt-4o-mini"}`
+	body := `{"type":1,"base_url":"` + upstream.URL + `/v1","key":"sk-a","model":"gpt-4o-mini"}`
 	recorder, parsed := callTestByCredentials(t, body)
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.Equal(t, true, parsed["success"])
@@ -177,7 +177,7 @@ func TestTestChannelByCredentialsUpstreamFailureIsNotHTTPError(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			body := `{"type":1,"base_url":"` + upstream.URL + `","key":"sk-secret-value","model":"m"}`
+			body := `{"type":1,"base_url":"` + upstream.URL + `/v1","key":"sk-secret-value","model":"m"}`
 			recorder, parsed := callTestByCredentials(t, body)
 
 			require.Equal(t, http.StatusOK, recorder.Code, "上游失败不能透成网关 4xx/5xx")
@@ -245,7 +245,7 @@ func TestTestChannelByCredentialsTrimsBeforeSplittingKey(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	body := `{"type":1,"base_url":"` + upstream.URL + `","key":"\nsk-real-key\nsk-second","model":"m"}`
+	body := `{"type":1,"base_url":"` + upstream.URL + `/v1","key":"\nsk-real-key\nsk-second","model":"m"}`
 	recorder, parsed := callTestByCredentials(t, body)
 	upstream.Close()
 

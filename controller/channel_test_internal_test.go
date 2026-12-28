@@ -58,6 +58,35 @@ func TestValidateChannelTrimsBaseURLTrailingSlash(t *testing.T) {
 	assert.Equal(t, "https://api.openai.com/v1", *channel.BaseURL)
 }
 
+func TestValidateChannelRequiresVersionPrefixForVersionedTypes(t *testing.T) {
+	cases := []struct {
+		name        string
+		channelType int
+		baseURL     string
+		wantErr     string
+	}{
+		{"openai missing /v1", constant.ChannelTypeOpenAI, "https://api.openai.com", "/v1"},
+		{"openai with /v1", constant.ChannelTypeOpenAI, "https://api.openai.com/v1", ""},
+		{"openai cloudflare gateway", constant.ChannelTypeOpenAI, "https://gateway.ai.cloudflare.com/v1/acct/gw/openai", ""},
+		{"zhipu special plan key", constant.ChannelTypeZhipu_v4, "glm-coding-plan", ""},
+		{"zhipu with native prefix", constant.ChannelTypeZhipu_v4, "https://open.bigmodel.cn/api/paas/v4", ""},
+		{"deepseek missing /v1", constant.ChannelTypeDeepSeek, "https://api.deepseek.com", "/v1"},
+		{"empty base uses default", constant.ChannelTypeOpenAI, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := tc.baseURL
+			channel := &model.Channel{Type: tc.channelType, Key: "sk-test", BaseURL: &base}
+			err := validateChannel(channel, true)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 func TestValidateChannelProxy(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -128,10 +157,10 @@ func TestValidateChannelNormalizesBaseURLWhitespace(t *testing.T) {
 		in   string
 		want string
 	}{
-		{name: "leading", in: "   https://api.example.com", want: "https://api.example.com"},
-		{name: "trailing", in: "https://api.example.com   ", want: "https://api.example.com"},
-		{name: "both", in: "\t https://api.example.com \n", want: "https://api.example.com"},
-		{name: "clean", in: "https://api.example.com", want: "https://api.example.com"},
+		{name: "leading", in: "   https://api.example.com/v1", want: "https://api.example.com/v1"},
+		{name: "trailing", in: "https://api.example.com/v1   ", want: "https://api.example.com/v1"},
+		{name: "both", in: "\t https://api.example.com/v1 \n", want: "https://api.example.com/v1"},
+		{name: "clean", in: "https://api.example.com/v1", want: "https://api.example.com/v1"},
 		{name: "empty", in: "", want: ""},
 		{name: "blank becomes empty", in: "   ", want: ""},
 	} {

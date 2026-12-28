@@ -196,7 +196,7 @@ func TestAddChannelPersistsBaseURLWithoutSurroundingWhitespace(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
 	request, err := common.Marshal(AddChannelRequest{Mode: "single", Channel: &model.Channel{
 		Name: "padded-base-url", Type: constant.ChannelTypeOpenAI, Key: "sk-padded",
-		BaseURL: common.GetPointer("  https://api.example.com  "), Models: "test-model", Group: "default",
+		BaseURL: common.GetPointer("  https://api.example.com/v1  "), Models: "test-model", Group: "default",
 	}})
 	require.NoError(t, err)
 	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
@@ -212,7 +212,7 @@ func TestAddChannelPersistsBaseURLWithoutSurroundingWhitespace(t *testing.T) {
 	require.NoError(t, model.DB.Where("name = ?", "padded-base-url").First(&stored).Error)
 	require.NotNil(t, stored.BaseURL)
 	// 落库的值必须已去掉首尾空白：留着它会让上游请求在 http.NewRequest 处解析失败。
-	assert.Equal(t, "https://api.example.com", *stored.BaseURL)
+	assert.Equal(t, "https://api.example.com/v1", *stored.BaseURL)
 }
 
 func TestAddChannelRollbackDoesNotReturnIDs(t *testing.T) {

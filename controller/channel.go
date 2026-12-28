@@ -591,6 +591,9 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 			channel.BaseURL = &normalized
 		}
 	}
+	if err := validateVersionedBaseURL(channel); err != nil {
+		return err
+	}
 
 	// 校验 channel settings
 	if err := channel.ValidateSettings(); err != nil {
@@ -749,6 +752,27 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	}
 
 	return nil
+}
+
+// [FORK] 版本化渠道的 base_url 必须带对应版本前缀；缺了会在请求时静默少一段路径。
+// 这里只拒绝，不自动补：用户填什么就是什么。Cloudflare AI Gateway（type=1）和
+// 特殊套餐键（如 glm-coding-plan）不是「域名+版本」形态，按各自规则放行。
+func validateVersionedBaseURL(channel *model.Channel) error {
+	prefix, versioned := constant.ChannelBaseURLVersion(channel.Type)
+	if !versioned || channel.BaseURL == nil {
+		return nil
+	}
+	base := strings.TrimSpace(*channel.BaseURL)
+	if base == "" || !strings.Contains(base, "://") {
+		return nil
+	}
+	if channel.Type == constant.ChannelTypeOpenAI && strings.HasPrefix(base, "https://gateway.ai.cloudflare.com/") {
+		return nil
+	}
+	if strings.HasSuffix(base, prefix) {
+		return nil
+	}
+	return fmt.Errorf("base_url 必须以 %s 结尾（当前：%q）", prefix, base)
 }
 
 func RefreshCodexChannelCredential(c *gin.Context) {
