@@ -69,6 +69,7 @@ func TestValidateChannelRequiresVersionPrefixForVersionedTypes(t *testing.T) {
 		{"openai missing /v1", constant.ChannelTypeOpenAI, "https://api.openai.com", "/v1"},
 		{"openai with /v1", constant.ChannelTypeOpenAI, "https://api.openai.com/v1", ""},
 		{"openai proxy keeps its own version", constant.ChannelTypeOpenAI, "https://proxy.example.com/v1beta", ""},
+		{"openai proxy dotted version", constant.ChannelTypeOpenAI, "https://proxy.example.com/v1.0", ""},
 		{"openai cloudflare gateway", constant.ChannelTypeOpenAI, "https://gateway.ai.cloudflare.com/v1/acct/gw/openai", ""},
 		{"openrouter proxy /v1", constant.ChannelTypeOpenRouter, "https://proxy.example.com/openrouter/v1", ""},
 		{"zhipu special plan key", constant.ChannelTypeZhipu_v4, "glm-coding-plan", ""},
@@ -111,6 +112,52 @@ func TestVersionedChannelDefaultsEndWithTheirVersionPrefix(t *testing.T) {
 		require.NotEmpty(t, defaultBase, name)
 		assert.True(t, strings.HasSuffix(defaultBase, prefix), "%s default %q must end with %q", name, defaultBase, prefix)
 	}
+}
+
+// [FORK] 拉模型预览与保存同口径：缺版本段的 base_url 直接拒绝，不去打错误的 404 地址。
+func TestFetchModelsPreviewRejectsVersionedBaseURLWithoutVersion(t *testing.T) {
+	var requested atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	payload := fmt.Sprintf(`{"type":%d,"key":"sk-test","base_url":%q}`, constant.ChannelTypeOpenAI, server.URL)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(payload))
+	c.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(c)
+	server.Close()
+
+	assert.False(t, requested.Load(), "preview must not hit the upstream with a host-only base_url")
+	assert.Contains(t, recorder.Body.String(), "Base URL must end with a version segment")
+}
+
+// [FORK] 预览路径同样裁尾斜杠，否则版本化地址会拼成 /v1//models。
+func TestFetchModelsPreviewTrimsTrailingSlashBeforeVersionedRequest(t *testing.T) {
+	var requestedPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	payload := fmt.Sprintf(`{"type":%d,"key":"sk-test","base_url":%q}`, constant.ChannelTypeOpenAI, server.URL+"/v1/")
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(payload))
+	c.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(c)
+	server.Close()
+
+	require.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Equal(t, "/v1/models", requestedPath)
 }
 
 func TestValidateChannelProxy(t *testing.T) {

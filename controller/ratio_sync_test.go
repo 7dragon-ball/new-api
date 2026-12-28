@@ -218,38 +218,43 @@ func TestFetchUpstreamRatiosOpenRouterRequestsModelsUnderVersionRoot(t *testing.
 	assert.Contains(t, response.Data.Prices, "openrouter/model")
 }
 
-// TestFetchUpstreamRatiosVersionedBaseURLUsesHostRootForPricingEndpoint guards
-// the regression where /api/pricing was appended to a versioned base_url,
-// requesting /v1/api/pricing (or /api/v1/api/pricing) and getting a 404.
-func TestFetchUpstreamRatiosVersionedBaseURLUsesHostRootForPricingEndpoint(t *testing.T) {
-	var requestedPath string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestedPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"success":true,"data":{"model_ratio":{"sync-versioned":1}}}`))
-	}))
-	t.Cleanup(server.Close)
+// TestFetchUpstreamRatiosVersionedBaseURLUsesHostRootForHostEndpoints guards
+// the regression where a host-root endpoint was appended to a versioned
+// base_url, requesting /v1/api/pricing (or /api/v1/api/pricing) and getting a
+// 404.
+func TestFetchUpstreamRatiosVersionedBaseURLUsesHostRootForHostEndpoints(t *testing.T) {
+	for _, endpoint := range []string{"/api/pricing", "/api/pricing/", "/api/ratio_config"} {
+		t.Run(endpoint, func(t *testing.T) {
+			var requestedPath string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestedPath = r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"data":{"model_ratio":{"sync-versioned":1}}}`))
+			}))
+			t.Cleanup(server.Close)
 
-	var response struct {
-		Success bool
-		Data    struct {
-			Prices map[string]struct {
-				Upstreams map[string]map[string]any `json:"upstreams"`
+			var response struct {
+				Success bool
+				Data    struct {
+					Prices map[string]struct {
+						Upstreams map[string]map[string]any `json:"upstreams"`
+					}
+					TestResults []dto.TestResult `json:"test_results"`
+				}
 			}
-			TestResults []dto.TestResult `json:"test_results"`
-		}
+			body := map[string]any{"timeout": 5, "upstreams": []map[string]any{{
+				"name":     "Versioned",
+				"base_url": server.URL + "/api/v1",
+				"endpoint": endpoint,
+			}}}
+			recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
+			// Close waits for the handler goroutine before the fields below are read.
+			server.Close()
+			require.True(t, response.Success, recorder.Body.String())
+			require.Len(t, response.Data.TestResults, 1)
+			require.Equal(t, "success", response.Data.TestResults[0].Status, response.Data.TestResults[0].Error)
+			assert.Equal(t, endpoint, requestedPath)
+			assert.Contains(t, response.Data.Prices, "sync-versioned")
+		})
 	}
-	body := map[string]any{"timeout": 5, "upstreams": []map[string]any{{
-		"name":     "Versioned",
-		"base_url": server.URL + "/api/v1",
-		"endpoint": "/api/pricing",
-	}}}
-	recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
-	// Close waits for the handler goroutine before the fields below are read.
-	server.Close()
-	require.True(t, response.Success, recorder.Body.String())
-	require.Len(t, response.Data.TestResults, 1)
-	require.Equal(t, "success", response.Data.TestResults[0].Status, response.Data.TestResults[0].Error)
-	assert.Equal(t, "/api/pricing", requestedPath)
-	assert.Contains(t, response.Data.Prices, "sync-versioned")
 }

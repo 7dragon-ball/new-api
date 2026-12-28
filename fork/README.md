@@ -1493,8 +1493,10 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   版本段」（`/v1`、`/v2beta`、`/api/v1`、`/api/paas/v4` 等都算），不限定该类型的固定前缀，
   这样自有兼容代理可以保留自己的版本根（OpenRouter 常是 `/v1`、智谱可能是 `/v4`）。
   缺版本段直接拒绝（不自动补）；局部更新省略 type 时按存量类型校验、省略 base_url 时按
-  存量地址校验，避免只改一处绕过。错误走 `common.NewMessage` 的英文 key + 参数，由前端按
-  当前语言翻译；Cloudflare type=1 与特殊套餐键例外。历史值由部署仓迁移
+  存量地址校验，避免只改一处绕过。拉模型预览（`POST /api/channel/fetch_models`）与保存
+  共用同一归一化与版本段校验，不会带着尾斜杠或 host-only 地址去打上游。错误走
+  `common.NewMessage` 的英文 key + 参数，由前端按当前语言翻译；Cloudflare type=1 与特殊
+  套餐键例外。历史值由部署仓迁移
   `token-master/migrations/gateway/*_channel_base_url_version_prefix.sql` 补版本前缀并清理。
 - 特殊协议——Ali、火山、Gemini、百度、腾讯、讯飞、Cloudflare 类型 39——版本段不在请求路径
   开头，保持上游行为；唯一例外是 type=1 的 Cloudflare AI Gateway 地址，迁移时跳过补前缀，
@@ -1517,7 +1519,8 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
 自定义代理版本根的兼容）、主机根端点不叠版本段，并用 httptest 跑通 `FetchUpstreamRatios`
 的实际请求路径与鉴权头；`controller/channel_test_internal_test.go` 断言保存校验的报错是
 `common.Message` key、代理版本根能保存，并锁住「13 个内置默认地址各自以版本段结尾」；
-`controller/channel_create_test.go` 覆盖局部更新与换 type 时按生效值校验。
+`controller/channel_create_test.go` 覆盖局部更新与换 type 时按生效值校验；
+`controller/channel_test_internal_test.go` 另锁住「拉模型预览缺版本段先拒绝、尾斜杠先裁」。
 
 ## 数据库
 
@@ -1740,7 +1743,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 416 处、138 个文件（含本分支新增，见「十二」～「二十四」；口径见文末 `grep`）：
+**Go**：当前共 420 处、138 个文件（含本分支新增，见「十二」～「二十四」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -1793,10 +1796,10 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/token_test.go` | 3 |
 | `controller/audit.go` | 3 |
 | `controller/login_verification.go` | 3 |
-| `controller/channel.go` | 5 |
+| `controller/channel.go` | 7 |
 | `controller/setup.go` | 3 |
 | `controller/user_management_fork.go` | 3 |
-| `controller/channel_test_internal_test.go` | 3 |
+| `controller/channel_test_internal_test.go` | 5 |
 | `constant/channel.go` | 3 |
 | `controller/ratio_sync.go` | 3 |
 | `common/init.go`、`controller/auth_flow_test.go`、`controller/channel_ability_fork_test.go`、`controller/channel_create_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup_fork_test.go`、`controller/token.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`relay/common/relay_utils.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |

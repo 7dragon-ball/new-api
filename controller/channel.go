@@ -587,7 +587,7 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	// `do request failed`；尾斜杠会拼出 `//chat/completions`。管理端表单已拦，
 	// 这里兜底另外两种来源：别的客户端/脚本直接调接口，以及历史遗留值。
 	if channel.BaseURL != nil {
-		if normalized := strings.TrimRight(strings.TrimSpace(*channel.BaseURL), "/"); normalized != *channel.BaseURL {
+		if normalized := normalizeChannelBaseURL(*channel.BaseURL); normalized != *channel.BaseURL {
 			channel.BaseURL = &normalized
 		}
 	}
@@ -752,6 +752,11 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	}
 
 	return nil
+}
+
+// [FORK] base_url 在保存、测试和拉模型预览前统一口径：去掉首尾空白与尾斜杠。
+func normalizeChannelBaseURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 // [FORK] 版本化渠道的 base_url 必须带版本段；缺了会在请求时静默少一段路径。
@@ -1768,7 +1773,7 @@ func FetchModels(c *gin.Context) {
 	} else {
 		baseURL := ""
 		if req.BaseURL != nil {
-			baseURL = strings.TrimSpace(*req.BaseURL)
+			baseURL = normalizeChannelBaseURL(*req.BaseURL)
 		}
 		if baseURL == "" {
 			baseURL = constant.GetChannelBaseURL(req.Type)
@@ -1787,6 +1792,11 @@ func FetchModels(c *gin.Context) {
 				common.ApiError(c, err)
 				return
 			}
+		}
+		// [FORK] 预览路径与保存路径同口径：缺版本段先拒绝，不去打错误的 404 地址。
+		if err := validateVersionedBaseURL(channel); err != nil {
+			common.ApiError(c, err)
+			return
 		}
 	}
 

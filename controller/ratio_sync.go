@@ -887,8 +887,10 @@ func openRouterModelsURL(baseURL string) string {
 }
 
 // [FORK] /api/pricing 与 /api/ratio_config 挂在主机根，不在渠道的版本前缀下。
+// 手输的 endpoint 可能带尾斜杠或大小写差异，判定前先归一，但拼接仍用原值。
 func isHostRootRatioEndpoint(endpoint string) bool {
-	return endpoint == "/api/pricing" || endpoint == "/api/ratio_config"
+	trimmed := strings.TrimRight(endpoint, "/")
+	return strings.EqualFold(trimmed, "/api/pricing") || strings.EqualFold(trimmed, "/api/ratio_config")
 }
 
 // convertOpenRouterToRatioData parses OpenRouter's /v1/models response and converts

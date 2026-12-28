@@ -194,7 +194,7 @@ func ChannelBaseURLVersion(channelType int) (prefix string, ok bool) {
 // [FORK] 版本化渠道的 base_url 可以指向自有兼容代理，版本根不一定是内置那一段
 // （OpenRouter 常是 /v1，智谱兼容代理可能是 /v4），所以按「末尾是不是版本段」
 // 判断，而不是只认某个固定前缀。同一口径供保存校验、主机根回退和倍率同步复用。
-var channelBaseURLVersionSuffixPattern = regexp.MustCompile(`(?i)/(?:api/)?(?:paas/)?v[0-9]+[a-z0-9]*$`)
+var channelBaseURLVersionSuffixPattern = regexp.MustCompile(`(?i)/(?:api/)?(?:paas/)?v[0-9]+[a-z0-9]*(?:[.-][a-z0-9]+)*$`)
 
 // ChannelBaseURLVersionSuffix returns the trailing API version segment of a
 // base_url (for example /v1, /api/v1, /api/paas/v4). ok is false when the URL
