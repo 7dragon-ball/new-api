@@ -328,3 +328,22 @@ func TestDeleteAbilityRemovesAliasFromModels(t *testing.T) {
 	// 清空后 GetModelMapping() 是空串（不是 "{}"），不能再 UnmarshalJsonStr —— 直接比字面量。
 	assert.NotContains(t, stored.GetModelMapping(), "pm-1")
 }
+
+// [FORK] 绑定时关系已存在、但优先级从未设置过（channels.priority 默认 0 → 界面 999）：
+// 这次绑定就应当按请求值落库（界面默认 1 → 库值 999），否则绑定完仍显示「最不优先」。
+func TestAddAbilitySetsPriorityWhenStoredPriorityIsUnset(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{Name: "ability-unset", Key: "k", Models: "dup-model", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+	var before Ability
+	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", "default", "dup-model", channel.Id).First(&before).Error)
+	require.True(t, before.Priority == nil || *before.Priority <= 0, "fixture must start unset")
+
+	require.NoError(t, AddAbility("dup-model", channel.Id, "default", "", 999))
+
+	var row Ability
+	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", "default", "dup-model", channel.Id).First(&row).Error)
+	require.NotNil(t, row.Priority)
+	assert.Equal(t, int64(999), *row.Priority, "an unset priority takes the requested value (UI 1)")
+}

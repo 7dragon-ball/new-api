@@ -42,10 +42,26 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 		// [FORK] 关系已存在时幂等成功，而不是 400：
 		//  1. 前端靠 200 走完 applyWriteDone + reset，否则那条「新增行」永远清不掉；
 		//  2. 顺手清掉停供标记，让「重新绑定」真的恢复供给；
-		//  3. 不写 priority —— 请求里的值来自界面默认 1，写下去会覆盖库里的真实优先级、
-		//     改变派单顺序。
+		//  3. 一般不写 priority —— 请求里的值来自界面默认 1，写下去会覆盖库里的真实优先级、
+		//     改变派单顺序。唯一的例外是库里的优先级从未设置过（0 / NULL，渠道默认值），
+		//     那是「没设置」而不是一个档位，按请求值落库才能让绑定后显示界面 1 而不是
+		//     被读侧归一成 999（最不优先）。
 		if channelHasAbilityModel(channel, resolvedModel) {
-			return RestoreModelTx(tx, channel, resolvedModel)
+			if err := RestoreModelTx(tx, channel, resolvedModel); err != nil {
+				return err
+			}
+			var stored Ability
+			err := abilityRowQuery(tx, rawGroup, resolvedModel, channelId).First(&stored).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if stored.Priority != nil && *stored.Priority > 0 {
+				return nil
+			}
+			return abilityRowQuery(tx, rawGroup, resolvedModel, channelId).Update("priority", priority).Error
 		}
 		if err := applyAbilityChannelModel(tx, channel, resolvedModel, upstreamModel, true); err != nil {
 			return err
