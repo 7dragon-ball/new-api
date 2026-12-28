@@ -46,6 +46,15 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 		//     那是「没设置」而不是一个档位，按请求值落库才能让绑定后显示界面 1 而不是
 		//     被读侧归一成 999（最不优先）。
 		if channelHasAbilityModel(channel, resolvedModel) {
+			// 调用方显式给了不同的上游名 = 要改别名目标（新建态重绑时新建面板的
+			// savedRows 恒为空，供应表无从绕开「先删后增」）。静默保留旧映射会让
+			// 用户选了 A 刷新后仍是 B，接口还回 200。空值不动映射：那是「直连同名」，
+			// 可能正是管理员在渠道接入里配好的路由。
+			if upstreamModel != "" && upstreamModel != resolvedModel {
+				if err := applyAbilityChannelModel(tx, channel, resolvedModel, upstreamModel, true); err != nil {
+					return err
+				}
+			}
 			if err := RestoreModelTx(tx, channel, resolvedModel); err != nil {
 				return err
 			}

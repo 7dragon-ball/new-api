@@ -347,3 +347,45 @@ func TestAddAbilitySetsPriorityWhenStoredPriorityIsUnset(t *testing.T) {
 	require.NotNil(t, row.Priority)
 	assert.Equal(t, int64(999), *row.Priority, "an unset priority takes the requested value (UI 1)")
 }
+
+// [FORK] 幂等分支不能吞掉调用方给的 upstream_model：新建态重绑时用户显式选了另一条
+// 上游（别名目标），静默保留旧映射会让「选了 test2、刷新后仍是 test1」，接口还回 200。
+func TestAddAbilityAppliesUpstreamModelWhenRelationExists(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	mappingJSON := `{"pm-1":"test1"}`
+	channel := &Channel{
+		Name: "ability-rebind-alias", Key: "k", Models: "pm-1,test1,test2", Group: "default",
+		Status: common.ChannelStatusEnabled, ModelMapping: &mappingJSON,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	require.NoError(t, AddAbility("pm-1", channel.Id, "default", "test2", 999))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	var mapping map[string]string
+	require.NoError(t, common.UnmarshalJsonStr(stored.GetModelMapping(), &mapping))
+	assert.Equal(t, "test2", mapping["pm-1"], "the requested upstream must win")
+	assert.Contains(t, stored.GetModels(), "pm-1", "models unchanged")
+}
+
+// [FORK] 幂等分支里 upstream_model 传空 = 直连同名：不能删掉管理员在渠道接入里配的映射。
+func TestAddAbilityKeepsMappingWhenRelationExistsWithoutUpstream(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	mappingJSON := `{"pm-1":"test1"}`
+	channel := &Channel{
+		Name: "ability-rebind-keep", Key: "k", Models: "pm-1,test1", Group: "default",
+		Status: common.ChannelStatusEnabled, ModelMapping: &mappingJSON,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	require.NoError(t, AddAbility("pm-1", channel.Id, "default", "", 999))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	var mapping map[string]string
+	require.NoError(t, common.UnmarshalJsonStr(stored.GetModelMapping(), &mapping))
+	assert.Equal(t, "test1", mapping["pm-1"], "empty upstream_model must not touch the mapping")
+}
