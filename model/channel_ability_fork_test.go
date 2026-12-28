@@ -171,8 +171,8 @@ func TestDeleteAbilityRejectsMissingRelation(t *testing.T) {
 	assert.ErrorIs(t, DeleteAbility("m", 999999, "default"), ErrAbilityChannelNotFound)
 }
 
-// [FORK] 回归：abilities 行缺失（重建的中间态）时，DELETE 仍以 channels.models 为权威
-// 移除关系。否则前端拿到 404，而渠道实际还在被选路。
+// [FORK] 回归：abilities 行缺失（重建的中间态）时，DELETE 仍以 channels.models 为权威。
+// 原生同名只停供，models 逐字不变（重新绑定的依据还在），选路立即不再派单。
 func TestDeleteAbilityRemovesModelWhenAbilityRowMissing(t *testing.T) {
 	useScheduledChannelDatabase(t)
 	previousMemoryCache := common.MemoryCacheEnabled
@@ -191,12 +191,14 @@ func TestDeleteAbilityRemovesModelWhenAbilityRowMissing(t *testing.T) {
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"keep-me"}, stored.GetModels())
+	// [FORK] 原生同名只停供，models 逐字不变（重新绑定的依据还在）。
+	assert.Equal(t, []string{"keep-me", "drop-me"}, stored.GetModels())
+	assert.True(t, isModelSuppressed(stored, "drop-me"))
 
 	InitChannelCache()
 	picked, err := GetRandomSatisfiedChannel("default", "drop-me", 0, nil)
 	require.NoError(t, err)
-	assert.Nil(t, picked, "the removed relation must no longer be routable")
+	assert.Nil(t, picked, "the suppressed relation must no longer be routable")
 }
 
 // [FORK] 回归：abilities 里有一条孤儿行、但 channels.models 没有该模型时，新增不能被
@@ -245,9 +247,11 @@ func TestAbilityWritesResolvePaddedGroupToken(t *testing.T) {
 	require.NoError(t, DeleteAbility("vip-model", channel.Id, "vip"))
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
-	assert.NotContains(t, stored.GetModels(), "vip-model")
+	// [FORK] 原生同名只停供：models 不变、abilities 行仍在。
+	assert.Contains(t, stored.GetModels(), "vip-model")
+	assert.True(t, isModelSuppressed(stored, "vip-model"))
 	require.NoError(t, DB.Model(&Ability{}).Where("model = ? AND channel_id = ?", "vip-model", channel.Id).Count(&count).Error)
-	assert.Zero(t, count)
+	assert.Equal(t, int64(2), count)
 }
 
 // [FORK] 写后选路立即看到新供应关系（缓存路径的候选来自 channels.models）。
@@ -279,4 +283,48 @@ func TestAddAbilityBumpsChannelsRevision(t *testing.T) {
 	before := channelsRevision(t)
 	require.NoError(t, AddAbility("bump-new", channel.Id, "default", "", 1))
 	assert.NotEqual(t, before, channelsRevision(t))
+}
+
+// [FORK] 原生同名解除：只写停供，channels.models 与 abilities 行逐字不变。
+func TestDeleteAbilitySuppressesNativeSameName(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{Name: "delete-native", Key: "k", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	require.NoError(t, DeleteAbility("ddd", channel.Id, "default"))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "ddd", stored.Models, "the upstream model stays in channels.models")
+	assert.Contains(t, suppressedSetOf(stored), "ddd")
+
+	var count int64
+	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ? AND model = ?", channel.Id, "ddd").Count(&count).Error)
+	assert.EqualValues(t, 1, count, "the ability row is not rebuilt away")
+}
+
+// [FORK] 别名解除：照旧从 channels.models 摘除并清 mapping 键，不写停供。
+//
+// 直接构造别名形态（models 含 pm-1 与 test1、mapping 有 pm-1→test1）：不能借道
+// AddAbility —— pm-1 已在 models 里时它会走幂等分支，不再写 mapping。
+func TestDeleteAbilityRemovesAliasFromModels(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	mappingJSON := `{"pm-1":"test1"}`
+	channel := &Channel{
+		Name: "delete-alias", Key: "k", Models: "pm-1,test1", Group: "default",
+		Status: common.ChannelStatusEnabled, ModelMapping: &mappingJSON,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	require.NoError(t, DeleteAbility("pm-1", channel.Id, "default"))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.NotContains(t, stored.GetModels(), "pm-1")
+	assert.Contains(t, stored.GetModels(), "test1")
+	assert.Empty(t, suppressedSetOf(stored), "alias removal does not touch the suppression list")
+	// 清空后 GetModelMapping() 是空串（不是 "{}"），不能再 UnmarshalJsonStr —— 直接比字面量。
+	assert.NotContains(t, stored.GetModelMapping(), "pm-1")
 }

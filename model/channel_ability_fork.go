@@ -92,10 +92,16 @@ func DeleteAbility(modelName string, channelId int, group string) error {
 		if !channelHasAbilityModel(channel, resolvedModel) {
 			return ErrAbilityPriorityNotFound
 		}
-		if err := applyAbilityChannelModel(tx, channel, resolvedModel, "", false); err != nil {
-			return err
+		// [FORK] 别名与原生同名分开处理。判据与 applyAbilityChannelModel 的写规则对称：
+		// model_mapping 有该键且目标 ≠ 键 = 本产品上架时写的别名，可以摘；
+		// 没有键 = 渠道自己的上游模型，只能停供，不能从 models 删（那会连「重新绑定」的依据一起没了）。
+		if aliasKeyOf(channel, resolvedModel) {
+			if err := applyAbilityChannelModel(tx, channel, resolvedModel, "", false); err != nil {
+				return err
+			}
+			return channel.UpdateAbilities(tx)
 		}
-		return channel.UpdateAbilities(tx)
+		return SuppressModelTx(tx, channel, resolvedModel)
 	})
 	if err != nil {
 		return err
@@ -239,4 +245,19 @@ func applyAbilityChannelModel(tx *gorm.DB, channel *Channel, modelName, upstream
 		updates["model_mapping"] = *channel.ModelMapping
 	}
 	return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+}
+
+// [FORK] channels.models 里的这个名字是不是「本产品上架时写的别名」。
+// 与 applyAbilityChannelModel 的写规则对称：它只在 upstreamModel != modelName 时写键。
+func aliasKeyOf(channel *Channel, modelName string) bool {
+	raw := strings.TrimSpace(channel.GetModelMapping())
+	if raw == "" || raw == "{}" || raw == "null" {
+		return false
+	}
+	mapping := map[string]string{}
+	if err := common.UnmarshalJsonStr(raw, &mapping); err != nil {
+		return false
+	}
+	target, ok := mapping[modelName]
+	return ok && strings.TrimSpace(target) != "" && target != modelName
 }
