@@ -532,6 +532,11 @@ func BatchInsertChannels(channels []Channel) error {
 				tx.Rollback()
 				return err
 			}
+			// [FORK] 新渠道的同名上游模型不自动成为供给来源
+			if err := SuppressListedModelsOnInsert(tx, &channel_); err != nil {
+				tx.Rollback()
+				return err
+			}
 		}
 	}
 	if err := tx.Commit().Error; err != nil {
@@ -616,6 +621,12 @@ func (channel *Channel) Insert() error {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
+	// [FORK] 与已有平台模型同名的新渠道不自动成为供给来源
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressListedModelsOnInsert(tx, channel)
+	}); err != nil {
+		return err
+	}
 	err = channel.AddAbilities(nil)
 	return err
 }
@@ -668,6 +679,13 @@ func (channel *Channel) Update() error {
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
 	DB.Model(channel).First(channel, "id = ?", channel.Id)
+	// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单；写前必须整行读回，
+	// 否则会用客户端 payload 里缺省的 other_info 覆盖掉既有键。
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressListedModelsOnUpdate(tx, channel, stored.GetModels())
+	}); err != nil {
+		return err
+	}
 	return channel.UpdateAbilities(nil)
 }
 

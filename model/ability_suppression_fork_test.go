@@ -175,3 +175,59 @@ func TestDeleteModelMetadataSuppressesNativeAndKeepsOtherInfo(t *testing.T) {
 	assert.Equal(t, "quota", info["status_reason"], "other_info keys survive the suppression write")
 	assert.EqualValues(t, 123, info["status_time"])
 }
+
+// [FORK] 新建渠道：与已有平台模型同名的上游模型自动进停供清单，渠道的 models 不变。
+// 供应关系只应由上架页显式绑定建立，新渠道不因同名而自动加入。
+func TestChannelInsertSuppressesListedModels(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&Model{}, &Option{}))
+	require.NoError(t, (&Model{ModelName: "shared-name", Status: 1}).Insert())
+	require.NoError(t, (&Model{ModelName: "pre-", NameRule: NameRulePrefix, Status: 1}).Insert())
+
+	channel := &Channel{Name: "auto-suppress-insert", Key: "k", Models: "shared-name,pre-fix,unlisted", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, channel.Insert())
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "shared-name,pre-fix,unlisted", stored.Models, "models unchanged")
+	suppressed := suppressedSetOf(stored)
+	assert.Contains(t, suppressed, "shared-name")
+	assert.Contains(t, suppressed, "pre-fix", "a prefix rule covers the model too")
+	assert.NotContains(t, suppressed, "unlisted")
+}
+
+// [FORK] 编辑渠道：只有本次新增的名字进停供；已有行（含手工解除过的）不被重新停供。
+func TestChannelUpdateSuppressesOnlyNewlyAddedListedModels(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&Model{}, &Option{}))
+	require.NoError(t, (&Model{ModelName: "newly-listed", Status: 1}).Insert())
+
+	channel := &Channel{Name: "auto-suppress-update", Key: "k", Models: "kept", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	updated, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	updated.Models = "kept,newly-listed"
+	require.NoError(t, updated.Update())
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Contains(t, suppressedSetOf(stored), "newly-listed")
+	assert.NotContains(t, suppressedSetOf(stored), "kept")
+
+	// 绑定过的名字再保存渠道（models 未变）不能被重新停供
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, stored, "kept")
+	}))
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return RestoreModelTx(tx, stored, "kept")
+	}))
+	again, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	again.Models = "kept,newly-listed"
+	require.NoError(t, again.Update())
+	stored, err = GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.NotContains(t, suppressedSetOf(stored), "kept", "an unchanged name is not re-suppressed")
+}

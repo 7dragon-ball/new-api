@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 
 	"gorm.io/gorm"
@@ -106,4 +107,68 @@ func suppressedSetOf(channel *Channel) map[string]struct{} {
 // 拆出 " b"），不在这里归一就会「写了停供但选路照旧供货」。
 func isModelSuppressed(channel *Channel, modelName string) bool {
 	return readSuppressedMap(channel.GetOtherInfo())[strings.TrimSpace(modelName)]
+}
+
+// [FORK] 渠道新增的模型名里，凡是命中已有平台模型元数据（含前缀 / 后缀 / 包含规则）
+// 的，一律写进停供清单。
+//
+// 供应关系只应由上架页显式绑定建立：同名在库里是常态（本地 327 组），新渠道若只因
+// 「碰巧同名」就自动成为已有平台模型的供给来源，运营看到的供应表会平白多出这个渠道，
+// 而它从未被选中过。只处理**本次新增**的名字——已有名字可能正是显式绑定写进去的，
+// 再次保存渠道不能把它们重新停掉。
+func suppressListedModelsTx(tx *gorm.DB, channel *Channel, addedModelNames []string) error {
+	names := make(map[string]struct{}, len(addedModelNames))
+	for _, name := range addedModelNames {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			names[trimmed] = struct{}{}
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	// 单测的 SQLite 只迁移 Channel / Ability 等少数表；生产库一定有 models。缺表时按
+	// 「没有平台模型」处理，不能让渠道写入因此失败。
+	if !tx.Migrator().HasTable(&Model{}) {
+		return nil
+	}
+	var records []Model
+	if err := tx.Select("model_name", "name_rule").Find(&records).Error; err != nil {
+		return err
+	}
+	ordered := make([]string, 0, len(names))
+	for name := range names {
+		ordered = append(ordered, name)
+	}
+	sort.Strings(ordered)
+	for _, name := range ordered {
+		for i := range records {
+			if records[i].MatchesName(name) {
+				if err := SuppressModelTx(tx, channel, name); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// [FORK] 新建渠道 / 批量新建时算「本次新增」就是全部模型。
+func SuppressListedModelsOnInsert(tx *gorm.DB, channel *Channel) error {
+	return suppressListedModelsTx(tx, channel, channel.GetModels())
+}
+
+// [FORK] 编辑渠道时只处理相对旧清单新增的名字。
+func SuppressListedModelsOnUpdate(tx *gorm.DB, channel *Channel, previousModels []string) error {
+	existing := make(map[string]struct{}, len(previousModels))
+	for _, name := range previousModels {
+		existing[strings.TrimSpace(name)] = struct{}{}
+	}
+	added := make([]string, 0, len(previousModels))
+	for _, name := range channel.GetModels() {
+		if _, ok := existing[strings.TrimSpace(name)]; !ok {
+			added = append(added, name)
+		}
+	}
+	return suppressListedModelsTx(tx, channel, added)
 }
