@@ -578,3 +578,54 @@ func TestTestChannelRedactsSavedChannelKey(t *testing.T) {
 	assert.Contains(t, message, "[REDACTED]")
 	assert.NotContains(t, message, savedKey, "只有 ChannelOperate 权限的管理员不该拿到明文 Key")
 }
+
+// [FORK] 上游可能用 HTTP 200 + status_code 报错（MiniMax 2069），渠道测试不能当成功。
+func TestDetectErrorFromTestResponseBodyRecognizesVendorStatusCodes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "minimax base_resp",
+			body: `{"base_resp":{"status_code":2069,"status_msg":"The model \"MiniMax-M2.7\" is no longer available"},"choices":[]}`,
+			want: "status_code 2069",
+		},
+		{
+			name: "top level status_code",
+			body: `{"status_code":2069,"status_msg":"model offline"}`,
+			want: "status_code 2069",
+		},
+		{
+			name: "string status_code",
+			body: `{"status_code":"2069","message":"model offline"}`,
+			want: "status_code 2069",
+		},
+		{
+			name: "minimax success",
+			body: `{"base_resp":{"status_code":0,"status_msg":"success"},"choices":[]}`,
+			want: "",
+		},
+		{
+			name: "http 200 wrapper is success",
+			body: `{"status_code":200,"message":"ok","choices":[]}`,
+			want: "",
+		},
+		{
+			name: "openai error still wins",
+			body: `{"error":{"message":"invalid api key"}}`,
+			want: "invalid api key",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := detectErrorFromTestResponseBody([]byte(tc.body))
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+}

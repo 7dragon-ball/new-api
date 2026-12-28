@@ -685,25 +685,55 @@ func detectErrorMessageFromJSONBytes(jsonBytes []byte) string {
 		return ""
 	}
 	errVal := ojson.GetBytes(jsonBytes, "error")
-	if !errVal.Exists() || errVal.Type == ojson.Null {
-		return ""
+	if errVal.Exists() && errVal.Type != ojson.Null {
+		message := ojson.GetBytes(jsonBytes, "error.message").String()
+		if message == "" {
+			message = ojson.GetBytes(jsonBytes, "error.error.message").String()
+		}
+		if message == "" && errVal.Type == ojson.String {
+			message = errVal.String()
+		}
+		if message == "" {
+			message = errVal.Raw
+		}
+		message = strings.TrimSpace(message)
+		if message == "" {
+			return "upstream returned error payload"
+		}
+		return message
 	}
 
-	message := ojson.GetBytes(jsonBytes, "error.message").String()
-	if message == "" {
-		message = ojson.GetBytes(jsonBytes, "error.error.message").String()
+	// [FORK] 有些上游用 HTTP 200 + status_code/base_resp.status_code 报错（MiniMax 的
+	// 2069 就是这种）。只认 error 字段会把这类失败当成功，渠道测试显示绿色但实际调用失败。
+	for _, shape := range []struct {
+		codePath string
+		msgPaths []string
+	}{
+		{"status_code", []string{"status_msg", "message", "msg"}},
+		{"base_resp.status_code", []string{"base_resp.status_msg", "base_resp.message"}},
+	} {
+		codeVal := ojson.GetBytes(jsonBytes, shape.codePath)
+		if !codeVal.Exists() || codeVal.Type == ojson.Null {
+			continue
+		}
+		code := codeVal.Int()
+		if code == 0 {
+			if raw := strings.TrimSpace(codeVal.String()); raw != "" {
+				code, _ = strconv.ParseInt(raw, 10, 64)
+			}
+		}
+		// 0 是成功；200 是部分网关的成功包装，不当错误。
+		if code == 0 || code == 200 {
+			continue
+		}
+		for _, msgPath := range shape.msgPaths {
+			if msg := strings.TrimSpace(ojson.GetBytes(jsonBytes, msgPath).String()); msg != "" {
+				return fmt.Sprintf("status_code %d: %s", code, msg)
+			}
+		}
+		return fmt.Sprintf("status_code %d", code)
 	}
-	if message == "" && errVal.Type == ojson.String {
-		message = errVal.String()
-	}
-	if message == "" {
-		message = errVal.Raw
-	}
-	message = strings.TrimSpace(message)
-	if message == "" {
-		return "upstream returned error payload"
-	}
-	return message
+	return ""
 }
 
 func buildTestRequest(model string, endpointType string, channel *model.Channel, isStream bool) dto.Request {
