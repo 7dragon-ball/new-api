@@ -215,6 +215,42 @@ func TestAddChannelPersistsBaseURLWithoutSurroundingWhitespace(t *testing.T) {
 	assert.Equal(t, "https://api.example.com/v1", *stored.BaseURL)
 }
 
+// [FORK] 局部更新可以不带 type，版本前缀必须按存量类型校验，否则只改 base_url 能绕过。
+func TestUpdateChannelPartialBaseURLValidatesStoredType(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	storedBase := "https://api.openai.com/v1"
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "partial-base-url", Key: "sk-partial", BaseURL: &storedBase, Models: "gpt-4o", Group: "default"}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	rejected := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"base_url":"https://api.openai.com"}`, channel.Id))
+	assert.Contains(t, rejected.Body.String(), "Base URL must end with")
+	var afterReject model.Channel
+	require.NoError(t, model.DB.First(&afterReject, channel.Id).Error)
+	assert.Equal(t, storedBase, *afterReject.BaseURL)
+
+	accepted := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"base_url":"https://api.openai.com/v1/"}`, channel.Id))
+	assert.Contains(t, accepted.Body.String(), `"success":true`)
+	var afterAccept model.Channel
+	require.NoError(t, model.DB.First(&afterAccept, channel.Id).Error)
+	assert.Equal(t, constant.ChannelTypeOpenAI, afterAccept.Type)
+	assert.Equal(t, "https://api.openai.com/v1", *afterAccept.BaseURL)
+}
+
+// [FORK] 只改 type 时，存量地址也要按新类型的版本前缀校验。
+func TestUpdateChannelTypeChangeValidatesStoredBaseURL(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	storedBase := "https://api.openai.com/v1"
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "type-switch-base-url", Key: "sk-switch", BaseURL: &storedBase, Models: "gpt-4o", Group: "default"}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	rejected := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"type":%d}`, channel.Id, constant.ChannelTypeZhipu_v4))
+	assert.Contains(t, rejected.Body.String(), "Base URL must end with")
+	var stored model.Channel
+	require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, constant.ChannelTypeOpenAI, stored.Type)
+	assert.Equal(t, storedBase, *stored.BaseURL)
+}
+
 func TestAddChannelRollbackDoesNotReturnIDs(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
 	// Force a real database error in the second chunk, after the first 50 rows

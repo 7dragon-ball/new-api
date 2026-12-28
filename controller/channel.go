@@ -775,6 +775,23 @@ func validateVersionedBaseURL(channel *model.Channel) error {
 	return common.NewMessage("Base URL must end with {{prefix}} (current: {{base_url}})", map[string]any{"prefix": prefix, "base_url": base})
 }
 
+// [FORK] 局部更新可以省略 type / base_url，只按提交值校验会漏掉版本前缀：
+// 只改地址时类型取自存量行，只改类型时地址取自存量行；两者都没提交就不涉及新地址。
+func validateEffectiveVersionedBaseURL(submitted *model.Channel, stored *model.Channel) error {
+	typeChanged := submitted.Type != 0 && submitted.Type != stored.Type
+	if submitted.BaseURL == nil && !typeChanged {
+		return nil
+	}
+	effectiveType, effectiveBaseURL := submitted.Type, submitted.BaseURL
+	if effectiveType == 0 {
+		effectiveType = stored.Type
+	}
+	if effectiveBaseURL == nil {
+		effectiveBaseURL = stored.BaseURL
+	}
+	return validateVersionedBaseURL(&model.Channel{Type: effectiveType, BaseURL: effectiveBaseURL})
+}
+
 func RefreshCodexChannelCredential(c *gin.Context) {
 	channelId, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -1421,6 +1438,12 @@ func UpdateChannel(c *gin.Context) {
 		keptPluginKey = originChannel.GetSetting().TaskPluginKey
 	}
 	if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, keptKey, originChannel.Key); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// [FORK] 局部更新省略字段时，用存量值补出这次保存后真正生效的类型与地址再校验一次；
+	// 放在凭据检查之后，凭据问题优先报给调用方。
+	if err := validateEffectiveVersionedBaseURL(&channel.Channel, originChannel); err != nil {
 		common.ApiError(c, err)
 		return
 	}
