@@ -236,19 +236,31 @@ func TestUpdateChannelPartialBaseURLValidatesStoredType(t *testing.T) {
 	assert.Equal(t, "https://api.openai.com/v1", *afterAccept.BaseURL)
 }
 
-// [FORK] 只改 type 时，存量地址也要按新类型的版本前缀校验。
-func TestUpdateChannelTypeChangeValidatesStoredBaseURL(t *testing.T) {
+// [FORK] 只改 type 时，存量地址也要按「生效后的类型」校验：兼容的版本根放行，
+// 缺版本段的遗留地址拒绝。
+func TestUpdateChannelTypeChangeValidatesEffectiveBaseURL(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
-	storedBase := "https://api.openai.com/v1"
-	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "type-switch-base-url", Key: "sk-switch", BaseURL: &storedBase, Models: "gpt-4o", Group: "default"}
-	require.NoError(t, model.DB.Create(channel).Error)
 
-	rejected := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"type":%d}`, channel.Id, constant.ChannelTypeZhipu_v4))
+	compatibleBase := "https://api.openai.com/v1"
+	compatible := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "type-switch-compatible", Key: "sk-switch", BaseURL: &compatibleBase, Models: "gpt-4o", Group: "default"}
+	require.NoError(t, model.DB.Create(compatible).Error)
+	accepted := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"type":%d}`, compatible.Id, constant.ChannelTypeDeepSeek))
+	assert.Contains(t, accepted.Body.String(), `"success":true`)
+	var acceptedStored model.Channel
+	require.NoError(t, model.DB.First(&acceptedStored, compatible.Id).Error)
+	assert.Equal(t, constant.ChannelTypeDeepSeek, acceptedStored.Type)
+	assert.Equal(t, compatibleBase, *acceptedStored.BaseURL)
+
+	// 直写库模拟迁移漏掉的 host-only 遗留值。
+	legacyBase := "https://legacy.example"
+	legacy := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "type-switch-legacy", Key: "sk-legacy", BaseURL: &legacyBase, Models: "gpt-4o", Group: "default"}
+	require.NoError(t, model.DB.Create(legacy).Error)
+	rejected := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"type":%d}`, legacy.Id, constant.ChannelTypeDeepSeek))
 	assert.Contains(t, rejected.Body.String(), "Base URL must end with")
-	var stored model.Channel
-	require.NoError(t, model.DB.First(&stored, channel.Id).Error)
-	assert.Equal(t, constant.ChannelTypeOpenAI, stored.Type)
-	assert.Equal(t, storedBase, *stored.BaseURL)
+	var rejectedStored model.Channel
+	require.NoError(t, model.DB.First(&rejectedStored, legacy.Id).Error)
+	assert.Equal(t, constant.ChannelTypeOpenAI, rejectedStored.Type)
+	assert.Equal(t, legacyBase, *rejectedStored.BaseURL)
 }
 
 func TestAddChannelRollbackDoesNotReturnIDs(t *testing.T) {

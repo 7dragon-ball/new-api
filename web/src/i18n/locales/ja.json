@@ -898,7 +898,7 @@
     "Base URL *": "ベース URL *",
     "Base URL is required for this channel type": "このチャネルタイプには Base URL が必要です",
     "Base URL is required when an advanced route uses an upstream path": "高度なルートで上流パスを使う場合は Base URL が必要です",
-    "Base URL must end with {{prefix}} (current: {{base_url}})": "ベース URL は {{prefix}} で終わる必要があります（現在: {{base_url}}）",
+    "Base URL must end with a version segment (for example {{prefix}}, current: {{base_url}})": "ベース URL はバージョンセグメントで終わる必要があります（例: {{prefix}}、現在: {{base_url}}）",
     "Base URL of your Uptime Kuma instance": "Uptime KumaインスタンスのベースURL",
     "Basic Authentication": "基本認証",
     "Basic Configuration": "基本設定",

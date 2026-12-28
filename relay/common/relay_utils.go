@@ -35,18 +35,21 @@ func GetFullRequestURL(baseURL string, requestURL string, channelType int) strin
 	return fullRequestURL
 }
 
-// [FORK] RootBaseURL strips the API version prefix that versioned channel types keep
+// [FORK] RootBaseURL strips the API version segment that versioned channel types keep
 // in base_url (for example https://api.openai.com/v1 -> https://api.openai.com).
 //
 // Task plugins build their own versioned paths (/v1/videos, /v1/video_generation)
 // on top of the channel base, so they must receive the host root rather than the
 // versioned base the relay adaptors use.
 func RootBaseURL(baseURL string, channelType int) string {
-	prefix, ok := constant.ChannelBaseURLVersion(channelType)
-	if !ok {
+	if _, ok := constant.ChannelBaseURLVersion(channelType); !ok {
 		return baseURL
 	}
-	return strings.TrimSuffix(baseURL, prefix)
+	trimmed := strings.TrimRight(baseURL, "/")
+	if suffix, ok := constant.ChannelBaseURLVersionSuffix(trimmed); ok {
+		return strings.TrimSuffix(trimmed, suffix)
+	}
+	return trimmed
 }
 
 func SanitizeURLForLog(rawURL string) string {

@@ -163,6 +163,7 @@ func TestOpenRouterModelsURLFollowsVersionedBaseURLContract(t *testing.T) {
 		{"legacy api base", "https://openrouter.ai/api", "https://openrouter.ai/api/v1/models"},
 		{"legacy host only", "https://openrouter.ai", "https://openrouter.ai/api/v1/models"},
 		{"proxy keeps its own version root", "https://proxy.example.com/openrouter/v1", "https://proxy.example.com/openrouter/v1/models"},
+		{"proxy with a custom version root", "https://proxy.example.com/openrouter/v2", "https://proxy.example.com/openrouter/v2/models"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -215,4 +216,40 @@ func TestFetchUpstreamRatiosOpenRouterRequestsModelsUnderVersionRoot(t *testing.
 	assert.Equal(t, "/api/v1/models", requestedPath)
 	assert.Equal(t, "Bearer sk-or-test", requestedAuth)
 	assert.Contains(t, response.Data.Prices, "openrouter/model")
+}
+
+// TestFetchUpstreamRatiosVersionedBaseURLUsesHostRootForPricingEndpoint guards
+// the regression where /api/pricing was appended to a versioned base_url,
+// requesting /v1/api/pricing (or /api/v1/api/pricing) and getting a 404.
+func TestFetchUpstreamRatiosVersionedBaseURLUsesHostRootForPricingEndpoint(t *testing.T) {
+	var requestedPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"data":{"model_ratio":{"sync-versioned":1}}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	var response struct {
+		Success bool
+		Data    struct {
+			Prices map[string]struct {
+				Upstreams map[string]map[string]any `json:"upstreams"`
+			}
+			TestResults []dto.TestResult `json:"test_results"`
+		}
+	}
+	body := map[string]any{"timeout": 5, "upstreams": []map[string]any{{
+		"name":     "Versioned",
+		"base_url": server.URL + "/api/v1",
+		"endpoint": "/api/pricing",
+	}}}
+	recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
+	// Close waits for the handler goroutine before the fields below are read.
+	server.Close()
+	require.True(t, response.Success, recorder.Body.String())
+	require.Len(t, response.Data.TestResults, 1)
+	require.Equal(t, "success", response.Data.TestResults[0].Status, response.Data.TestResults[0].Error)
+	assert.Equal(t, "/api/pricing", requestedPath)
+	assert.Contains(t, response.Data.Prices, "sync-versioned")
 }

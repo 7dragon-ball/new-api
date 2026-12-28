@@ -754,9 +754,11 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	return nil
 }
 
-// [FORK] 版本化渠道的 base_url 必须带对应版本前缀；缺了会在请求时静默少一段路径。
-// 这里只拒绝，不自动补：用户填什么就是什么。Cloudflare AI Gateway（type=1）和
-// 特殊套餐键（如 glm-coding-plan）不是「域名+版本」形态，按各自规则放行。
+// [FORK] 版本化渠道的 base_url 必须带版本段；缺了会在请求时静默少一段路径。
+// 只要求「末尾是版本段」而不限定具体前缀：自有兼容代理可以用它自己的版本根
+// （OpenRouter 常见 /v1，智谱兼容代理可能是 /v4），与 openRouterModelsURL 的兼容
+// 口径一致。这里只拒绝，不自动补。Cloudflare AI Gateway（type=1）和特殊套餐键
+// （如 glm-coding-plan）不是「域名+版本」形态，按各自规则放行。
 func validateVersionedBaseURL(channel *model.Channel) error {
 	prefix, versioned := constant.ChannelBaseURLVersion(channel.Type)
 	if !versioned || channel.BaseURL == nil {
@@ -769,10 +771,10 @@ func validateVersionedBaseURL(channel *model.Channel) error {
 	if channel.Type == constant.ChannelTypeOpenAI && strings.HasPrefix(base, "https://gateway.ai.cloudflare.com/") {
 		return nil
 	}
-	if strings.HasSuffix(base, prefix) {
+	if _, ok := constant.ChannelBaseURLVersionSuffix(base); ok {
 		return nil
 	}
-	return common.NewMessage("Base URL must end with {{prefix}} (current: {{base_url}})", map[string]any{"prefix": prefix, "base_url": base})
+	return common.NewMessage("Base URL must end with a version segment (for example {{prefix}}, current: {{base_url}})", map[string]any{"prefix": prefix, "base_url": base})
 }
 
 // [FORK] 局部更新可以省略 type / base_url，只按提交值校验会漏掉版本前缀：

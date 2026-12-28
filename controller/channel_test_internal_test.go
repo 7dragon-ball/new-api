@@ -68,9 +68,12 @@ func TestValidateChannelRequiresVersionPrefixForVersionedTypes(t *testing.T) {
 	}{
 		{"openai missing /v1", constant.ChannelTypeOpenAI, "https://api.openai.com", "/v1"},
 		{"openai with /v1", constant.ChannelTypeOpenAI, "https://api.openai.com/v1", ""},
+		{"openai proxy keeps its own version", constant.ChannelTypeOpenAI, "https://proxy.example.com/v1beta", ""},
 		{"openai cloudflare gateway", constant.ChannelTypeOpenAI, "https://gateway.ai.cloudflare.com/v1/acct/gw/openai", ""},
+		{"openrouter proxy /v1", constant.ChannelTypeOpenRouter, "https://proxy.example.com/openrouter/v1", ""},
 		{"zhipu special plan key", constant.ChannelTypeZhipu_v4, "glm-coding-plan", ""},
 		{"zhipu with native prefix", constant.ChannelTypeZhipu_v4, "https://open.bigmodel.cn/api/paas/v4", ""},
+		{"zhipu proxy /v4", constant.ChannelTypeZhipu_v4, "https://proxy.example.com/v4", ""},
 		{"deepseek missing /v1", constant.ChannelTypeDeepSeek, "https://api.deepseek.com", "/v1"},
 		{"empty base uses default", constant.ChannelTypeOpenAI, "", ""},
 	}
@@ -95,7 +98,7 @@ func TestValidateChannelVersionPrefixErrorUsesWebConsoleMessage(t *testing.T) {
 	require.Error(t, err)
 	var message *common.Message
 	require.ErrorAs(t, err, &message)
-	assert.Equal(t, "Base URL must end with {{prefix}} (current: {{base_url}})", message.Key)
+	assert.Equal(t, "Base URL must end with a version segment (for example {{prefix}}, current: {{base_url}})", message.Key)
 	assert.Equal(t, "/v1", message.Params["prefix"])
 	assert.Equal(t, base, message.Params["base_url"])
 }

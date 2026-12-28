@@ -1485,11 +1485,14 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   `relaycommon.RootBaseURL` 回退。
 - 任务插件（Sora、海螺、xAI 视频）自己拼 `/v1`，所有插件入口统一注入域名根，避免 `/v1/v1`。
 - 拉模型清单、OpenAI 账单、渠道测试按同一口径取根/端点；上游倍率同步的 OpenRouter
-  模型清单取 `{base}/models`，并兼容存量 `host` / `host/api` 值，不再多拼一段 `/v1`。
+  模型清单取 `{base}/models`，并兼容存量 `host` / `host/api` 值；`/api/pricing`、
+  `/api/ratio_config` 这类主机根端点先去掉 base_url 的版本段再拼，避免 `/v1/api/pricing`。
 - 管理端表单按两组写清契约：上面 13 个版本化类型要填到版本号，其余类型（含 vLLM、
   SGLang、Xinference 等 OpenAI 兼容别名）仍只填域名。
-- 保存渠道时裁尾斜杠，并校验版本化类型的 `base_url` 必须以该类型版本前缀结尾；
-  缺前缀直接拒绝（不自动补）；局部更新省略 type 时按存量类型校验、省略 base_url 时按
+- 保存渠道时裁尾斜杠，并校验版本化类型的 `base_url` 必须以版本段结尾；只要求「末尾是
+  版本段」（`/v1`、`/v2beta`、`/api/v1`、`/api/paas/v4` 等都算），不限定该类型的固定前缀，
+  这样自有兼容代理可以保留自己的版本根（OpenRouter 常是 `/v1`、智谱可能是 `/v4`）。
+  缺版本段直接拒绝（不自动补）；局部更新省略 type 时按存量类型校验、省略 base_url 时按
   存量地址校验，避免只改一处绕过。错误走 `common.NewMessage` 的英文 key + 参数，由前端按
   当前语言翻译；Cloudflare type=1 与特殊套餐键例外。历史值由部署仓迁移
   `token-master/migrations/gateway/*_channel_base_url_version_prefix.sql` 补版本前缀并清理。
@@ -1511,9 +1514,10 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
 （含 Cloudflare 两种类型、DeepSeek 五路、智谱三路、Moonshot/MiniMax 的 Claude 分支）；
 迁移结构由部署仓 `migrations/gateway/channel-base-url-version-migration.test.mjs` 断言。
 `controller/ratio_sync_test.go` 断言 OpenRouter 默认 base_url 只补 `/models`（含旧值与
-代理版本根的兼容），并用 httptest 跑通 `FetchUpstreamRatios` 的实际请求路径与鉴权头；
-`controller/channel_test_internal_test.go` 断言保存校验的报错是 `common.Message` key，
-并锁住「13 个内置默认地址各自以版本前缀结尾」这条不变量。
+自定义代理版本根的兼容）、主机根端点不叠版本段，并用 httptest 跑通 `FetchUpstreamRatios`
+的实际请求路径与鉴权头；`controller/channel_test_internal_test.go` 断言保存校验的报错是
+`common.Message` key、代理版本根能保存，并锁住「13 个内置默认地址各自以版本段结尾」；
+`controller/channel_create_test.go` 覆盖局部更新与换 type 时按生效值校验。
 
 ## 数据库
 
@@ -1736,7 +1740,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 413 处、138 个文件（含本分支新增，见「十二」～「二十四」；口径见文末 `grep`）：
+**Go**：当前共 416 处、138 个文件（含本分支新增，见「十二」～「二十四」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|
@@ -1793,8 +1797,10 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 | `controller/setup.go` | 3 |
 | `controller/user_management_fork.go` | 3 |
 | `controller/channel_test_internal_test.go` | 3 |
-| `common/init.go`、`constant/channel.go`、`controller/auth_flow_test.go`、`controller/channel_ability_fork_test.go`、`controller/channel_create_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup_fork_test.go`、`controller/token.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`relay/common/relay_utils.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
-| `common/random_password_fork.go`、`common/rate-limit.go`、`common/user_session_test.go`、`controller/channel-billing.go`、`controller/channel_test_fork.go`、`controller/channel_upstream_update.go`、`controller/channel_upstream_update_test.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/ratio_sync.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`middleware/phone-update-rate-limit_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/channel/claude/adaptor.go`、`relay/channel/cohere/adaptor.go`、`relay/channel/deepseek/adaptor.go`、`relay/channel/jina/adaptor.go`、`relay/channel/minimax/adaptor_test.go`、`relay/channel/minimax/relay-minimax.go`、`relay/channel/mistral/adaptor.go`、`relay/channel/moonshot/adaptor.go`、`relay/channel/moonshot/adaptor_test.go`、`relay/channel/openai/adaptor.go`、`relay/channel/siliconflow/adaptor.go`、`relay/channel/task/jsplugin/credential.go`、`relay/channel/xai/adaptor.go`、`relay/channel/zhipu_4v/adaptor.go`、`relay/channel_base_url_fork_test.go`、`relay/chat_completions_via_responses_test.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/provider_plugin_relay_test.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
+| `constant/channel.go` | 3 |
+| `controller/ratio_sync.go` | 3 |
+| `common/init.go`、`controller/auth_flow_test.go`、`controller/channel_ability_fork_test.go`、`controller/channel_create_test.go`、`controller/channel_priority_fork.go`、`controller/channel_priority_fork_test.go`、`controller/model_tag_fork_test.go`、`controller/passkey.go`、`controller/pricing.go`、`controller/relay.go`、`controller/setup_fork_test.go`、`controller/token.go`、`middleware/auth.go`、`middleware/utils.go`、`model/channel_priority_fork_test.go`、`model/department_fork_test.go`、`model/user_session_device_fork.go`、`relay/common/relay_utils.go`、`service/channel.go`、`service/channel_affinity_hash_fork.go`、`service/channel_affinity_hash_fork_test.go`、`service/channel_key_fingerprint_fork.go` | 各 2 |
+| `common/random_password_fork.go`、`common/rate-limit.go`、`common/user_session_test.go`、`controller/channel-billing.go`、`controller/channel_test_fork.go`、`controller/channel_upstream_update.go`、`controller/channel_upstream_update_test.go`、`controller/department_usage_fork.go`、`controller/model.go`、`controller/model_list_test.go`、`controller/model_tag_fork.go`、`controller/redemption.go`、`controller/redemption_code_fork_test.go`、`controller/security_enrollment_test.go`、`controller/user_batch_password_reset_fork.go`、`i18n/keys.go`、`middleware/phone-update-rate-limit_fork.go`、`migrations/embed.go`、`model/audit_log.go`、`model/goose_fork.go`、`model/main.go`、`model/model_listing_cache_fork.go`、`model/model_tag_fork.go`、`model/redemption_test.go`、`model/system_sync_task.go`、`model/user_batch_password_fork.go`、`model/user_department_fork_test.go`、`model/user_phone_fork.go`、`model/user_quota_adjustment.go`、`model/user_session.go`、`relay/channel/claude/adaptor.go`、`relay/channel/cohere/adaptor.go`、`relay/channel/deepseek/adaptor.go`、`relay/channel/jina/adaptor.go`、`relay/channel/minimax/adaptor_test.go`、`relay/channel/minimax/relay-minimax.go`、`relay/channel/mistral/adaptor.go`、`relay/channel/moonshot/adaptor.go`、`relay/channel/moonshot/adaptor_test.go`、`relay/channel/openai/adaptor.go`、`relay/channel/siliconflow/adaptor.go`、`relay/channel/task/jsplugin/credential.go`、`relay/channel/xai/adaptor.go`、`relay/channel/zhipu_4v/adaptor.go`、`relay/channel_base_url_fork_test.go`、`relay/chat_completions_via_responses_test.go`、`relay/helper/price.go`、`relay/responses_websocket.go`、`router/provider_plugin_relay_test.go`、`router/relay_router_test.go`、`service/access_token_scope.go`、`service/auth_token.go`、`service/auth_token_test.go`、`service/channel_disable_fork_test.go`、`service/error.go`、`service/log_info_generate.go`、`service/security_verification_batch_password_fork.go`、`service/task_billing.go`、`service/user_notify.go`、`service/violation_fee.go`、`setting/operation_setting/channel_affinity_setting.go` | 各 1 |
 
 ```bash
 grep -rn "\[FORK\]" --include="*.go" .
