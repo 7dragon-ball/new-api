@@ -143,3 +143,35 @@ func TestInitChannelCacheSkipsSuppressedModel(t *testing.T) {
 	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ? AND model = ?", suppressed.Id, "ddd").Count(&count).Error)
 	assert.EqualValues(t, 1, count)
 }
+
+// [FORK] 删平台模型：原生同名渠道写停供且保留 status_reason；UpdatedChannels 必须 > 0
+// （否则 model_meta.go 的 after-commit 刷新不执行，停供要等 60 秒定时同步）。
+func TestDeleteModelMetadataSuppressesNativeAndKeepsOtherInfo(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	// useScheduledChannelDatabase 只迁移 Channel / Ability / SystemTask 三张表，
+	// 而 Model.Insert 与 DeleteModelMetadata 会碰 options（metadata_sync_lock 锚点）
+	// 与 vendors（validateModelVendor）。缺表会直接报 "no such table"，不是逻辑失败。
+	require.NoError(t, DB.AutoMigrate(&Model{}, &Option{}, &Vendor{}))
+	record := Model{ModelName: "shared-name", NameRule: NameRuleExact, Status: 1}
+	require.NoError(t, record.Insert())
+	channel := &Channel{
+		Name: "meta-native", Key: "k", Models: "shared-name", Group: "default",
+		Status:    common.ChannelStatusEnabled,
+		OtherInfo: `{"status_reason":"quota","status_time":123}`,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	result, err := DeleteModelMetadata([]int{record.Id}, true, false)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.DeletedCount)
+	assert.EqualValues(t, 1, result.UpdatedChannels, "the native branch must count as an updated channel")
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "shared-name", stored.Models, "the upstream model stays")
+	assert.Contains(t, suppressedSetOf(stored), "shared-name")
+	info := stored.GetOtherInfo()
+	assert.Equal(t, "quota", info["status_reason"], "other_info keys survive the suppression write")
+	assert.EqualValues(t, 123, info["status_time"])
+}
