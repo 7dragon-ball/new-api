@@ -615,20 +615,19 @@ func (channel *Channel) GetStatusCodeMapping() string {
 }
 
 func (channel *Channel) Insert() error {
-	var err error
-	err = DB.Create(channel).Error
+	// [FORK] 停供写入与 Create 放在同一事务里：Create 已提交、停供事务失败会留下一条
+	// 「已建好但接口报错」的渠道，调用方（渠道复制）重试就多一条同名副本。
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(channel).Error; err != nil {
+			return err
+		}
+		return SuppressListedModelsOnInsert(tx, channel)
+	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	// [FORK] 与已有平台模型同名的新渠道不自动成为供给来源
-	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return SuppressListedModelsOnInsert(tx, channel)
-	}); err != nil {
-		return err
-	}
-	err = channel.AddAbilities(nil)
-	return err
+	return channel.AddAbilities(nil)
 }
 
 // Update writes an edited channel, all but its key: a key changes only through
@@ -679,9 +678,15 @@ func (channel *Channel) Update() error {
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
 	DB.Model(channel).First(channel, "id = ?", channel.Id)
-	// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单；写前必须整行读回，
-	// 否则会用客户端 payload 里缺省的 other_info 覆盖掉既有键。
+	// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单。改写 other_info 必须在
+	// 持有渠道行锁的事务里做（见 ability_suppression_fork.go）：这里加锁重读一次，用库里的
+	// other_info 作基底，否则会与 UpdateChannelOtherInfo 的写交错时丢掉它刚写的键。
 	if err := DB.Transaction(func(tx *gorm.DB) error {
+		var locked Channel
+		if err := lockForUpdate(tx).Select("id", "other_info").First(&locked, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		channel.OtherInfo = locked.OtherInfo
 		return SuppressListedModelsOnUpdate(tx, channel, stored.GetModels())
 	}); err != nil {
 		return err

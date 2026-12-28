@@ -40,6 +40,11 @@ func writeSuppressedTx(tx *gorm.DB, channel *Channel, modelName string, suppress
 		return nil
 	}
 	info := channel.GetOtherInfo()
+	// 整列是 JSON 字面量 null 时 GetOtherInfo() 返回 nil map 且不报错，赋值会 panic。
+	// 该列可被直连 / 脚本直接写成 "null"，一律按空对象处理。
+	if info == nil {
+		info = make(map[string]any)
+	}
 	suppressed := readSuppressedMap(info)
 	changed := false
 	if suppress {
@@ -100,13 +105,16 @@ func suppressedSetOf(channel *Channel) map[string]struct{} {
 	return out
 }
 
-// [FORK] 单个判定，供选路缓存与写入口复用。
+// [FORK] 单个判定，供选路缓存与 DB 选路复用。集合由调用方按渠道预先解析一次
+// （suppressedSetOf）：解析 other_info 是整列 JSON 反序列化，放进模型循环就是
+// 「每个模型解析一遍渠道状态」。
 //
 // 两侧口径必须一致：写入一律存 strings.TrimSpace 后的名字，读侧也 trim 一次再比。
 // channels.models 是逗号串，GetModels() 只 trim 两端、不 trim 每个元素（" a, b" 会
 // 拆出 " b"），不在这里归一就会「写了停供但选路照旧供货」。
-func isModelSuppressed(channel *Channel, modelName string) bool {
-	return readSuppressedMap(channel.GetOtherInfo())[strings.TrimSpace(modelName)]
+func isModelSuppressed(suppressed map[string]struct{}, modelName string) bool {
+	_, ok := suppressed[strings.TrimSpace(modelName)]
+	return ok
 }
 
 // [FORK] 渠道新增的模型名里，凡是命中已有平台模型元数据（含前缀 / 后缀 / 包含规则）

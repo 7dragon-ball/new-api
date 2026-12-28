@@ -77,8 +77,8 @@ func TestSuppressionTrimsModelNames(t *testing.T) {
 	// 写进去的是 trim 过的名字
 	assert.Contains(t, suppressedSetOf(stored), "ddd")
 	// 读侧无论传原始带空格的还是 trim 过的都命中
-	assert.True(t, isModelSuppressed(stored, "ddd"))
-	assert.True(t, isModelSuppressed(stored, " ddd "))
+	assert.True(t, isModelSuppressed(suppressedSetOf(stored), "ddd"))
+	assert.True(t, isModelSuppressed(suppressedSetOf(stored), " ddd "))
 }
 
 // 写入必须保留 other_info 里别的键（status_reason / status_time / balance_detail）。
@@ -133,7 +133,12 @@ func TestInitChannelCacheSkipsSuppressedModel(t *testing.T) {
 		return SuppressModelTx(tx, suppressed, "ddd")
 	}))
 
+	previousMemoryCache := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = true
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled = previousMemoryCache
+		InitChannelCache()
+	})
 	InitChannelCache()
 
 	assert.False(t, IsChannelEnabledForGroupModel("default", "ddd", suppressed.Id))
@@ -142,6 +147,26 @@ func TestInitChannelCacheSkipsSuppressedModel(t *testing.T) {
 	var count int64
 	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ? AND model = ?", suppressed.Id, "ddd").Count(&count).Error)
 	assert.EqualValues(t, 1, count)
+}
+
+// [FORK] 内存缓存关闭时选路走 GetChannel（DB 路径），停供必须同样生效 —— 否则同一个
+// 开关（MEMORY_CACHE_ENABLED）会让停供静默失效。
+func TestGetChannelSkipsSuppressedModel(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	suppressed := &Channel{Name: "db-suppressed", Key: "k1", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled}
+	other := &Channel{Name: "db-other", Key: "k2", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(suppressed).Error)
+	require.NoError(t, DB.Create(other).Error)
+	require.NoError(t, suppressed.AddAbilities(nil))
+	require.NoError(t, other.AddAbilities(nil))
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, suppressed, "ddd")
+	}))
+
+	picked, err := GetChannel("default", "ddd", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, picked)
+	assert.Equal(t, other.Id, picked.Id, "only the channel that still supplies the model is eligible")
 }
 
 // [FORK] 删平台模型：原生同名渠道写停供且保留 status_reason；UpdatedChannels 必须 > 0
@@ -230,4 +255,33 @@ func TestChannelUpdateSuppressesOnlyNewlyAddedListedModels(t *testing.T) {
 	stored, err = GetChannelById(channel.Id, false)
 	require.NoError(t, err)
 	assert.NotContains(t, suppressedSetOf(stored), "kept", "an unchanged name is not re-suppressed")
+}
+
+// [FORK] other_info 是合法 JSON 字面量 null 时，GetOtherInfo() 返回 nil map（不报错），
+// 直接赋值会 panic。写入必须把 nil 换成空 map —— 这是必然踩到的形态：该列可被
+// 直连 / 脚本直接写成 "null"。
+func TestSuppressOnJSONNullOtherInfo(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{Name: "suppress-null", Key: "k", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled, OtherInfo: `null`}
+	require.NoError(t, DB.Create(channel).Error)
+	require.Nil(t, channel.GetOtherInfo(), "fixture must reproduce the nil-map shape")
+
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "ddd")
+	}))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Contains(t, suppressedSetOf(stored), "ddd")
+}
+
+// 同一形态下的清除也不能 panic（nil map 上 delete 本身安全，但整条路径要一起验）。
+func TestRestoreOnJSONNullOtherInfo(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{Name: "suppress-null-restore", Key: "k", Models: "ddd", Group: "default", Status: common.ChannelStatusEnabled, OtherInfo: `null`}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return RestoreModelTx(tx, channel, "ddd")
+	}))
 }
