@@ -73,7 +73,7 @@ func TestTestChannelByCredentialsSuccess(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	body := `{"type":1,"base_url":"` + upstream.URL + `","key":"sk-first\nsk-second","model":"gpt-4o-mini"}`
+	body := `{"type":1,"base_url":"` + upstream.URL + `/v1","key":"sk-first\nsk-second","model":"gpt-4o-mini"}`
 	recorder, parsed := callTestByCredentials(t, body)
 	// Close 会等在途 handler 退出，之后读 handler 记下的值才没有竞态。
 	upstream.Close()
@@ -307,7 +307,7 @@ func TestTestChannelByCredentialsForwardsEndpointAndStream(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 
-			body := `{"type":1,"base_url":"` + upstream.URL + `","key":"sk-a","model":"m"` + tc.extra + `}`
+			body := `{"type":1,"base_url":"` + upstream.URL + `/v1","key":"sk-a","model":"m"` + tc.extra + `}`
 			recorder, parsed := callTestByCredentials(t, body)
 			upstream.Close()
 

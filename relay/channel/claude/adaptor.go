@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -74,7 +75,12 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
-	requestURL := fmt.Sprintf("%s/v1/messages", info.ChannelBaseUrl)
+	// [FORK] Anthropic 的 base_url 已含 /v1，这里只补 /messages。
+	messagesPath := "/v1/messages"
+	if _, versionedBase := constant.ChannelBaseURLVersion(info.ChannelType); versionedBase {
+		messagesPath = "/messages"
+	}
+	requestURL := fmt.Sprintf("%s%s", info.ChannelBaseUrl, messagesPath)
 	if !shouldAppendClaudeBetaQuery(info) {
 		return requestURL, nil
 	}

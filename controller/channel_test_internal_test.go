@@ -42,10 +42,20 @@ func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	require.True(t, response.Success)
 	assert.Equal(t, "https://deepseek.server.example", response.Data[constant.ChannelTypeDeepSeek])
-	assert.Equal(t, "https://api.openai.com", response.Data[constant.ChannelTypeOpenAI])
+	assert.Equal(t, "https://api.openai.com/v1", response.Data[constant.ChannelTypeOpenAI])
 	assert.NotContains(t, response.Data, constant.ChannelTypeAzure)
 	assert.NotContains(t, response.Data, constant.ChannelTypeNewAPI)
 	assert.NotContains(t, response.Data, constant.ChannelTypeTaskPlugin)
+}
+
+// [FORK] base_url 语义改为含版本段后，保存时同时裁尾斜杠。
+func TestValidateChannelTrimsBaseURLTrailingSlash(t *testing.T) {
+	baseURL := "https://api.openai.com/v1///  "
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Key: "sk-test", BaseURL: &baseURL}
+
+	require.NoError(t, validateChannel(channel, true))
+	require.NotNil(t, channel.BaseURL)
+	assert.Equal(t, "https://api.openai.com/v1", *channel.BaseURL)
 }
 
 func TestValidateChannelProxy(t *testing.T) {

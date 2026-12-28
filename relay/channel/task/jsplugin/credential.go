@@ -164,7 +164,8 @@ func (a *TaskAdaptor) signTaskRequest(ctx context.Context, channelType int, base
 
 // SignUpstreamRequest signs the submit request.
 func (a *TaskAdaptor) SignUpstreamRequest(c *gin.Context, info *relaycommon.RelayInfo, method string, target *url.URL, header http.Header) error {
-	return a.signTaskRequest(c.Request.Context(), info.ChannelType, info.ChannelBaseUrl, info.ApiKey, a.credential, method, target, header, a.bodySHA256)
+	// [FORK] 签名看到的 base 与其它插件入口一致，用域名根。
+	return a.signTaskRequest(c.Request.Context(), info.ChannelType, relaycommon.RootBaseURL(info.ChannelBaseUrl, info.ChannelType), info.ApiKey, a.credential, method, target, header, a.bodySHA256)
 }
 
 func bodySHA256(body []byte) string {

@@ -3,7 +3,8 @@
 本仓库是 [New API](https://github.com/QuantumNous/new-api)（AI API 网关）的 fork，在上面做了多组
 后端定制：支持多个超级管理员（root）、在 `users` 表记录真实的最近调用时刻、把部门归属从业务库
 搬到 `new_api` 库、把手机号也搬进 `new_api.users`、日志记录上游密钥指纹、批量重置用户密码、
-按供应关系设优先级、创建 Token 时回带 id 与明文 key。各组细节见下方「定制清单」。
+按供应关系设优先级、创建 Token 时回带 id 与明文 key、渠道 base_url 带版本前缀。
+各组细节见下方「定制清单」。
 
 **定制直接写在源码里，以 `// [FORK]` 标记。** 没有补丁目录，也没有 `git am` 重放步骤。
 本文件是唯一的定制登记册：哪几处与上游不同、为什么不同、merge 上游时怎么保住它们。
@@ -1464,6 +1465,46 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
 - 端到端：用本仓库 `Dockerfile` 构建的镜像启动后，`/api/status` 的 `version` 返回 `20261207-49091fa`（该次构建时的 HEAD），证明 `-ldflags -X` 写入生效。
 - `.dockerignore`：scratch 构建实测，仅 `.git/HEAD`、`refs`、`packed-refs` 进入上下文。
 
+### 二十四、渠道 base_url 带版本前缀
+
+**上游行为**：`channels.base_url` 只填域名，relay 各 adaptor 固定拼 `/v1`、`/api/paas/v4`
+等版本段；管理端控制台还专门警告 base_url 不要以 `/v1` 结尾。第三方代理的版本根不一定是
+`/v1`（智谱 v4 是 `/api/paas/v4`、OpenRouter 是 `/api/v1`、火山是 `/api/v3`），运营无法
+把真实地址填进去。
+
+**需求**：base_url 由运营填到版本号为止，网关只补端点名（`/chat/completions`、`/models`、
+`/messages` 等）。用户填什么版本就用什么版本，不再由网关猜。
+
+**做法**：
+
+- `constant.VersionedBaseURLPrefixes` 是唯一判定表，覆盖 13 个类型：OpenAI、Anthropic、
+  OpenRouter、Moonshot、智谱 v4、零一万物、Cohere、MiniMax、Jina、SiliconFlow、Mistral、
+  DeepSeek、xAI；对应的 `ChannelBaseURLs` 默认值同步带版本段。
+- 各 adaptor 只拼端点名；需要主机根的端点（DeepSeek 的 `/anthropic`、`/beta`、`/responses`，
+  智谱的 `/api/anthropic`、`/api/v1`，Moonshot/MiniMax 的 `/anthropic`）用
+  `relaycommon.RootBaseURL` 回退。
+- 任务插件（Sora、海螺、xAI 视频）自己拼 `/v1`，所有插件入口统一注入域名根，避免 `/v1/v1`。
+- 拉模型清单、OpenAI 账单、渠道测试按同一口径取根/端点。
+- 保存渠道时裁尾斜杠（`validateChannel`），历史值由部署仓迁移
+  `token-master/migrations/gateway/*_channel_base_url_version_prefix.sql` 补版本前缀并清理。
+- 特殊协议——Ali、火山、Gemini、百度、腾讯、讯飞、Cloudflare 类型 39——版本段不在请求路径
+  开头，保持上游行为；唯一例外是 type=1 的 Cloudflare AI Gateway 地址，迁移时跳过补前缀，
+  因为 openai adaptor 会裁掉带版本类型请求路径里的 `/v1`，而 CF 地址本身已含 `/v1`，
+  再补一段就是 `/v1/v1`。
+
+**风险**：**高**。13 类渠道的全部出网请求都经过这条路径；漏改一个 adaptor 是 404，
+迁移失败则是存量渠道少一段版本。部署必须停流量 → 换新网关 → 跑迁移 → 抽查
+`channels.base_url` → 恢复流量；旧网关配新表单会拼成 `/v1/v1`，web 必须后上。
+
+**merge 上游时**：冲突集中在 `constant/channel.go` 的默认地址表、各 adaptor 的
+`GetRequestURL`、`controller/channel_upstream_update.go` 的拉模型分支，以及
+`controller/channel.go` 的保存归一化。保留 `VersionedBaseURLPrefixes` 与
+`RootBaseURL` 两个符号，按「端点名 vs 主机根」逐处核对，不要退回固定拼版本。
+
+**测试**：`relay/channel_base_url_fork_test.go` 用一张表覆盖 13 类的新旧 URL 等价
+（含 Cloudflare 两种类型、DeepSeek 五路、智谱三路、Moonshot/MiniMax 的 Claude 分支）；
+迁移结构由部署仓 `migrations/gateway/channel-base-url-version-migration.test.mjs` 断言。
+
 ## 数据库
 
 本 fork **只跑 PostgreSQL**，自动化测试用 SQLite 内存库，MySQL 不在运行范围内。
@@ -1521,6 +1562,9 @@ PG 之外的库保留兜底。测试库不受影响：各测试自己 AutoMigrat
 `common/user_session_test.go`、`service/auth_token_test.go`（标 `[FORK]`）；已计入本统计。
 CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步，并按 `AGENTS.md` 的
 后端测试组织约束不再新增 `_fork_test.go`，改为扩展上游测试文件。）
+（「二十四」增量改 `constant/channel.go`、13 个 adaptor、`controller/channel_upstream_update.go` /
+`channel-billing.go` / `channel.go`、`relay/common/relay_utils.go`、任务插件 adaptor 与
+`web/` 渠道表单，并新增 `relay/channel_base_url_fork_test.go`；已计入本统计。）
 
 > 统计口径：`git diff --name-status 6ef123cd5..HEAD -- . ':(exclude)fork' ':(exclude).github'`。
 > 行数口径：后端 `git diff --numstat 6ef123cd5..HEAD -- '*.go' '*.sql'`，前端 `git diff --numstat 6ef123cd5..HEAD -- 'web/'`。
@@ -1549,6 +1593,11 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `router/channel_router_test.go` | 同上两条路由的权限断言 | 低 |
 | `controller/channel-test.go` | `testChannel()` 预览态 / 已保存态都不做定价校验、照实记账但 `quota` 恒为 0、错误日志脱敏，`TestChannel` 回前端前脱敏（4 处 `[FORK]`） | 中，逐模型测试热路径 |
 | `controller/channel.go` | `FetchModels` 的取 key 逻辑改为调 `credentialKeyFor`（1 处 `[FORK]`） | 低，单行 |
+| `constant/channel.go` | 13 个默认地址带版本段；新增 `VersionedBaseURLPrefixes` / `ChannelBaseURLVersion`（见「二十四」） | **高**，所有出网 URL 的判定表 |
+| `relay/common/relay_utils.go` | 新增 `RootBaseURL`；Cloudflare 特例只留 Azure（见「二十四」） | 中，任务插件与 URL 归一化共用 |
+| `relay/channel/{openai,claude,deepseek,moonshot,zhipu_4v,cohere,jina,siliconflow,mistral,xai}/adaptor.go`、`relay/channel/minimax/relay-minimax.go` | 只补端点名，主机根端点回退；13 类口径见「二十四」 | **高**，逐请求热路径 |
+| `controller/channel_upstream_update.go`、`controller/channel-billing.go` | 拉模型清单只补 `/models`；账单先回退版本再拼 `/v1/dashboard` | 中 |
+| `relay/channel/task/jsplugin/adaptor.go`、`credential.go` | 任务插件入口统一注入域名根 | 中，Sora/海螺/xAI 视频 |
 | `service/channel.go` | `ShouldDisableChannel` 的 `channel:*` 分支改为只放行秘钥两类，配置类错误直接判否、不再落到状态码 / 关键词判据（2 处 `[FORK]`，见「十三」） | 中，自动停用的唯一判据 |
 | `controller/channel_test_internal_test.go` | 补 `testChannel()` 预览态 / 已保存态用例（记账口径、`billing_exempt`、日志脱敏） | 低 |
 | `service/access_token_scope.go` | proof scope → PAT scope 表新增 `admin.user.password.batch_reset` → `user:write` | 低 |
@@ -1677,7 +1726,7 @@ git 会报 `add/add` 冲突——这是唯一需要留意的情形。
 // [FORK] <一句话说明为什么这块和上游不同>
 ```
 
-**Go**：当前共 380 处、112 个文件（含本分支新增，见「十二」～「二十三」；口径见文末 `grep`）：
+**Go**：当前共 405 处、136 个文件（含本分支新增，见「十二」～「二十四」；口径见文末 `grep`）：
 
 | 文件 | 处数 |
 |---|---|

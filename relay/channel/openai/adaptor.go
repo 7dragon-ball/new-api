@@ -180,12 +180,24 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		url = strings.Replace(url, "{model}", info.UpstreamModelName, -1)
 		return url, nil
 	default:
+		// [FORK] 带版本段的 base_url 只补端点名；上游在这里固定拼 /v1。
+		// Versioned base_url types carry the API version themselves
+		// (https://api.openai.com/v1), so only the endpoint path is appended.
+		// Other types keep the legacy host-only base and the /v1 path.
+		_, versionedBase := constant.ChannelBaseURLVersion(info.ChannelType)
 		if (info.RelayFormat == types.RelayFormatClaude || info.RelayFormat == types.RelayFormatGemini) &&
 			info.RelayMode != relayconstant.RelayModeResponses &&
 			info.RelayMode != relayconstant.RelayModeResponsesCompact {
+			if versionedBase {
+				return fmt.Sprintf("%s/chat/completions", info.ChannelBaseUrl), nil
+			}
 			return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
 		}
-		return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, info.RequestURLPath, info.ChannelType), nil
+		requestPath := info.RequestURLPath
+		if versionedBase {
+			requestPath = strings.TrimPrefix(requestPath, "/v1")
+		}
+		return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, requestPath, info.ChannelType), nil
 	}
 }
 
