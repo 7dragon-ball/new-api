@@ -106,6 +106,16 @@ func suppressedSetOf(channel *Channel) map[string]struct{} {
 	return out
 }
 
+// [FORK] 按渠道 id 读一次停供集合，供「手里没有渠道行」的判定使用（缓存关闭时
+// 那条 abilities 查询）。读库失败按「无停供」处理，与 suppressedSetOf 同一容错口径。
+func suppressedSetByChannelId(channelId int) map[string]struct{} {
+	var otherInfo string
+	if err := DB.Model(&Channel{}).Where("id = ?", channelId).Pluck("other_info", &otherInfo).Error; err != nil {
+		return nil
+	}
+	return suppressedSetOf(&Channel{OtherInfo: otherInfo})
+}
+
 // [FORK] 单个判定，供选路缓存与 DB 选路复用。集合由调用方按渠道预先解析一次
 // （suppressedSetOf）：解析 other_info 是整列 JSON 反序列化，放进模型循环就是
 // 「每个模型解析一遍渠道状态」。
@@ -167,9 +177,9 @@ func SuppressListedModelsOnInsert(tx *gorm.DB, channel *Channel) error {
 	return suppressListedModelsTx(tx, channel, channel.GetModels())
 }
 
-// [FORK] 直接写 channels.models、不走 Channel.Update() 的写路径（按 tag 批量改模型清单、
-// 上游模型同步 / 手动应用）用这个入口。调用方必须在同一事务里、写完 models 之后调用：
-// 这里加锁重读渠道行，用库里的 other_info 作基底，否则会覆盖并发写入的其它键。
+// [FORK] 直接写 channels.models、不走 Channel.Update() 的写路径（按 tag 批量改模型清单）
+// 用这个入口。调用方必须在同一事务里、写完 models 之后调用：这里加锁重读渠道行，用库里的
+// other_info 作基底，否则会覆盖并发写入的其它键。
 func SuppressAddedListedModelsTx(tx *gorm.DB, channelId int, previousModels []string) error {
 	var locked Channel
 	err := lockForUpdate(tx).Select("id", "models", "other_info").First(&locked, "id = ?", channelId).Error
@@ -180,6 +190,29 @@ func SuppressAddedListedModelsTx(tx *gorm.DB, channelId int, previousModels []st
 		return err
 	}
 	return SuppressListedModelsOnUpdate(tx, &locked, previousModels)
+}
+
+// [FORK] 按 id 写 channels 的一部分列（上游模型同步 / 手动应用）用这个入口：行锁、写列、
+// 按旧 models 落停供都在这里完成，调用方不自己持锁。差集必须用锁内读到的旧 models：先读
+// 后写的窗口一旦被并发绑定插入，绑定进来的同名模型会被当成「本次新增」写进停供清单，接口
+// 回 200 而选路不再派单。
+//
+// models 列仍是整体覆盖：调用方给的清单会盖掉读取之后才落库的并发绑定（与改动前一致），
+// 只是那次绑定不会再被误停供。
+func UpdateChannelColumnsTx(tx *gorm.DB, channelId int, columns map[string]any) error {
+	var locked Channel
+	if err := lockForUpdate(tx).Select("id", "models", "other_info").First(&locked, "id = ?", channelId).Error; err != nil {
+		return err
+	}
+	if err := tx.Model(&Channel{}).Where("id = ?", channelId).Updates(columns).Error; err != nil {
+		return err
+	}
+	// 写完之后再读一次：更新会跳过零值 / 缺省的列，只有库里的行才是这次写入生效的状态。
+	var written Channel
+	if err := tx.Select("id", "models", "other_info").First(&written, "id = ?", channelId).Error; err != nil {
+		return err
+	}
+	return SuppressListedModelsOnUpdate(tx, &written, locked.GetModels())
 }
 
 // [FORK] 编辑渠道时只处理相对旧清单新增的名字。

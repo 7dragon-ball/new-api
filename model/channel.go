@@ -634,14 +634,12 @@ func (channel *Channel) Insert() error {
 // UpdateChannelLocked, so an edit never writes back a key a refresh replaced
 // after the edit read it.
 func (channel *Channel) Update() error {
-	// [FORK] 重建 abilities 要区分「沿袭渠道级 priority 的行」与「单条覆盖的行」，判断依据
-	// 是编辑前的 channels.priority，而下面会先把新值写进同一列，所以先读一次旧行。
+	// [FORK] 这一次读只用到 key（多 key 渠道的 MultiKeySize 归一），并顺带给出「渠道不存在」。
+	// 旧 models / 旧 priority / other_info 不能取这个快照，必须是下面事务里行锁内的值。
 	stored, err := GetChannelById(channel.Id, true)
 	if err != nil {
 		return err
 	}
-	previousPriority := stored.GetPriority()
-	channel.PreviousPriority = &previousPriority
 	// If this is a multi-key channel, recalculate MultiKeySize based on the stored key list to avoid inconsistency after editing keys
 	if channel.ChannelInfo.IsMultiKey {
 		keyStr := stored.Key
@@ -674,21 +672,25 @@ func (channel *Channel) Update() error {
 	}
 	// [FORK] 渠道行写入与停供写入同事务：停供事务失败时渠道已经带着新 models 对外供货，
 	// 接口却报错，运营重试只会让「已经在供货」的状态更难察觉。
-	//
-	// other_info 只由本 fork 的停供写路径与 UpdateChannelOtherInfo 维护。请求体里的这份是
-	// 客户端保存前的快照（整包回传的详情对象、外部脚本回写），写下去会抹掉期间写入的停供
-	// 清单，而停供没有 CAS 自愈路径。下面只把它当作写库基底，绝不写这一列。
 	err = DB.Transaction(func(tx *gorm.DB) error {
+		// [FORK] 旧 models / 旧 priority / other_info 必须在行锁内读：停供差集用旧 models，
+		// 事务外的快照会把并发绑定进来的同名模型误判成「本次新增」写进停供清单，接口回 200
+		// 而选路不再派单。锁内读也让下面这次 Updates 变成真正的读改写。
+		var locked Channel
+		if err := lockForUpdate(tx).Select("id", "models", "priority", "other_info").First(&locked, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		previousPriority := locked.GetPriority()
+		channel.PreviousPriority = &previousPriority
+		channel.OtherInfo = locked.OtherInfo
 		if err := tx.Model(channel).Omit("key", "other_info").Updates(channel).Error; err != nil {
 			return err
 		}
-		// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单。改写 other_info 必须在
-		// 持有渠道行锁的事务里做（见 ability_suppression_fork.go）：这里加锁重读一次，用库里的
-		// other_info 作基底，否则会与 UpdateChannelOtherInfo 的写交错时丢掉它刚写的键。
-		if err := lockForUpdate(tx).First(channel, "id = ?", channel.Id).Error; err != nil {
-			return err
-		}
-		return SuppressListedModelsOnUpdate(tx, channel, stored.GetModels())
+		// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单。other_info 只由本 fork
+		// 的停供写路径与 UpdateChannelOtherInfo 维护，请求体里的是保存前的快照（整包回传的
+		// 详情对象、外部脚本回写），写下去会抹掉期间写入的停供清单，而停供没有 CAS 自愈路径。
+		// 所以上面的 Updates 略过这一列，基底用锁内读到的值。
+		return SuppressListedModelsOnUpdate(tx, channel, locked.GetModels())
 	})
 	if err != nil {
 		return err
@@ -1085,32 +1087,36 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 
 	// [FORK] 重建 abilities 要区分「沿袭渠道级 priority 的行」与「单条覆盖的行」，判断依据
 	// 是编辑前的 channels.priority。按 tag 的批量更新会一次改掉多条渠道、各自的旧值不同，
-	// 所以先按 id 把旧值读出来。改 models 时还要在同一轮读取里拿到旧清单——这条路径不走
-	// Channel.Update()，新增的同名上游模型必须自己补写停供。
+	// 所以要在下面的事务里按 id 把旧值读出来；改 models 时还要在同一轮读取里拿到旧清单——
+	// 这条路径不走 Channel.Update()，新增的同名上游模型必须自己补写停供。
+	// 旧值必须在行锁内读：事务外的快照会把并发绑定进来的同名模型误判成「本次新增」。
 	var previousPriorities map[int]int64
 	var previousModels map[int][]string
 	modelsChanged := models != nil && *models != ""
-	if priority != nil || modelsChanged {
-		existing, err := GetChannelsByTag(tag, false, false)
-		if err != nil {
-			return err
-		}
-		if priority != nil {
-			previousPriorities = make(map[int]int64, len(existing))
-		}
-		if modelsChanged {
-			previousModels = make(map[int][]string, len(existing))
-		}
-		for _, channel := range existing {
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if priority != nil || modelsChanged {
+			var existing []Channel
+			// 按 id 排序取锁：两条同时进行的按 tag 批量编辑以同一顺序取行，不会互相死锁
+			// （PostgreSQL 在排序后加锁；MySQL 的取锁顺序由扫描的索引决定，同一 tag 下也是 id 序）。
+			if err := lockForUpdate(tx).Select("id", "models", "priority").
+				Where("tag = ?", tag).Order("id").Find(&existing).Error; err != nil {
+				return err
+			}
 			if priority != nil {
-				previousPriorities[channel.Id] = channel.GetPriority()
+				previousPriorities = make(map[int]int64, len(existing))
 			}
 			if modelsChanged {
-				previousModels[channel.Id] = channel.GetModels()
+				previousModels = make(map[int][]string, len(existing))
+			}
+			for _, channel := range existing {
+				if priority != nil {
+					previousPriorities[channel.Id] = channel.GetPriority()
+				}
+				if modelsChanged {
+					previousModels[channel.Id] = channel.GetModels()
+				}
 			}
 		}
-	}
-	err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error; err != nil {
 			return err
 		}

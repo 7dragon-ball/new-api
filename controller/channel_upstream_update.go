@@ -596,17 +596,10 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 	}
 	updates["models"] = channel.Models
 	// [FORK] 同步 / 手动应用新增的上游模型同样不能自动成为已有平台模型的供给来源。
-	// 旧清单只能从库里读（channels.models 是逗号串，调用方手里已经没有它），
-	// 且停供必须与 models 同事务，否则接口回 200 而选路已经在多派单。
+	// 旧清单、行锁与停供都在 model 侧，写 models 与停供必须同事务，否则接口回 200 而选路
+	// 已经在多派单。
 	return model.DB.Transaction(func(tx *gorm.DB) error {
-		var stored model.Channel
-		if err := tx.Select("id", "models").First(&stored, "id = ?", channel.Id).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error; err != nil {
-			return err
-		}
-		return model.SuppressAddedListedModelsTx(tx, channel.Id, stored.GetModels())
+		return model.UpdateChannelColumnsTx(tx, channel.Id, updates)
 	})
 }
 

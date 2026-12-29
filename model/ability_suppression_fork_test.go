@@ -1,7 +1,9 @@
 package model
 
 import (
+	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -143,6 +145,11 @@ func TestInitChannelCacheSkipsSuppressedModel(t *testing.T) {
 	InitChannelCache()
 
 	assert.False(t, IsChannelEnabledForGroupModel("default", "ddd", suppressed.Id))
+	assert.True(t, IsChannelEnabledForGroupModel("default", "ddd", other.Id))
+	// [FORK] 缓存关闭时这条判定同样要过滤停供：会话亲和与 WebSocket 锁定渠道的校验
+	// 都走它，漏过滤等于停供可被绕过（abilities 行仍在，所以只看 abilities 会返回 true）。
+	common.MemoryCacheEnabled = false
+	assert.False(t, IsChannelEnabledForGroupModel("default", "ddd", suppressed.Id), "DB mode must filter the suppression too")
 	assert.True(t, IsChannelEnabledForGroupModel("default", "ddd", other.Id))
 	// abilities 行仍在：停供不是删除关系
 	var count int64
@@ -343,6 +350,48 @@ func TestRestoreOnJSONNullOtherInfo(t *testing.T) {
 	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
 		return RestoreModelTx(tx, channel, "ddd")
 	}))
+}
+
+// [FORK] 回归：并发绑定不能被误判成「本次新增」而静默停供。保存渠道与上架页绑定
+// 可能同时发生：旧 models 若在事务外读，绑定刚写进去的模型会被当成本次新增写进停供
+// 清单（接口回 200、选路不再派单）。这里用查询回调把「并发绑定」精确插在那次读取之后。
+func TestChannelUpdateKeepsConcurrentlyBoundModel(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&Model{}))
+	require.NoError(t, DB.Create(&Model{ModelName: "bound-during-save", Status: 1}).Error)
+
+	channel := &Channel{Name: "concurrent-bind", Key: "k", Models: "kept", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	payload, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	payload.Models = "kept,bound-during-save"
+
+	bound := false
+	require.NoError(t, DB.Callback().Query().After("gorm:query").Register("fork:bind_concurrently", func(tx *gorm.DB) {
+		// 只插在「事务外读渠道行」之后：事务内的读取由 tx 持有，写不进去；
+		// 回调只跑一次，避免绑定自己的查询再次触发。
+		if bound || !strings.HasSuffix(tx.Statement.Table, "channels") {
+			return
+		}
+		if _, inTx := tx.Statement.ConnPool.(*sql.Tx); inTx {
+			return
+		}
+		bound = true
+		if _, err := AddAbility("bound-during-save", channel.Id, "default", "", 1); err != nil {
+			_ = tx.AddError(err)
+		}
+	}))
+	t.Cleanup(func() { DB.Callback().Query().Remove("fork:bind_concurrently") })
+
+	require.NoError(t, payload.Update())
+	require.True(t, bound, "the fixture must have injected the concurrent binding")
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "kept,bound-during-save", stored.Models)
+	assert.NotContains(t, suppressedSetOf(stored), "bound-during-save", "a model bound while the edit was in flight stays supplied")
 }
 
 // [FORK] 回归：一次携带旧 other_info 的渠道保存不得抹掉已写入的停供清单。
