@@ -672,28 +672,28 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	// [FORK] other_info 只由本 fork 的停供写路径与 UpdateChannelOtherInfo 维护。请求体里的
-	// 这份是客户端保存前的快照（整包回传的详情对象、外部脚本回写），写下去会抹掉期间
-	// 写入的停供清单，而停供没有 CAS 自愈路径。下面只把它当作写库基底，绝不写这一列。
-	err = DB.Model(channel).Omit("key", "other_info").Updates(channel).Error
+	// [FORK] 渠道行写入与停供写入同事务：停供事务失败时渠道已经带着新 models 对外供货，
+	// 接口却报错，运营重试只会让「已经在供货」的状态更难察觉。
+	//
+	// other_info 只由本 fork 的停供写路径与 UpdateChannelOtherInfo 维护。请求体里的这份是
+	// 客户端保存前的快照（整包回传的详情对象、外部脚本回写），写下去会抹掉期间写入的停供
+	// 清单，而停供没有 CAS 自愈路径。下面只把它当作写库基底，绝不写这一列。
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(channel).Omit("key", "other_info").Updates(channel).Error; err != nil {
+			return err
+		}
+		// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单。改写 other_info 必须在
+		// 持有渠道行锁的事务里做（见 ability_suppression_fork.go）：这里加锁重读一次，用库里的
+		// other_info 作基底，否则会与 UpdateChannelOtherInfo 的写交错时丢掉它刚写的键。
+		if err := lockForUpdate(tx).First(channel, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		return SuppressListedModelsOnUpdate(tx, channel, stored.GetModels())
+	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	DB.Model(channel).First(channel, "id = ?", channel.Id)
-	// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单。改写 other_info 必须在
-	// 持有渠道行锁的事务里做（见 ability_suppression_fork.go）：这里加锁重读一次，用库里的
-	// other_info 作基底，否则会与 UpdateChannelOtherInfo 的写交错时丢掉它刚写的键。
-	if err := DB.Transaction(func(tx *gorm.DB) error {
-		var locked Channel
-		if err := lockForUpdate(tx).Select("id", "other_info").First(&locked, "id = ?", channel.Id).Error; err != nil {
-			return err
-		}
-		channel.OtherInfo = locked.OtherInfo
-		return SuppressListedModelsOnUpdate(tx, channel, stored.GetModels())
-	}); err != nil {
-		return err
-	}
 	return channel.UpdateAbilities(nil)
 }
 

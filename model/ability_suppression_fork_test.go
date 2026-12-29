@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -281,6 +282,38 @@ func TestEditChannelByTagSuppressesNewlyAddedListedModels(t *testing.T) {
 		assert.Contains(t, suppressedSetOf(channel), "batch-listed", channel.Name)
 		assert.NotContains(t, suppressedSetOf(channel), "kept", "an unchanged name is not re-suppressed")
 	}
+}
+
+// [FORK] 回归：渠道行写入与停供写入同事务。停供写入失败时渠道的新 models 不能已经落库，
+// 否则接口报错而渠道已经在供一个从未绑定过的同名上游模型。失败用 GORM 回调注入：
+// 命中只写 other_info 的 UPDATE（停供写路径），不碰渠道行本身。
+func TestChannelUpdateRollsBackRowWhenSuppressionWriteFails(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&Model{}))
+	require.NoError(t, DB.Create(&Model{ModelName: "listed-on-update", Status: 1}).Error)
+
+	channel := &Channel{Name: "update-atomic", Key: "k", Models: "kept", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("fork:fail_suppression_write", func(tx *gorm.DB) {
+		if columns, ok := tx.Statement.Dest.(map[string]any); ok {
+			if _, writesOtherInfo := columns["other_info"]; writesOtherInfo {
+				_ = tx.AddError(errors.New("injected suppression write failure"))
+			}
+		}
+	}))
+	t.Cleanup(func() { DB.Callback().Update().Remove("fork:fail_suppression_write") })
+
+	edited, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	edited.Models = "kept,listed-on-update"
+	require.Error(t, edited.Update())
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "kept", stored.Models, "the channel row rolls back with the failed suppression write")
+	assert.NotContains(t, suppressedSetOf(stored), "listed-on-update")
 }
 
 // [FORK] other_info 是合法 JSON 字面量 null 时，GetOtherInfo() 返回 nil map（不报错），

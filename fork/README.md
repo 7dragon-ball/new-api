@@ -1566,8 +1566,10 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   快照，上游同步在事务内读库），所以助手只收 `channelId` + 旧清单，不在里面猜新旧关系。
 - **写 `other_info` 必须在持有渠道行锁的事务里**：现成的 `UpdateChannelOtherInfo` 内部用全局 DB
   重新读该行，与三个写入口已 `lockForUpdate` 住的同一行会自锁。锁已串行化并发写入，所以直接写
-  列、不做 CAS；`Channel.Update()` 不是天然的锁持有者，所以它另外在事务里加锁重读一次
-  `other_info` 作基底，否则会与 `UpdateChannelOtherInfo` 的写交错时丢掉后者刚写的键。
+  列、不做 CAS；`Channel.Update()` 不是天然的锁持有者，所以它把渠道行写入（`Updates(channel)`）
+  与加锁重读 `other_info`、写停供清单放进同一个事务：任一步失败整体回滚，否则停供写失败会留下
+  「新 `models` 已经对外供货、接口却返回错误」的半更新。`Updates(channel)` 仍只把 `other_info`
+  当基底、不随渠道行写入这一列。
 - **选路过滤三处**：缓存路径 `InitChannelCache`（候选表构建，`other_info` 按渠道解析一次，不进
   模型循环）与 `channel_plugin_credential.go` 的「渠道被重新启用时恢复候选」（停供项不能因为重新
   启用回到候选表）；DB 路径 `filterAbilitiesByConstraints`——`MEMORY_CACHE_ENABLED=false` 时选路
@@ -1603,6 +1605,9 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   与 `TestApplyUpstreamModelUpdatesSuppressesNewlyAddedListedModels`；去掉 `EditChannelByTag` 事务里的
   `SuppressAddedListedModelsTx`、或把 `updateChannelUpstreamModelSettings` 的停供写入去掉，两条各自变红
   （都实际跑过、跑完复原）。
+- `Channel.Update()` 的原子性由 `TestChannelUpdateRollsBackRowWhenSuppressionWriteFails` 锁住：用 GORM
+  回调给停供那一条 `UPDATE ... other_info` 注入错误，断言 `channels.models` 回滚成旧值；回到
+  「先写渠道行、再开停供事务」的旧写法时该用例变红（实跑过、跑完复原）。
 - 补建 abilities 行的 priority 规则由 `TestAddAbilityRebuildsMissingAbilityRow` 覆盖（渠道 priority 非 0
   + abilities 行缺失 + 请求另一值）：去掉 `rebuilt` 条件时回显变成 `channels.priority`，用例变红。
 - **未跑**：MySQL / PostgreSQL。`TestModelDeletionDatabaseMatrix` 的 mysql / postgres 子用例需要
