@@ -24,7 +24,8 @@ func TestAddAbilityWritesChannelModelsAndAbilities(t *testing.T) {
 	require.NoError(t, DB.Create(channel).Error)
 	require.NoError(t, channel.AddAbilities(nil))
 
-	require.NoError(t, AddAbility("new-model", channel.Id, "", "", 5))
+	_, err := AddAbility("new-model", channel.Id, "", "", 5)
+	require.NoError(t, err)
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -60,7 +61,10 @@ func TestAddAbilityIsIdempotentWhenRelationExists(t *testing.T) {
 	}))
 
 	// 调用方传界面 1（库值 999），但库里已是 3 —— 必须保留 3
-	require.NoError(t, AddAbility("dup-model", channel.Id, "default", "", 999))
+	binding, err := AddAbility("dup-model", channel.Id, "default", "", 999)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), binding.Priority, "the binding reports the stored priority, not the request")
+	assert.Equal(t, "dup-model", binding.UpstreamModel)
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -78,7 +82,9 @@ func TestAddAbilityWritesModelMapping(t *testing.T) {
 	channel := &Channel{Name: "ability-map", Key: "k", Models: "upstream-a", Group: "default", Status: common.ChannelStatusEnabled}
 	require.NoError(t, DB.Create(channel).Error)
 
-	require.NoError(t, AddAbility("platform-model", channel.Id, "default", "upstream-a", 1))
+	binding, err := AddAbility("platform-model", channel.Id, "default", "upstream-a", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "upstream-a", binding.UpstreamModel, "the binding reports the alias target")
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -98,7 +104,8 @@ func TestAddAbilityWithNullModelMapping(t *testing.T) {
 	require.NoError(t, DB.Create(channel).Error)
 	require.NoError(t, channel.AddAbilities(nil))
 
-	require.NoError(t, AddAbility("m2", channel.Id, "default", "upstream-m2", 1))
+	_, err := AddAbility("m2", channel.Id, "default", "upstream-m2", 1)
+	require.NoError(t, err)
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -116,7 +123,8 @@ func TestAddAbilityKeepsExistingMappingWhenNoUpstreamGiven(t *testing.T) {
 	}
 	require.NoError(t, DB.Create(channel).Error)
 
-	require.NoError(t, AddAbility("plain-model", channel.Id, "default", "", 2))
+	_, err := AddAbility("plain-model", channel.Id, "default", "", 2)
+	require.NoError(t, err)
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -130,10 +138,14 @@ func TestAddAbilityRejectsMissingChannelAndGroup(t *testing.T) {
 	channel := &Channel{Name: "ability-group", Key: "k", Models: "m", Group: "default", Status: common.ChannelStatusEnabled}
 	require.NoError(t, DB.Create(channel).Error)
 
-	assert.ErrorIs(t, AddAbility("m", 999999, "default", "", 1), ErrAbilityChannelNotFound)
-	assert.ErrorIs(t, AddAbility("m", channel.Id, "vip", "", 1), ErrAbilityGroupNotFound)
-	assert.ErrorIs(t, AddAbility("m", channel.Id, "default", "", 0), ErrAbilityPriorityRange)
-	assert.ErrorIs(t, AddAbility("m", channel.Id, "default", "", 1000), ErrAbilityPriorityRange)
+	_, err := AddAbility("m", 999999, "default", "", 1)
+	assert.ErrorIs(t, err, ErrAbilityChannelNotFound)
+	_, err = AddAbility("m", channel.Id, "vip", "", 1)
+	assert.ErrorIs(t, err, ErrAbilityGroupNotFound)
+	_, err = AddAbility("m", channel.Id, "default", "", 0)
+	assert.ErrorIs(t, err, ErrAbilityPriorityRange)
+	_, err = AddAbility("m", channel.Id, "default", "", 1000)
+	assert.ErrorIs(t, err, ErrAbilityPriorityRange)
 }
 
 // [FORK] 删一条供应关系：模型名从 channels.models 里摘掉，abilities 行随之消失。
@@ -210,7 +222,8 @@ func TestAddAbilityIgnoresOrphanAbilityRow(t *testing.T) {
 	orphanPriority := int64(5)
 	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "ghost-model", ChannelId: channel.Id, Enabled: true, Priority: &orphanPriority}).Error)
 
-	require.NoError(t, AddAbility("ghost-model", channel.Id, "default", "", 2))
+	_, err := AddAbility("ghost-model", channel.Id, "default", "", 2)
+	require.NoError(t, err)
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -228,7 +241,8 @@ func TestAbilityWritesResolvePaddedGroupToken(t *testing.T) {
 	channel := &Channel{Name: "ability-multi-group", Key: "k", Group: "default, vip", Status: common.ChannelStatusEnabled}
 	require.NoError(t, DB.Create(channel).Error)
 
-	require.NoError(t, AddAbility(" vip-model ", channel.Id, "vip", "", 2))
+	_, err := AddAbility(" vip-model ", channel.Id, "vip", "", 2)
+	require.NoError(t, err)
 	// abilities 行的 group 是 channels.group 的原始 token，不是 trim 过的 "vip"。
 	var added Ability
 	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", " vip", "vip-model", channel.Id).First(&added).Error)
@@ -266,7 +280,8 @@ func TestAddAbilityIsRoutableAfterCacheRefresh(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, picked, "the channel does not supply the model yet")
 
-	require.NoError(t, AddAbility("brand-new-model", channel.Id, "default", "", 1))
+	_, err = AddAbility("brand-new-model", channel.Id, "default", "", 1)
+	require.NoError(t, err)
 	InitChannelCache()
 
 	picked, err = GetRandomSatisfiedChannel("default", "brand-new-model", 0, nil)
@@ -281,7 +296,8 @@ func TestAddAbilityBumpsChannelsRevision(t *testing.T) {
 	require.NoError(t, DB.Create(channel).Error)
 
 	before := channelsRevision(t)
-	require.NoError(t, AddAbility("bump-new", channel.Id, "default", "", 1))
+	_, err := AddAbility("bump-new", channel.Id, "default", "", 1)
+	require.NoError(t, err)
 	assert.NotEqual(t, before, channelsRevision(t))
 }
 
@@ -340,7 +356,9 @@ func TestAddAbilitySetsPriorityWhenStoredPriorityIsUnset(t *testing.T) {
 	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", "default", "dup-model", channel.Id).First(&before).Error)
 	require.True(t, before.Priority == nil || *before.Priority <= 0, "fixture must start unset")
 
-	require.NoError(t, AddAbility("dup-model", channel.Id, "default", "", 999))
+	binding, err := AddAbility("dup-model", channel.Id, "default", "", 999)
+	require.NoError(t, err)
+	assert.Equal(t, int64(999), binding.Priority, "an unset priority takes the requested value, so it is reported back")
 
 	var row Ability
 	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", "default", "dup-model", channel.Id).First(&row).Error)
@@ -360,7 +378,9 @@ func TestAddAbilityAppliesUpstreamModelWhenRelationExists(t *testing.T) {
 	require.NoError(t, DB.Create(channel).Error)
 	require.NoError(t, channel.AddAbilities(nil))
 
-	require.NoError(t, AddAbility("pm-1", channel.Id, "default", "test2", 999))
+	binding, err := AddAbility("pm-1", channel.Id, "default", "test2", 999)
+	require.NoError(t, err)
+	assert.Equal(t, "test2", binding.UpstreamModel, "the binding reports the alias target that actually landed")
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -381,7 +401,9 @@ func TestAddAbilityKeepsMappingWhenRelationExistsWithoutUpstream(t *testing.T) {
 	require.NoError(t, DB.Create(channel).Error)
 	require.NoError(t, channel.AddAbilities(nil))
 
-	require.NoError(t, AddAbility("pm-1", channel.Id, "default", "", 999))
+	binding, err := AddAbility("pm-1", channel.Id, "default", "", 999)
+	require.NoError(t, err)
+	assert.Equal(t, "test1", binding.UpstreamModel, "an empty upstream_model keeps the stored alias, so it is reported back")
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -406,7 +428,8 @@ func TestAddAbilityClearsStaleSuppressionWhenModelWasRemovedFromChannel(t *testi
 		return SuppressModelTx(tx, channel, "readded-model")
 	}))
 
-	require.NoError(t, AddAbility("readded-model", channel.Id, "default", "", 1))
+	_, err := AddAbility("readded-model", channel.Id, "default", "", 1)
+	require.NoError(t, err)
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -439,7 +462,9 @@ func TestAddAbilityExplicitSameNameUpstreamClearsAliasMapping(t *testing.T) {
 	require.NoError(t, DB.Create(channel).Error)
 	require.NoError(t, channel.AddAbilities(nil))
 
-	require.NoError(t, AddAbility("pm-1", channel.Id, "default", "pm-1", 1))
+	binding, err := AddAbility("pm-1", channel.Id, "default", "pm-1", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "pm-1", binding.UpstreamModel, "an explicit same-name upstream is reported as a direct route")
 
 	stored, err := GetChannelById(channel.Id, false)
 	require.NoError(t, err)
@@ -464,7 +489,8 @@ func TestAddAbilityRebuildsMissingAbilityRow(t *testing.T) {
 	channel := &Channel{Name: "ability-orphan-row", Key: "k", Models: "orphan-target", Group: "default", Status: common.ChannelStatusEnabled}
 	require.NoError(t, DB.Create(channel).Error)
 
-	require.NoError(t, AddAbility("orphan-target", channel.Id, "default", "", 4))
+	_, err := AddAbility("orphan-target", channel.Id, "default", "", 4)
+	require.NoError(t, err)
 
 	var row Ability
 	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", "default", "orphan-target", channel.Id).First(&row).Error)

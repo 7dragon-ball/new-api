@@ -541,6 +541,10 @@ proof 只能用在签发时确认的那一批账号上。逐目标沿用 `canMan
 - **重复新增是幂等 200，不是 400**：前端靠 200 走完 `applyWriteDone` + reset，否则那条「新增行」
   永远清不掉。幂等分支顺手清掉停供标记，但**不覆盖库里已有的 priority**（请求值来自界面默认 1）；
   只有库里 priority 从未设置过（`0` / `NULL`）时才按请求值落库。删除不存在的行返回 404。
+- **响应回显库里实际生效的值**（`model.AbilityBinding`）：幂等分支不写 priority、`upstream_model`
+  缺省时也不动 `model_mapping`，所以 `priority` 取该 abilities 行的真实值（库里是 3 时再传 999 仍
+  回 3），`upstream_model` 取「映射目标，否则直连同名」。照抄请求值会让调用方把界面显示成 999、
+  或以为别名已经改成了空。
 - **已知边界：单条增删只对单 group 渠道语义正确，多 group 渠道会连带影响其它 group。**
   `channels.models` 是渠道级而不是 group 级的列，`abilities` 又按它重建，所以两处都不是 group 级：
   - 新增（`POST /api/channel/ability`）：请求 `group=vip` 时模型名照样写进 `channels.models`，
@@ -2085,8 +2089,9 @@ docker build \
 - `POST /api/channel/ability`：新增一条供应关系。body
   `{"model": "...", "channel_id": <id>, "group"?: "default", "upstream_model"?: "...", "priority"?: 1..999}`。
   `upstream_model` 与 `model` 不同时写成 `channels.model_mapping`，`priority` 缺省为 1。
-  已存在同一 `(group, model, channel_id)` → 400（`The supply relation already exists`）；
-  渠道不存在 → 404；`(group, model, channel)` 重建后仍无行 → 404。
+  已存在同一 `(group, model, channel_id)` 时**幂等 200**（不覆盖已有 priority，见「九」）；
+  渠道不存在 → 404；`(group, model, channel)` 重建后仍无行 → 404。响应
+  `{"model", "channel_id", "upstream_model", "priority"}` 回显的是**库里实际生效的值**。
 - `DELETE /api/channel/ability`：删除一条供应关系。body `{"model": "...", "channel_id": <id>, "group"?: ...}`。
   从 `channels.models` 摘掉模型名、清掉对应映射并重建 abilities；行不存在 → 404。
   两者权限均为 `ChannelWrite`，写后立即刷新路由缓存。

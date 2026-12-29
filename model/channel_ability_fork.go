@@ -16,6 +16,13 @@ var (
 	ErrAbilityMappingInvalid  = common.NewMessage("The channel model mapping is not valid JSON")
 )
 
+// [FORK] AddAbility 返回的绑定结果：库里实际生效的值。幂等分支不覆盖已有的 priority，
+// upstream_model 传空时也不动 model_mapping，所以接口回显不能直接照抄请求值。
+type AbilityBinding struct {
+	Priority      int64
+	UpstreamModel string
+}
+
 // [FORK] AddAbility 在模型上架页新增一条供应关系（平台模型 × 渠道）。
 //
 // abilities 是 channels 的派生产物，只插一行会在两处失效：InitChannelCache 的候选
@@ -24,9 +31,10 @@ var (
 // 的 abilities 行再按 channels.models 重建，这一行随即消失。所以这里以渠道的
 // models 列为权威：把模型名写进去（给了 upstream_model 时同时写 model_mapping），
 // 再按渠道当前状态重建 abilities，最后把目标行的 priority 改成调用方要求的值。
-func AddAbility(modelName string, channelId int, group string, upstreamModel string, priority int64) error {
+func AddAbility(modelName string, channelId int, group string, upstreamModel string, priority int64) (AbilityBinding, error) {
+	var binding AbilityBinding
 	if priority < minAbilityPriority || priority > maxAbilityPriority {
-		return ErrAbilityPriorityRange
+		return binding, ErrAbilityPriorityRange
 	}
 	upstreamModel = strings.TrimSpace(upstreamModel)
 	err := DB.Transaction(func(tx *gorm.DB) error {
@@ -75,9 +83,15 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 				return err
 			}
 			if stored.Priority != nil && *stored.Priority > 0 {
-				return nil
+				binding.Priority = *stored.Priority
+			} else {
+				if err := abilityRowQuery(tx, rawGroup, resolvedModel, channelId).Update("priority", priority).Error; err != nil {
+					return err
+				}
+				binding.Priority = priority
 			}
-			return abilityRowQuery(tx, rawGroup, resolvedModel, channelId).Update("priority", priority).Error
+			binding.UpstreamModel = abilityUpstreamModel(channel, resolvedModel)
+			return nil
 		}
 		if err := applyAbilityChannelModel(tx, channel, resolvedModel, upstreamModel, true); err != nil {
 			return err
@@ -100,13 +114,18 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 		if count == 0 {
 			return ErrAbilityPriorityNotFound
 		}
-		return abilityRowQuery(tx, rawGroup, resolvedModel, channelId).Update("priority", priority).Error
+		if err := abilityRowQuery(tx, rawGroup, resolvedModel, channelId).Update("priority", priority).Error; err != nil {
+			return err
+		}
+		binding.Priority = priority
+		binding.UpstreamModel = abilityUpstreamModel(channel, resolvedModel)
+		return nil
 	})
 	if err != nil {
-		return err
+		return binding, err
 	}
 	BumpSyncTopic(SyncTopicChannels)
-	return nil
+	return binding, nil
 }
 
 // [FORK] DeleteAbility 删除一条供应关系：别名从 channels.models 摘掉模型名（同时清掉
@@ -146,6 +165,21 @@ func DeleteAbility(modelName string, channelId int, group string) error {
 	}
 	BumpSyncTopic(SyncTopicChannels)
 	return nil
+}
+
+// [FORK] 这条关系实际路由到的上游模型名：model_mapping 有键就是别名目标，没有键就是
+// 直连同名。接口回显要的是它，不是请求里可以缺省的 upstream_model。
+func abilityUpstreamModel(channel *Channel, modelName string) string {
+	raw := strings.TrimSpace(channel.GetModelMapping())
+	if raw != "" && raw != "{}" && raw != "null" {
+		mapping := map[string]string{}
+		if err := common.UnmarshalJsonStr(raw, &mapping); err == nil {
+			if target := strings.TrimSpace(mapping[modelName]); target != "" {
+				return target
+			}
+		}
+	}
+	return modelName
 }
 
 // [FORK] 查一条供应关系的 abilities 行；group 必须传渠道 group 列里的原始 token。

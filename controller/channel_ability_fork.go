@@ -36,18 +36,20 @@ func AddChannelAbility(c *gin.Context) {
 	if request.Priority != nil {
 		priority = *request.Priority
 	}
-	err := model.AddAbility(request.Model, request.ChannelId, request.Group, request.UpstreamModel, priority)
+	binding, err := model.AddAbility(request.Model, request.ChannelId, request.Group, request.UpstreamModel, priority)
 	if err != nil {
 		abilityWriteError(c, err)
 		return
 	}
 	// [FORK] 写后立即刷新缓存，不必等 3 秒 sync；与优先级写接口一致。
 	model.InitChannelCache()
+	// [FORK] 回显库里实际生效的值：幂等分支不覆盖已有 priority，upstream_model 缺省时
+	// 也不会改动已有映射，照抄请求值会让调用方看到 999 / 空串而库里仍是 3 / 旧别名。
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{
 		"model":          request.Model,
 		"channel_id":     request.ChannelId,
-		"upstream_model": request.UpstreamModel,
-		"priority":       priority,
+		"upstream_model": binding.UpstreamModel,
+		"priority":       binding.Priority,
 	}})
 }
 
