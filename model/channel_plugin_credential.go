@@ -316,11 +316,16 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 				if group2model2channels == nil {
 					group2model2channels = make(map[string]map[string][]int)
 				}
+				// [FORK] 停供项不能因为「渠道被重新启用」而回到候选表
+				suppressed := suppressedSetOf(cached)
 				for group := range strings.SplitSeq(cached.Group, ",") {
 					if group2model2channels[group] == nil {
 						group2model2channels[group] = make(map[string][]int)
 					}
 					for _, model := range cached.GetModels() {
+						if isModelSuppressed(suppressed, model) {
+							continue
+						}
 						ids := group2model2channels[group][model]
 						if slices.Contains(ids, channelID) {
 							continue

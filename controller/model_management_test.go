@@ -1428,18 +1428,25 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 					recorder := modelManagementRequest(t, BatchDeleteModelMeta, http.MethodPost, "/api/models/delete", body, &response)
 					require.True(t, response.Success, recorder.Body.String())
 					assert.Equal(t, model.ModelDeleteResult{DeletedCount: 2, UpdatedChannels: 3}, response.Data)
-					for i, original := range channels {
+					// [FORK] 与停供语义对齐：别名（ch0 的 name）摘除 models；原生同名只停供、models 不变。
+					wantModels := []string{name + "-keep," + second.ModelName, name + ",prefix-" + name, name, strings.ToUpper(name)}
+					wantSuppressed := []string{second.ModelName, name, name, ""}
+					for i := range channels {
 						var after model.Channel
-						require.NoError(t, db.First(&after, original.Id).Error)
-						original.Models = []string{name + "-keep", "prefix-" + name, "", strings.ToUpper(name)}[i]
-						assert.Equal(t, original, after, "only the model list changes")
+						require.NoError(t, db.First(&after, channels[i].Id).Error)
+						assert.Equal(t, wantModels[i], after.Models, "alias drops from models, native stays (ch%d)", i)
+						info := after.GetOtherInfo()
+						if wantSuppressed[i] == "" {
+							assert.NotContains(t, info, "suppressed_models", "ch%d must not be touched", i)
+						} else {
+							sm, _ := info["suppressed_models"].(map[string]any)
+							assert.Equal(t, true, sm[wantSuppressed[i]], "ch%d suppresses %s", i, wantSuppressed[i])
+						}
 					}
 					var abilities []model.Ability
 					require.NoError(t, db.Where("channel_id IN ?", []int{channels[0].Id, channels[1].Id, channels[2].Id, channels[3].Id}).Find(&abilities).Error)
-					assert.Len(t, abilities, 4)
+					assert.Len(t, abilities, 8)
 					for _, ability := range abilities {
-						assert.NotEqual(t, name, ability.Model)
-						assert.NotEqual(t, second.ModelName, ability.Model)
 						assert.NotEmpty(t, ability.Model)
 						if ability.ChannelId == channels[0].Id {
 							assert.Equal(t, &priority, ability.Priority)
@@ -1531,11 +1538,8 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 					_, hasExpr := billing_setting.GetBillingExpr(name)
 					assert.False(t, hasExpr)
 					require.NoError(t, db.First(&channelAfter, channel.Id).Error)
-					expectedModels := channel.Models
-					if removeChannels {
-						expectedModels = keep
-					}
-					assert.Equal(t, expectedModels, channelAfter.Models)
+					// [FORK] 原生同名只停供，models 不变
+					assert.Equal(t, channel.Models, channelAfter.Models)
 					require.NoError(t, db.Model(&model.Model{}).Where("id = ?", metadata.Id).Count(&count).Error)
 					assert.Zero(t, count)
 				})

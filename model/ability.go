@@ -202,10 +202,19 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 	for _, channel := range channels {
 		channelsByID[channel.Id] = channel
 	}
+	// [FORK] 内存缓存关闭时选路走这里（GetChannel），停供清单必须同样生效，否则停供只在
+	// 开着缓存时有用。与缓存路径同一口径：按渠道解析一次 other_info。
+	suppressedByChannel := make(map[int]map[string]struct{}, len(channels))
+	for _, channel := range channels {
+		suppressedByChannel[channel.Id] = suppressedSetOf(channel)
+	}
 
 	filtered := make([]Ability, 0, len(abilities))
 	for _, ability := range abilities {
 		channel := channelsByID[ability.ChannelId]
+		if isModelSuppressed(suppressedByChannel[ability.ChannelId], ability.Model) {
+			continue
+		}
 		if ok, _ := ChannelSatisfiesFilters(channel, modelName, filters); ok {
 			filtered = append(filtered, ability)
 		}

@@ -45,22 +45,28 @@ func IsChannelEnabledForAnyGroupModel(groups []string, modelName string, channel
 }
 
 func isChannelEnabledForGroupModelDB(group string, modelName string, channelID int) bool {
-	var count int64
-	err := DB.Model(&Ability{}).
-		Where(commonGroupCol+" = ? and model = ? and channel_id = ? and enabled = ?", group, modelName, channelID, true).
-		Count(&count).Error
-	if err == nil && count > 0 {
+	candidates := []string{modelName}
+	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+		candidates = append(candidates, normalized)
+	}
+	suppressed := suppressedSetByChannelId(channelID)
+	for _, name := range candidates {
+		var count int64
+		err := DB.Model(&Ability{}).
+			Where(commonGroupCol+" = ? and model = ? and channel_id = ? and enabled = ?", group, name, channelID, true).
+			Count(&count).Error
+		if err != nil || count == 0 {
+			continue
+		}
+		// [FORK] abilities 行在停供后依然存在（停供只写 other_info，不删关系），所以
+		// 光看这一行会把「已停供」判成可用，让会话亲和 / WebSocket 锁定渠道绕过停供。
+		// 缓存路径的候选列表在构建时已排除停供，这里必须按同一口径补一次判定。
+		if isModelSuppressed(suppressed, name) {
+			continue
+		}
 		return true
 	}
-	normalized := ratio_setting.RoutingMatchModelName(modelName)
-	if normalized == "" || normalized == modelName {
-		return false
-	}
-	count = 0
-	err = DB.Model(&Ability{}).
-		Where(commonGroupCol+" = ? and model = ? and channel_id = ? and enabled = ?", group, normalized, channelID, true).
-		Count(&count).Error
-	return err == nil && count > 0
+	return false
 }
 
 func isChannelIDInList(list []int, channelID int) bool {

@@ -6643,7 +6643,6 @@
     "The slug is appended to the URL:": "Slug được gắn vào URL:",
     "The source gives an invalid address for this plugin.": "Nguồn cung cấp địa chỉ không hợp lệ cho plugin này.",
     "The source returned HTTP {{status}}": "Nguồn trả về HTTP {{status}}",
-    "The supply relation already exists": "Mối quan hệ cung ứng này đã tồn tại",
     "The supply relation does not exist": "Mối quan hệ cung ứng này không tồn tại",
     "The sync will fetch missing models and vendors from the selected source. Existing records are updated only when you approve conflicts.": "Đồng bộ hóa sẽ tìm nạp các mẫu và nhà cung cấp còn thiếu từ nguồn đã chọn. Các bản ghi hiện có chỉ được cập nhật khi bạn chấp thuận các xung đột.",
     "The system always bills in USD. Site currency makes entering and converting prices easier; amounts are converted to USD using the site exchange rate. Switching currencies does not change the actual price. Raw billing expressions always use USD.": "Hệ thống luôn tính phí bằng USD. Tiền tệ trang web giúp nhập và quy đổi giá thuận tiện hơn; số tiền được quy đổi sang USD theo tỷ giá của trang web. Đổi tiền tệ không làm thay đổi giá thực tế. Biểu thức tính phí gốc luôn dùng USD.",

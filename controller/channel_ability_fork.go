@@ -36,18 +36,20 @@ func AddChannelAbility(c *gin.Context) {
 	if request.Priority != nil {
 		priority = *request.Priority
 	}
-	err := model.AddAbility(request.Model, request.ChannelId, request.Group, request.UpstreamModel, priority)
+	binding, err := model.AddAbility(request.Model, request.ChannelId, request.Group, request.UpstreamModel, priority)
 	if err != nil {
 		abilityWriteError(c, err)
 		return
 	}
 	// [FORK] 写后立即刷新缓存，不必等 3 秒 sync；与优先级写接口一致。
 	model.InitChannelCache()
+	// [FORK] 回显库里实际生效的值：幂等分支不覆盖已有 priority，upstream_model 缺省时
+	// 也不会改动已有映射，照抄请求值会让调用方看到 999 / 空串而库里仍是 3 / 旧别名。
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{
 		"model":          request.Model,
 		"channel_id":     request.ChannelId,
-		"upstream_model": request.UpstreamModel,
-		"priority":       priority,
+		"upstream_model": binding.UpstreamModel,
+		"priority":       binding.Priority,
 	}})
 }
 
@@ -82,12 +84,11 @@ func DeleteChannelAbility(c *gin.Context) {
 	}})
 }
 
-// [FORK] 两个写接口共用的错误映射：优先级越界与「已存在」是 400，
+// [FORK] 两个写接口共用的错误映射：优先级越界与映射非法是 400，
 // 目标不存在（渠道 / 分组 / 供应关系）是 404，其余按上游惯例回 200 + success:false。
 func abilityWriteError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, model.ErrAbilityPriorityRange),
-		errors.Is(err, model.ErrAbilityAlreadyExists),
 		errors.Is(err, model.ErrAbilityMappingInvalid):
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 	case errors.Is(err, model.ErrAbilityPriorityNotFound),

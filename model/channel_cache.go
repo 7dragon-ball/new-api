@@ -64,10 +64,16 @@ func InitChannelCache() {
 		if channel.Status != common.ChannelStatusEnabled {
 			continue // skip disabled channels
 		}
+		// [FORK] 停供清单里的 (渠道, 模型) 不参与选路。abilities 行仍在，只是这个渠道
+		// 不该被派单到这个模型。按渠道解析一次 other_info，别放进模型循环里。
+		suppressed := suppressedSetOf(channel)
 		groups := strings.SplitSeq(channel.Group, ",")
 		for group := range groups {
 			models := channel.GetModels()
 			for _, model := range models {
+				if isModelSuppressed(suppressed, model) {
+					continue
+				}
 				if _, ok := newGroup2model2channels[group][model]; !ok {
 					newGroup2model2channels[group][model] = make([]int, 0)
 				}

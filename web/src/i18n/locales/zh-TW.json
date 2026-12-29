@@ -6643,7 +6643,6 @@
     "The slug is appended to the URL:": "別名將附加到 URL:",
     "The source gives an invalid address for this plugin.": "該來源提供的外掛位址無效。",
     "The source returned HTTP {{status}}": "來源回傳了 HTTP {{status}}",
-    "The supply relation already exists": "該供應關係已存在",
     "The supply relation does not exist": "該供應關係不存在",
     "The sync will fetch missing models and vendors from the selected source. Existing records are updated only when you approve conflicts.": "同步將從選定的源獲取缺失的模型和供應商。僅在您批准衝突時才會更新現有記錄。",
     "The system always bills in USD. Site currency makes entering and converting prices easier; amounts are converted to USD using the site exchange rate. Switching currencies does not change the actual price. Raw billing expressions always use USD.": "系統底層統一使用美元計價。選擇站點貨幣是為了方便輸入和換算，金額會按站點匯率轉換為美元。切換貨幣不會改變實際價格；原始計費表達式一律使用美元。",

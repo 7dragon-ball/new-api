@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"slices"
 	"strings"
@@ -348,6 +349,33 @@ func (channel *Channel) SetOtherInfo(otherInfo map[string]any) {
 	channel.OtherInfo = string(otherInfoBytes)
 }
 
+// [FORK] 请求体 other_info 与库内值的合并规则：请求里的键覆盖库内同名键，停供清单只由
+// 本 fork 的写路径维护，始终以库内为准。请求没带（空串 / JSON null / 非法对象）或只带
+// 停供清单时原样保留库内值。
+func mergeOtherInfo(stored string, requested string) string {
+	requestedInfo := map[string]any{}
+	trimmed := strings.TrimSpace(requested)
+	if trimmed == "" || common.UnmarshalJsonStr(trimmed, &requestedInfo) != nil || requestedInfo == nil {
+		return stored
+	}
+	delete(requestedInfo, SuppressedModelsKey)
+	if len(requestedInfo) == 0 {
+		return stored
+	}
+	storedInfo := map[string]any{}
+	if trimmedStored := strings.TrimSpace(stored); trimmedStored != "" {
+		if err := common.UnmarshalJsonStr(trimmedStored, &storedInfo); err != nil || storedInfo == nil {
+			storedInfo = map[string]any{}
+		}
+	}
+	maps.Copy(storedInfo, requestedInfo)
+	encoded, err := common.Marshal(storedInfo)
+	if err != nil {
+		return stored
+	}
+	return string(encoded)
+}
+
 func (channel *Channel) GetTag() string {
 	if channel.Tag == nil {
 		return ""
@@ -521,6 +549,13 @@ func BatchInsertChannels(channels []Channel) error {
 		}
 	}()
 
+	// [FORK] 停供匹配规则整个批次读一次：逐渠道各读一遍等于把 models 表全扫 N 次。
+	rules, err := loadModelRules(tx)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+
 	// Keep each chunk backed by channels so generated IDs reach the caller.
 	for chunk := range slices.Chunk(channels, 50) {
 		if err := tx.Create(&chunk).Error; err != nil {
@@ -529,6 +564,11 @@ func BatchInsertChannels(channels []Channel) error {
 		}
 		for _, channel_ := range chunk {
 			if err := channel_.AddAbilities(tx); err != nil {
+				tx.Rollback()
+				return err
+			}
+			// [FORK] 新渠道的同名上游模型不自动成为供给来源
+			if err := suppressListedModelsTx(tx, &channel_, channel_.GetModels(), rules); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -610,28 +650,31 @@ func (channel *Channel) GetStatusCodeMapping() string {
 }
 
 func (channel *Channel) Insert() error {
-	var err error
-	err = DB.Create(channel).Error
+	// [FORK] 停供写入与 Create 放在同一事务里：Create 已提交、停供事务失败会留下一条
+	// 「已建好但接口报错」的渠道，调用方（渠道复制）重试就多一条同名副本。
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(channel).Error; err != nil {
+			return err
+		}
+		return SuppressListedModelsOnInsert(tx, channel)
+	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	err = channel.AddAbilities(nil)
-	return err
+	return channel.AddAbilities(nil)
 }
 
 // Update writes an edited channel, all but its key: a key changes only through
 // UpdateChannelLocked, so an edit never writes back a key a refresh replaced
 // after the edit read it.
 func (channel *Channel) Update() error {
-	// [FORK] 重建 abilities 要区分「沿袭渠道级 priority 的行」与「单条覆盖的行」，判断依据
-	// 是编辑前的 channels.priority，而下面会先把新值写进同一列，所以先读一次旧行。
+	// [FORK] 这一次读只用到 key（多 key 渠道的 MultiKeySize 归一），并顺带给出「渠道不存在」。
+	// 旧 models / 旧 priority / other_info 不能取这个快照，必须是下面事务里行锁内的值。
 	stored, err := GetChannelById(channel.Id, true)
 	if err != nil {
 		return err
 	}
-	previousPriority := stored.GetPriority()
-	channel.PreviousPriority = &previousPriority
 	// If this is a multi-key channel, recalculate MultiKeySize based on the stored key list to avoid inconsistency after editing keys
 	if channel.ChannelInfo.IsMultiKey {
 		keyStr := stored.Key
@@ -662,13 +705,54 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	err = DB.Model(channel).Omit("key").Updates(channel).Error
+	// [FORK] 渠道行写入与停供写入同事务：停供事务失败时渠道已经带着新 models 对外供货，
+	// 接口却报错，运营重试只会让「已经在供货」的状态更难察觉。
+	var effective Channel
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		// [FORK] 旧 models / 旧 priority / other_info 必须在行锁内读：停供差集用旧 models，
+		// 事务外的快照会把并发绑定进来的同名模型误判成「本次新增」写进停供清单，接口回 200
+		// 而选路不再派单。锁内读也让下面这次 Updates 变成真正的读改写。
+		var locked Channel
+		if err := lockForUpdate(tx).Select("id", "models", "priority", "other_info").First(&locked, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		previousPriority := locked.GetPriority()
+		channel.PreviousPriority = &previousPriority
+		// [FORK] other_info 只由本 fork 的停供写路径与 UpdateChannelOtherInfo 维护。请求体里的
+		// 是保存前的快照（整包回传的详情对象、外部脚本回写），直接写会抹掉期间写入的停供清单。
+		// 但整列拒写又会静默丢弃请求里的其它键，所以只按请求覆盖同名键，停供清单以库内为准。
+		channel.OtherInfo = mergeOtherInfo(locked.OtherInfo, channel.OtherInfo)
+		omit := []string{"key", "other_info"}
+		if channel.OtherInfo != locked.OtherInfo {
+			omit = []string{"key"}
+		}
+		if err := tx.Model(channel).Omit(omit...).Updates(channel).Error; err != nil {
+			return err
+		}
+		// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单。基底必须是写完之后
+		// 回读的生效行：Updates 会跳过零值，部分更新里缺省的 model_mapping / models 只有
+		// 回读才能拿到，用请求体判定会把显式别名供给当成原生同名误停供。
+		if err := tx.First(&effective, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		if err := SuppressListedModelsOnUpdate(tx, &effective, locked.GetModels()); err != nil {
+			return err
+		}
+		// [FORK] abilities 重建放进同一事务：放在提交后重建时，与本事务并发的上架页绑定
+		// 会先插一行再被这次重建按库里的 models 覆盖掉——两个接口都回 200，关系却丢了。
+		// UpdateAbilities 内部会对同一渠道行再取一次行锁，本事务已持有，可重入。
+		effective.PreviousPriority = channel.PreviousPriority
+		return effective.UpdateAbilities(tx)
+	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	DB.Model(channel).First(channel, "id = ?", channel.Id)
-	return channel.UpdateAbilities(nil)
+	// [FORK] 调用方持有的 channel 必须是库里生效的那一行：控制器用它生成响应与审计的
+	// changed_fields，只回传 name 的部分更新若停留在请求体，会把未提交的 models / group
+	// 当成「改成了空值」回报并记进审计。
+	*channel = effective
+	return nil
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -1059,50 +1143,80 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 
 	// [FORK] 重建 abilities 要区分「沿袭渠道级 priority 的行」与「单条覆盖的行」，判断依据
 	// 是编辑前的 channels.priority。按 tag 的批量更新会一次改掉多条渠道、各自的旧值不同，
-	// 所以先按 id 把旧值读出来。
+	// 所以要在下面的事务里按 id 把旧值读出来；改 models 时还要在同一轮读取里拿到旧清单——
+	// 这条路径不走 Channel.Update()，新增的同名上游模型必须自己补写停供。
+	// 旧值必须在行锁内读：事务外的快照会把并发绑定进来的同名模型误判成「本次新增」。
 	var previousPriorities map[int]int64
-	if priority != nil {
-		existing, err := GetChannelsByTag(tag, false, false)
-		if err != nil {
+	var previousModels map[int][]string
+	modelsChanged := models != nil && *models != ""
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if priority != nil || modelsChanged {
+			var existing []Channel
+			// 按 id 排序取锁：两条同时进行的按 tag 批量编辑以同一顺序取行，不会互相死锁
+			// （PostgreSQL 在排序后加锁；MySQL 的取锁顺序由扫描的索引决定，同一 tag 下也是 id 序）。
+			if err := lockForUpdate(tx).Select("id", "models", "priority").
+				Where("tag = ?", tag).Order("id").Find(&existing).Error; err != nil {
+				return err
+			}
+			if priority != nil {
+				previousPriorities = make(map[int]int64, len(existing))
+			}
+			if modelsChanged {
+				previousModels = make(map[int][]string, len(existing))
+			}
+			for _, channel := range existing {
+				if priority != nil {
+					previousPriorities[channel.Id] = channel.GetPriority()
+				}
+				if modelsChanged {
+					previousModels[channel.Id] = channel.GetModels()
+				}
+			}
+		}
+		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error; err != nil {
 			return err
 		}
-		previousPriorities = make(map[int]int64, len(existing))
-		for _, channel := range existing {
-			previousPriorities[channel.Id] = channel.GetPriority()
+		// [FORK] 停供写入与渠道行写入同事务：只改一半会让接口报错而渠道已经在供货。
+		// 平台模型规则整批只读一次：逐渠道各读一遍会在持 N 个行锁时全扫 models 表 N 次。
+		if len(previousModels) > 0 {
+			rules, err := loadModelRules(tx)
+			if err != nil {
+				return err
+			}
+			for channelId, oldModels := range previousModels {
+				if err := SuppressAddedListedModelsBatchTx(tx, rules, channelId, oldModels); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
+		if !shouldReCreateAbilities {
+			return nil
+		}
+		// [FORK] abilities 重建与渠道行写入同事务：放在提交后重建时，与本事务并发的上架页
+		// 绑定会先写进 models / abilities，再被这次重建按提交时的 models 删光——两个接口
+		// 都回 200，关系却丢了。重建用的必须是事务内回读的生效行。
+		var channels []Channel
+		if err := tx.Omit("key").Where("tag = ?", updatedTag).Order("id").Find(&channels).Error; err != nil {
+			return err
+		}
+		for i := range channels {
+			channel := &channels[i]
+			if previousPriority, ok := previousPriorities[channel.Id]; ok {
+				channel.PreviousPriority = &previousPriority
+			}
+			if err := channel.UpdateAbilities(tx); err != nil {
+				return fmt.Errorf("rebuild abilities for channel %d: %w", channel.Id, err)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	if shouldReCreateAbilities {
-		channels, err := GetChannelsByTag(updatedTag, false, false)
-		if err != nil {
-			return err
-		}
-		// [FORK] 上面那条 UPDATE 已经改掉了 channels.priority，重建失败必须让调用方拿到错误，
-		// 否则接口报成功而选路仍走旧优先级。继续重建其余渠道，只返回第一个错误。
-		var rebuildErr error
-		for _, channel := range channels {
-			if previousPriority, ok := previousPriorities[channel.Id]; ok {
-				channel.PreviousPriority = &previousPriority
-			}
-			err = channel.UpdateAbilities(nil)
-			if err != nil {
-				common.SysLog(common.LogText("failed to update abilities: channel_id=%d, tag=%s, error=%v", channel.Id, channel.GetTag(), err))
-				if rebuildErr == nil {
-					rebuildErr = fmt.Errorf("rebuild abilities for channel %d: %w", channel.Id, err)
-				}
-			}
-		}
-		return rebuildErr
-	} else {
-		// priority 非空时已走上面的重建分支，这里只剩 tag / weight 的整表更新。
-		err := UpdateAbilityByTag(tag, newTag, nil, weight)
-		if err != nil {
-			return err
-		}
+	// priority / models / group 走上面的同事务重建，这里只剩 tag / weight 的整表更新。
+	if !shouldReCreateAbilities {
+		return UpdateAbilityByTag(tag, newTag, nil, weight)
 	}
 	return nil
 }

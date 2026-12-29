@@ -382,27 +382,45 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 			var channels []Channel
 			// Read only routing fields. Lock channels in a consistent order, then
 			// update models and abilities in the same transaction as metadata.
-			if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag").Order("id").Find(&channels).Error; err != nil {
+			if err := lockForUpdate(tx).Select("id", "models", "model_mapping", "other_info", "status", "group", "priority", "weight", "tag").Order("id").Find(&channels).Error; err != nil {
 				return err
 			}
-			for _, channel := range channels {
+			for i := range channels {
+				channel := &channels[i]
 				models := channel.GetModels()
 				remaining := make([]string, 0, len(models))
+				native := make([]string, 0)
 				for _, name := range models {
-					if _, remove := names[strings.TrimSpace(name)]; !remove {
+					trimmed := strings.TrimSpace(name)
+					if _, remove := names[trimmed]; !remove {
+						remaining = append(remaining, name)
+						continue
+					}
+					// [FORK] 别名摘 models；原生同名只停供，保证「重新绑定」的依据还在。
+					if !aliasKeyOf(channel, trimmed) {
+						native = append(native, trimmed)
 						remaining = append(remaining, name)
 					}
 				}
-				if len(remaining) == len(models) {
+				if len(remaining) == len(models) && len(native) == 0 {
 					continue
 				}
-				channel.Models = strings.Join(remaining, ",")
-				if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Update("models", channel.Models).Error; err != nil {
-					return err
+				for _, name := range native {
+					if err := SuppressModelTx(tx, channel, name); err != nil {
+						return err
+					}
 				}
-				if err := channel.UpdateAbilities(tx); err != nil {
-					return err
+				if len(remaining) != len(models) {
+					channel.Models = strings.Join(remaining, ",")
+					if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Update("models", channel.Models).Error; err != nil {
+						return err
+					}
+					if err := channel.UpdateAbilities(tx); err != nil {
+						return err
+					}
 				}
+				// [FORK] 原生分支也计数：after-commit 的 InitChannelCache / BumpSyncTopic
+				// 只在 UpdatedChannels > 0 时执行。
 				result.UpdatedChannels++
 			}
 		}

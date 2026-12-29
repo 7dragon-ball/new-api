@@ -30,6 +30,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 const (
@@ -590,10 +591,24 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 	updates := map[string]any{
 		"settings": channel.OtherSettings,
 	}
-	if updateModels {
-		updates["models"] = channel.Models
+	if !updateModels {
+		return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
 	}
-	return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	updates["models"] = channel.Models
+	// [FORK] 同步 / 手动应用新增的上游模型同样不能自动成为已有平台模型的供给来源。
+	// 旧清单、行锁与停供都在 model 侧，写 models 与停供必须同事务，否则接口回 200 而选路
+	// [FORK] abilities 重建也放进同一事务：放在提交后重建会按提交时的 models 删光并重建，
+	// 把期间并发绑定写进去的行覆盖掉（两边都回 200 却丢关系）。重建用事务内回读的生效行。
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := model.UpdateChannelColumnsTx(tx, channel.Id, updates); err != nil {
+			return err
+		}
+		var effective model.Channel
+		if err := tx.First(&effective, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		return effective.UpdateAbilities(tx)
+	})
 }
 
 func checkAndPersistChannelUpstreamModelUpdates(
@@ -638,11 +653,7 @@ func checkAndPersistChannelUpstreamModelUpdates(
 		return false, autoAdded, err
 	}
 	if modelsChanged {
-		err = channel.UpdateAbilities(nil)
 		model.BumpSyncTopic(model.SyncTopicChannels)
-		if err != nil {
-			return true, autoAdded, err
-		}
 	}
 	return modelsChanged, autoAdded, nil
 }
@@ -1102,11 +1113,7 @@ func applyChannelUpstreamModelUpdates(
 	}
 
 	if modelsChanged {
-		err := channel.UpdateAbilities(nil)
 		model.BumpSyncTopic(model.SyncTopicChannels)
-		if err != nil {
-			return addModels, removeModels, remainingModels, remainingRemoveModels, true, err
-		}
 	}
 	return addModels, removeModels, remainingModels, remainingRemoveModels, modelsChanged, nil
 }

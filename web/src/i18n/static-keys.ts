@@ -928,7 +928,6 @@ export const STATIC_I18N_KEYS = [
   // Supply relation API errors.
   'Priority must be between 1 and 999',
   'The supply relation does not exist',
-  'The supply relation already exists',
   'The channel does not provide this group',
   'The channel model mapping is not valid JSON',
   // Channel base URL contract API errors.

@@ -62,10 +62,17 @@ func TestChannelAbilityEndpointAddAndDelete(t *testing.T) {
 	require.NotNil(t, row.Priority)
 	assert.Equal(t, int64(1), *row.Priority)
 
-	// Duplicate add is a 400, not a silent success.
-	dup := call(http.MethodPost, fmt.Sprintf(`{"model":"brand-new","channel_id":%d}`, channel.Id))
-	assert.Equal(t, http.StatusBadRequest, dup.Code)
-	assert.Contains(t, dup.Body.String(), `"message_key":"The supply relation already exists"`)
+	// [FORK] Re-binding an existing relation is idempotent: 200, not 400.
+	// 响应回显库里实际生效的值：库里 priority 仍是 1（不覆盖），映射仍是 upstream-new。
+	dup := call(http.MethodPost, fmt.Sprintf(`{"model":"brand-new","channel_id":%d,"priority":999}`, channel.Id))
+	require.Equal(t, http.StatusOK, dup.Code, dup.Body.String())
+	require.NoError(t, common.Unmarshal(dup.Body.Bytes(), &response))
+	assert.Equal(t, int64(1), response.Data.Priority, "the stored priority is echoed, not the requested 999")
+	assert.Equal(t, "upstream-new", response.Data.UpstreamModel, "an empty upstream_model keeps the stored alias, so it is echoed back")
+	var rebind model.Ability
+	require.NoError(t, db.Where("`group` = ? AND model = ? AND channel_id = ?", "default", "brand-new", channel.Id).First(&rebind).Error)
+	require.NotNil(t, rebind.Priority)
+	assert.Equal(t, int64(1), *rebind.Priority)
 
 	deleted := call(http.MethodDelete, fmt.Sprintf(`{"model":"brand-new","channel_id":%d}`, channel.Id))
 	require.Equal(t, http.StatusOK, deleted.Code, deleted.Body.String())

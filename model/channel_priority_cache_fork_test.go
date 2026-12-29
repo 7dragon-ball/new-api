@@ -650,4 +650,15 @@ func TestEditChannelByTagReportsAbilityRebuildFailure(t *testing.T) {
 
 	err := EditChannelByTag("fork-tag-fail", nil, nil, nil, nil, lo.ToPtr(int64(10)), nil, nil, nil)
 	require.ErrorContains(t, err, "forced abilities rebuild failure")
+
+	// [FORK] 重建与上面那条渠道行 UPDATE 同事务：失败必须让 channels.priority 一起回滚，
+	// 否则接口报错而选路已经按新 priority 改道。放在提交后重建时这里会看到 10。
+	stored, err := GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), stored.GetPriority(), "abilities 重建失败时渠道行一并回滚")
+	var abilities []Ability
+	require.NoError(t, DB.Where("channel_id = ?", channel.Id).Find(&abilities).Error)
+	require.Len(t, abilities, 1)
+	require.NotNil(t, abilities[0].Priority)
+	assert.Equal(t, int64(3), *abilities[0].Priority)
 }

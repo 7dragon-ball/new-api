@@ -16,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func newAdvancedCustomModelListChannel(baseURL string, key string, upstreamPath string, auth *dto.AdvancedCustomRouteAuth) *model.Channel {
@@ -359,6 +360,65 @@ func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
 	require.Empty(t, persistedSettings.UpstreamModelUpdateLastDetectedModels)
 	require.Empty(t, persistedSettings.UpstreamModelUpdateLastRemovedModels)
 	require.Equal(t, "gpt-4.1,o3", reloaded.Models)
+}
+
+// [FORK] 回归：上游模型同步 / 手动应用直接写 channels.models，新增的同名模型必须与
+// models 同一次写入落停供——否则「同步一下上游清单」就凭空多出一条运营未绑定的供给关系。
+func TestApplyUpstreamModelUpdatesSuppressesNewlyAddedListedModels(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.Model{ModelName: "sync-listed", Status: 1}).Error)
+
+	channel := &model.Channel{Name: "upstream-suppress", Key: "k", Models: "kept", Group: "default", Status: common.ChannelStatusEnabled}
+	settings := channel.GetOtherSettings()
+	settings.UpstreamModelUpdateLastDetectedModels = []string{"kept", "sync-listed"}
+	channel.SetOtherSettings(settings)
+	require.NoError(t, db.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	added, _, _, _, modelsChanged, err := applyChannelUpstreamModelUpdates(channel, []string{"kept", "sync-listed"}, nil, nil)
+	require.NoError(t, err)
+	require.True(t, modelsChanged)
+	require.Equal(t, []string{"kept", "sync-listed"}, added)
+
+	stored, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kept", "sync-listed"}, stored.GetModels())
+	suppressed, ok := stored.GetOtherInfo()["suppressed_models"].(map[string]any)
+	require.True(t, ok, "the newly added listed model must be suppressed")
+	assert.Equal(t, map[string]any{"sync-listed": true}, suppressed, "only the newly added name is suppressed")
+}
+
+// [FORK] 回归：上游同步的 abilities 重建必须与写 channels.models 同事务。放在提交后重建时，
+// 这期间并发绑定的行会被按提交时的 models 删光——两边都回 200 却丢关系。用注入的重建失败
+// 证明 models 写入与重建一起回滚。
+func TestApplyUpstreamModelUpdatesRollsBackModelsWhenAbilityRebuildFails(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	channel := &model.Channel{Name: "upstream-rebuild-fail", Key: "k", Models: "kept", Group: "default", Status: common.ChannelStatusEnabled}
+	settings := channel.GetOtherSettings()
+	settings.UpstreamModelUpdateLastDetectedModels = []string{"sync-new"}
+	channel.SetOtherSettings(settings)
+	require.NoError(t, db.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	callbackName := "test:upstream_ability_rebuild_failure"
+	abilitiesTable := db.NamingStrategy.TableName("abilities")
+	require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Table == abilitiesTable {
+			tx.AddError(errors.New("forced abilities rebuild failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = db.Callback().Delete().Remove(callbackName) })
+
+	_, _, _, _, _, err := applyChannelUpstreamModelUpdates(channel, []string{"sync-new"}, nil, nil)
+	require.ErrorContains(t, err, "forced abilities rebuild failure")
+
+	stored, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"kept"}, stored.GetModels(), "重建失败时 models 写入一并回滚")
+	var abilities []model.Ability
+	require.NoError(t, db.Where("channel_id = ?", channel.Id).Find(&abilities).Error)
+	require.Len(t, abilities, 1)
+	assert.Equal(t, "kept", abilities[0].Model)
 }
 
 func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {
