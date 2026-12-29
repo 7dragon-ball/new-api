@@ -738,18 +738,21 @@ func (channel *Channel) Update() error {
 		if err := SuppressListedModelsOnUpdate(tx, &effective, locked.GetModels()); err != nil {
 			return err
 		}
-		return nil
+		// [FORK] abilities 重建放进同一事务：放在提交后重建时，与本事务并发的上架页绑定
+		// 会先插一行再被这次重建按库里的 models 覆盖掉——两个接口都回 200，关系却丢了。
+		// UpdateAbilities 内部会对同一渠道行再取一次行锁，本事务已持有，可重入。
+		effective.PreviousPriority = channel.PreviousPriority
+		return effective.UpdateAbilities(tx)
 	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	effective.PreviousPriority = channel.PreviousPriority
 	// [FORK] 调用方持有的 channel 必须是库里生效的那一行：控制器用它生成响应与审计的
 	// changed_fields，只回传 name 的部分更新若停留在请求体，会把未提交的 models / group
 	// 当成「改成了空值」回报并记进审计。
 	*channel = effective
-	return channel.UpdateAbilities(nil)
+	return nil
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -1174,9 +1177,16 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 			return err
 		}
 		// [FORK] 停供写入与渠道行写入同事务：只改一半会让接口报错而渠道已经在供货。
-		for channelId, oldModels := range previousModels {
-			if err := SuppressAddedListedModelsTx(tx, channelId, oldModels); err != nil {
+		// 平台模型规则整批只读一次：逐渠道各读一遍会在持 N 个行锁时全扫 models 表 N 次。
+		if len(previousModels) > 0 {
+			rules, err := loadModelRules(tx)
+			if err != nil {
 				return err
+			}
+			for channelId, oldModels := range previousModels {
+				if err := SuppressAddedListedModelsBatchTx(tx, rules, channelId, oldModels); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

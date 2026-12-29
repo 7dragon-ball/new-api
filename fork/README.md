@@ -1563,7 +1563,13 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   ⑥ `EditChannelByTag`（按 tag 批量改模型清单）与⑦上游模型自动同步 / 手动应用——这两条不经过
   `Channel.Update()`，都走 `SuppressAddedListedModelsTx(tx, channelId, oldModels)`：在写 `models`
   的同一事务里加锁重读该行、用库里的 `other_info` 作基底。旧清单的来源不同（tag 编辑在更新前按 id
-  快照，上游同步在事务内读库），所以助手只收 `channelId` + 旧清单，不在里面猜新旧关系。
+  快照，上游同步在事务内读库），所以助手只收 `channelId` + 旧清单，不在里面猜新旧关系。tag 批量路径
+  走 `SuppressAddedListedModelsBatchTx`：平台模型规则整批只读一次（`EditChannelByTag` 会在持 N 个
+  行锁时循环 N 次，逐渠道各读一遍等于全扫 `models` 表 N 次）。
+- **`Channel.Update()` 把 abilities 重建放进同一事务**：放在提交后重建时，与本事务并发的上架页
+  绑定会先插一行、再被这次重建按库里的 `models` 覆盖掉——两个接口都回 200，关系却丢了。
+  `UpdateAbilities(tx)` 内部会对同一渠道行再取一次行锁，本事务已持有，可重入（`model_meta.go` /
+  `UpdateChannelsByTag` 早已是这种同事务重建写法）。
 - **显式别名映射不算「碰巧同名」**：候选名若在生效的 `model_mapping` 里有「键=模型名、目标非空且
   目标≠键」的映射（判据同 `aliasKeyOf`，一次性解析成集合 `aliasModelNamesOf`），跳过停供。
   建渠道 / 复制渠道 / 编辑渠道时同时提交 `models` + `model_mapping` 就是一条显式供给关系，停掉它

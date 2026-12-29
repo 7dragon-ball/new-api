@@ -204,6 +204,17 @@ func SuppressListedModelsOnInsert(tx *gorm.DB, channel *Channel) error {
 // 用这个入口。调用方必须在同一事务里、写完 models 之后调用：这里加锁重读渠道行，用库里的
 // other_info 作基底，否则会覆盖并发写入的其它键。
 func SuppressAddedListedModelsTx(tx *gorm.DB, channelId int, previousModels []string) error {
+	return suppressAddedListedModels(tx, channelId, previousModels, nil, false)
+}
+
+// [FORK] 批量入口：按 tag 批量改模型清单时整批只读一次平台模型规则（否则 N 个渠道各扫
+// 一遍 models 表，且此刻已持有 N 个渠道行锁，持锁时间随 N 线性增长）。规则由调用方在
+// 同一事务内预载后传入，循环里每个渠道复用。
+func SuppressAddedListedModelsBatchTx(tx *gorm.DB, rules []Model, channelId int, previousModels []string) error {
+	return suppressAddedListedModels(tx, channelId, previousModels, rules, true)
+}
+
+func suppressAddedListedModels(tx *gorm.DB, channelId int, previousModels []string, rules []Model, rulesLoaded bool) error {
 	var locked Channel
 	err := lockForUpdate(tx).Select("id", "models", "model_mapping", "other_info").First(&locked, "id = ?", channelId).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -212,7 +223,7 @@ func SuppressAddedListedModelsTx(tx *gorm.DB, channelId int, previousModels []st
 	if err != nil {
 		return err
 	}
-	return SuppressListedModelsOnUpdate(tx, &locked, previousModels)
+	return suppressListedModelsOnUpdate(tx, &locked, previousModels, rules, rulesLoaded)
 }
 
 // [FORK] 按 id 写 channels 的一部分列（上游模型同步 / 手动应用）用这个入口：行锁、写列、
@@ -240,12 +251,16 @@ func UpdateChannelColumnsTx(tx *gorm.DB, channelId int, columns map[string]any) 
 
 // [FORK] 编辑渠道时只处理相对旧清单新增的名字。
 func SuppressListedModelsOnUpdate(tx *gorm.DB, channel *Channel, previousModels []string) error {
+	return suppressListedModelsOnUpdate(tx, channel, previousModels, nil, false)
+}
+
+// rulesLoaded 为 true 时直接用调用方预载的 rules（含「空=表不存在」，不再查库）；
+// 否则按需 loadModelRules。没有新增就两者都不做——平常保存渠道不该扫 models 表。
+func suppressListedModelsOnUpdate(tx *gorm.DB, channel *Channel, previousModels []string, rules []Model, rulesLoaded bool) error {
 	existing := make(map[string]struct{}, len(previousModels))
 	for _, name := range previousModels {
 		existing[strings.TrimSpace(name)] = struct{}{}
 	}
-	// 差集按旧清单算完再进 suppressListedModelsTx，没有新增就不读匹配规则：
-	// 这是平常保存渠道的路径，不该为它扫一遍 models 表。
 	added := make([]string, 0, len(previousModels))
 	for _, name := range channel.GetModels() {
 		if _, ok := existing[strings.TrimSpace(name)]; !ok {
@@ -255,9 +270,11 @@ func SuppressListedModelsOnUpdate(tx *gorm.DB, channel *Channel, previousModels 
 	if len(added) == 0 {
 		return nil
 	}
-	rules, err := loadModelRules(tx)
-	if err != nil {
-		return err
+	if !rulesLoaded {
+		var err error
+		if rules, err = loadModelRules(tx); err != nil {
+			return err
+		}
 	}
 	return suppressListedModelsTx(tx, channel, added, rules)
 }
