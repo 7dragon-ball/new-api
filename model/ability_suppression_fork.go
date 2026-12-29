@@ -1,11 +1,11 @@
 package model
 
 import (
-	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
 
@@ -65,7 +65,7 @@ func writeSuppressedTx(tx *gorm.DB, channel *Channel, modelName string, suppress
 	} else {
 		info[SuppressedModelsKey] = suppressed
 	}
-	encoded, err := json.Marshal(info)
+	encoded, err := common.Marshal(info)
 	if err != nil {
 		return err
 	}
