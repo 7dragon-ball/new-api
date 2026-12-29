@@ -1189,39 +1189,34 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 				}
 			}
 		}
+		if !shouldReCreateAbilities {
+			return nil
+		}
+		// [FORK] abilities 重建与渠道行写入同事务：放在提交后重建时，与本事务并发的上架页
+		// 绑定会先写进 models / abilities，再被这次重建按提交时的 models 删光——两个接口
+		// 都回 200，关系却丢了。重建用的必须是事务内回读的生效行。
+		var channels []Channel
+		if err := tx.Omit("key").Where("tag = ?", updatedTag).Order("id").Find(&channels).Error; err != nil {
+			return err
+		}
+		for i := range channels {
+			channel := &channels[i]
+			if previousPriority, ok := previousPriorities[channel.Id]; ok {
+				channel.PreviousPriority = &previousPriority
+			}
+			if err := channel.UpdateAbilities(tx); err != nil {
+				return fmt.Errorf("rebuild abilities for channel %d: %w", channel.Id, err)
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	if shouldReCreateAbilities {
-		channels, err := GetChannelsByTag(updatedTag, false, false)
-		if err != nil {
-			return err
-		}
-		// [FORK] 上面那条 UPDATE 已经改掉了 channels.priority，重建失败必须让调用方拿到错误，
-		// 否则接口报成功而选路仍走旧优先级。继续重建其余渠道，只返回第一个错误。
-		var rebuildErr error
-		for _, channel := range channels {
-			if previousPriority, ok := previousPriorities[channel.Id]; ok {
-				channel.PreviousPriority = &previousPriority
-			}
-			err = channel.UpdateAbilities(nil)
-			if err != nil {
-				common.SysLog(common.LogText("failed to update abilities: channel_id=%d, tag=%s, error=%v", channel.Id, channel.GetTag(), err))
-				if rebuildErr == nil {
-					rebuildErr = fmt.Errorf("rebuild abilities for channel %d: %w", channel.Id, err)
-				}
-			}
-		}
-		return rebuildErr
-	} else {
-		// priority 非空时已走上面的重建分支，这里只剩 tag / weight 的整表更新。
-		err := UpdateAbilityByTag(tag, newTag, nil, weight)
-		if err != nil {
-			return err
-		}
+	// priority / models / group 走上面的同事务重建，这里只剩 tag / weight 的整表更新。
+	if !shouldReCreateAbilities {
+		return UpdateAbilityByTag(tag, newTag, nil, weight)
 	}
 	return nil
 }
