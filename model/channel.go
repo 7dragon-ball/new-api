@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"slices"
 	"strings"
@@ -346,6 +347,33 @@ func (channel *Channel) SetOtherInfo(otherInfo map[string]any) {
 		return
 	}
 	channel.OtherInfo = string(otherInfoBytes)
+}
+
+// [FORK] 请求体 other_info 与库内值的合并规则：请求里的键覆盖库内同名键，停供清单只由
+// 本 fork 的写路径维护，始终以库内为准。请求没带（空串 / JSON null / 非法对象）或只带
+// 停供清单时原样保留库内值。
+func mergeOtherInfo(stored string, requested string) string {
+	requestedInfo := map[string]any{}
+	trimmed := strings.TrimSpace(requested)
+	if trimmed == "" || common.UnmarshalJsonStr(trimmed, &requestedInfo) != nil || requestedInfo == nil {
+		return stored
+	}
+	delete(requestedInfo, SuppressedModelsKey)
+	if len(requestedInfo) == 0 {
+		return stored
+	}
+	storedInfo := map[string]any{}
+	if trimmedStored := strings.TrimSpace(stored); trimmedStored != "" {
+		if err := common.UnmarshalJsonStr(trimmedStored, &storedInfo); err != nil || storedInfo == nil {
+			storedInfo = map[string]any{}
+		}
+	}
+	maps.Copy(storedInfo, requestedInfo)
+	encoded, err := common.Marshal(storedInfo)
+	if err != nil {
+		return stored
+	}
+	return string(encoded)
 }
 
 func (channel *Channel) GetTag() string {
@@ -690,30 +718,38 @@ func (channel *Channel) Update() error {
 		}
 		previousPriority := locked.GetPriority()
 		channel.PreviousPriority = &previousPriority
-		channel.OtherInfo = locked.OtherInfo
-		if err := tx.Model(channel).Omit("key", "other_info").Updates(channel).Error; err != nil {
+		// [FORK] other_info 只由本 fork 的停供写路径与 UpdateChannelOtherInfo 维护。请求体里的
+		// 是保存前的快照（整包回传的详情对象、外部脚本回写），直接写会抹掉期间写入的停供清单。
+		// 但整列拒写又会静默丢弃请求里的其它键，所以只按请求覆盖同名键，停供清单以库内为准。
+		channel.OtherInfo = mergeOtherInfo(locked.OtherInfo, channel.OtherInfo)
+		omit := []string{"key", "other_info"}
+		if channel.OtherInfo != locked.OtherInfo {
+			omit = []string{"key"}
+		}
+		if err := tx.Model(channel).Omit(omit...).Updates(channel).Error; err != nil {
 			return err
 		}
-		// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单。other_info 只由本 fork
-		// 的停供写路径与 UpdateChannelOtherInfo 维护，请求体里的是保存前的快照（整包回传的
-		// 详情对象、外部脚本回写），写下去会抹掉期间写入的停供清单，而停供没有 CAS 自愈路径。
-		// 所以上面的 Updates 略过这一列，基底用锁内读到的值。
-		if err := SuppressListedModelsOnUpdate(tx, channel, locked.GetModels()); err != nil {
+		// [FORK] 只有本次新增的、与平台模型同名的上游模型进停供清单。基底必须是写完之后
+		// 回读的生效行：Updates 会跳过零值，部分更新里缺省的 model_mapping / models 只有
+		// 回读才能拿到，用请求体判定会把显式别名供给当成原生同名误停供。
+		if err := tx.First(&effective, "id = ?", channel.Id).Error; err != nil {
 			return err
 		}
-		// [FORK] 重建 abilities 必须读库里生效的行，不能读请求体：UpdateChannel 拒收 status，
-		// 于是请求体里那个恒为零值（Enabled 全写 false）；models / group / priority / weight /
-		// tag 在部分更新里缺省（外面只回传要改的字段）。Updates 会跳过这些零值，只有回读
-		// 才能拿到真正生效的那一行。
-		return tx.Select("id", "models", "group", "status", "priority", "weight", "tag").
-			First(&effective, "id = ?", channel.Id).Error
+		if err := SuppressListedModelsOnUpdate(tx, &effective, locked.GetModels()); err != nil {
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
 	effective.PreviousPriority = channel.PreviousPriority
-	return effective.UpdateAbilities(nil)
+	// [FORK] 调用方持有的 channel 必须是库里生效的那一行：控制器用它生成响应与审计的
+	// changed_fields，只回传 name 的部分更新若停留在请求体，会把未提交的 models / group
+	// 当成「改成了空值」回报并记进审计。
+	*channel = effective
+	return channel.UpdateAbilities(nil)
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {

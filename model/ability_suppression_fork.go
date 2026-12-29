@@ -153,7 +153,14 @@ func suppressListedModelsTx(tx *gorm.DB, channel *Channel, addedModelNames []str
 		ordered = append(ordered, name)
 	}
 	sort.Strings(ordered)
+	aliases := aliasModelNamesOf(channel)
 	for _, name := range ordered {
+		// [FORK] 显式别名供给与「碰巧原生同名」不是一回事：管理员在建渠道 / 编辑渠道时
+		// 一并提交了 models + model_mapping（渠道复制同样带着这份映射），这条供给关系
+		// 本来就是显式建立的，不能因为模型名与平台模型相同就自动停供。
+		if _, ok := aliases[name]; ok {
+			continue
+		}
 		for i := range rules {
 			if rules[i].MatchesName(name) {
 				if err := SuppressModelTx(tx, channel, name); err != nil {
@@ -198,7 +205,7 @@ func SuppressListedModelsOnInsert(tx *gorm.DB, channel *Channel) error {
 // other_info 作基底，否则会覆盖并发写入的其它键。
 func SuppressAddedListedModelsTx(tx *gorm.DB, channelId int, previousModels []string) error {
 	var locked Channel
-	err := lockForUpdate(tx).Select("id", "models", "other_info").First(&locked, "id = ?", channelId).Error
+	err := lockForUpdate(tx).Select("id", "models", "model_mapping", "other_info").First(&locked, "id = ?", channelId).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
 	}
@@ -225,7 +232,7 @@ func UpdateChannelColumnsTx(tx *gorm.DB, channelId int, columns map[string]any) 
 	}
 	// 写完之后再读一次：更新会跳过零值 / 缺省的列，只有库里的行才是这次写入生效的状态。
 	var written Channel
-	if err := tx.Select("id", "models", "other_info").First(&written, "id = ?", channelId).Error; err != nil {
+	if err := tx.Select("id", "models", "model_mapping", "other_info").First(&written, "id = ?", channelId).Error; err != nil {
 		return err
 	}
 	return SuppressListedModelsOnUpdate(tx, &written, locked.GetModels())

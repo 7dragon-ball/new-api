@@ -1564,12 +1564,25 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   `Channel.Update()`，都走 `SuppressAddedListedModelsTx(tx, channelId, oldModels)`：在写 `models`
   的同一事务里加锁重读该行、用库里的 `other_info` 作基底。旧清单的来源不同（tag 编辑在更新前按 id
   快照，上游同步在事务内读库），所以助手只收 `channelId` + 旧清单，不在里面猜新旧关系。
+- **显式别名映射不算「碰巧同名」**：候选名若在生效的 `model_mapping` 里有「键=模型名、目标非空且
+  目标≠键」的映射（判据同 `aliasKeyOf`，一次性解析成集合 `aliasModelNamesOf`），跳过停供。
+  建渠道 / 复制渠道 / 编辑渠道时同时提交 `models` + `model_mapping` 就是一条显式供给关系，停掉它
+  与 MR 初衷（只停「碰巧原生同名」）相反。`Channel.Update` 与 `UpdateChannelColumnsTx` 用写完后
+  回读的生效行判定，`Insert` / `BatchInsertChannels` 用渠道自身映射。
 - **写 `other_info` 必须在持有渠道行锁的事务里**：现成的 `UpdateChannelOtherInfo` 内部用全局 DB
   重新读该行，与三个写入口已 `lockForUpdate` 住的同一行会自锁。锁已串行化并发写入，所以直接写
   列、不做 CAS；`Channel.Update()` 不是天然的锁持有者，所以它把渠道行写入（`Updates(channel)`）
   与加锁重读 `other_info`、写停供清单放进同一个事务：任一步失败整体回滚，否则停供写失败会留下
-  「新 `models` 已经对外供货、接口却返回错误」的半更新。`Updates(channel)` 仍只把 `other_info`
-  当基底、不随渠道行写入这一列。
+  「新 `models` 已经对外供货、接口却返回错误」的半更新。
+- **请求体 `other_info` 按键合并，停供清单以库内为准**：`Channel.Update` 不再整列丢弃请求值——
+  请求里的键覆盖库内同名键，`suppressed_models` 只由本 fork 的写路径维护（请求里的同名键被忽略）；
+  请求没带（空串 / `null` / 非法对象）或只带了停供清单时，库内值原样保留。整列拒写曾让
+  `PUT /api/channel` 静默丢弃合法修改，整列写回又会抹掉并发写入的停供清单。
+- **`Channel.Update()` 写完后把生效行回读到调用方持有的 `channel`**：控制器用它生成响应 `data`
+  与审计 `changed_fields`。只回传 `name` 的部分更新若停留在请求体，未提交的 `models` / `group` /
+  `status` 等会以零值出现在响应里，并被误记为「已变更」。事务内那次回读只用于停供判定与重建
+  `abilities`，提交后再整体覆盖调用方对象（与改动前 `DB.Model(channel).First(channel, ...)` 的
+  契约一致）。
 - **选路过滤三处**：缓存路径 `InitChannelCache`（候选表构建，`other_info` 按渠道解析一次，不进
   模型循环）与 `channel_plugin_credential.go` 的「渠道被重新启用时恢复候选」（停供项不能因为重新
   启用回到候选表）；DB 路径 `filterAbilitiesByConstraints`——`MEMORY_CACHE_ENABLED=false` 时选路

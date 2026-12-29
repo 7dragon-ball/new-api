@@ -215,6 +215,54 @@ func TestAddChannelPersistsBaseURLWithoutSurroundingWhitespace(t *testing.T) {
 	assert.Equal(t, "https://api.example.com/v1", *stored.BaseURL)
 }
 
+// [FORK] 回归：只改 name 的部分更新，响应 data 必须是库里生效的那一行，不是请求体。
+// 请求体里缺省的 models / group / status / priority / weight / tag / model_mapping /
+// other_info 会变成零值，响应与审计（changed_fields）都会因此失真。
+func TestUpdateChannelPartialNameReturnsStoredRow(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	priority := int64(7)
+	weight := uint(5)
+	tag := "partial-audit"
+	mapping := `{"alias":"upstream-real"}`
+	otherInfo := `{"status_reason":"quota"}`
+	channel := &model.Channel{
+		Type: constant.ChannelTypeOpenAI, Name: "partial-audit-before", Key: "sk-partial-audit",
+		Models: "gpt-4o,alias", Group: "default,vip", Status: common.ChannelStatusManuallyDisabled,
+		Priority: &priority, Weight: &weight, Tag: &tag, ModelMapping: &mapping, OtherInfo: otherInfo,
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	response := putUpdateChannel(t, rootID, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"name":"partial-audit-after"}`, channel.Id))
+	require.Equal(t, http.StatusOK, response.Code)
+	var result struct {
+		Success bool           `json:"success"`
+		Message string         `json:"message"`
+		Data    map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Message)
+
+	stored, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, "partial-audit-after", stored.Name)
+	assert.Equal(t, stored.Models, result.Data["models"])
+	assert.Equal(t, stored.Group, result.Data["group"])
+	assert.EqualValues(t, stored.Status, result.Data["status"])
+	assert.EqualValues(t, stored.GetPriority(), result.Data["priority"])
+	assert.EqualValues(t, stored.GetWeight(), result.Data["weight"])
+	assert.Equal(t, stored.GetTag(), result.Data["tag"])
+	assert.Equal(t, stored.GetModelMapping(), result.Data["model_mapping"])
+	assert.Equal(t, stored.OtherInfo, result.Data["other_info"])
+
+	var entry model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "channel.update").Order("id DESC").First(&entry).Error)
+	changedFields, ok := auditParamsOf(t, entry)["changed_fields"].([]any)
+	require.True(t, ok)
+	assert.NotContains(t, changedFields, "models", "an omitted models field is not a change")
+	assert.NotContains(t, changedFields, "group", "an omitted group field is not a change")
+	assert.Empty(t, changedFields, "a rename changes no audited field")
+}
+
 // [FORK] 局部更新可以不带 type，版本前缀必须按存量类型校验，否则只改 base_url 能绕过。
 func TestUpdateChannelPartialBaseURLValidatesStoredType(t *testing.T) {
 	rootID := setupChannelCreateTest(t)

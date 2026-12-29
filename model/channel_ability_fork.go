@@ -325,14 +325,30 @@ func applyAbilityChannelModel(tx *gorm.DB, channel *Channel, modelName, upstream
 // [FORK] channels.models 里的这个名字是不是「本产品上架时写的别名」。
 // 与 applyAbilityChannelModel 的写规则对称：它只在 upstreamModel != modelName 时写键。
 func aliasKeyOf(channel *Channel, modelName string) bool {
+	_, ok := aliasModelNamesOf(channel)[strings.TrimSpace(modelName)]
+	return ok
+}
+
+// [FORK] 全部别名键（键=模型名，目标非空且目标≠键）。停供判定要一次查一批名字，
+// 逐个调 aliasKeyOf 会把 model_mapping 解析成百上千遍。
+func aliasModelNamesOf(channel *Channel) map[string]struct{} {
+	out := make(map[string]struct{})
 	raw := strings.TrimSpace(channel.GetModelMapping())
 	if raw == "" || raw == "{}" || raw == "null" {
-		return false
+		return out
 	}
 	mapping := map[string]string{}
 	if err := common.UnmarshalJsonStr(raw, &mapping); err != nil {
-		return false
+		return out
 	}
-	target, ok := mapping[modelName]
-	return ok && strings.TrimSpace(target) != "" && target != modelName
+	for name, target := range mapping {
+		trimmedName := strings.TrimSpace(name)
+		if trimmedName == "" {
+			continue
+		}
+		if target = strings.TrimSpace(target); target != "" && target != trimmedName {
+			out[trimmedName] = struct{}{}
+		}
+	}
+	return out
 }

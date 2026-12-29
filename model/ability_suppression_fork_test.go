@@ -209,6 +209,92 @@ func TestDeleteModelMetadataSuppressesNativeAndKeepsOtherInfo(t *testing.T) {
 	assert.EqualValues(t, 123, info["status_time"])
 }
 
+// [FORK] 回归：显式别名映射（models + model_mapping 同时提交）就是一条显式供给关系，
+// 即使模型名与平台模型相同也不能停供。渠道复制走 Insert，带着同一份映射，副本必须仍可路由。
+func TestChannelInsertKeepsExplicitAliasSupplies(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&Model{}, &Option{}))
+	require.NoError(t, (&Model{ModelName: "alias-listed", Status: 1}).Insert())
+	require.NoError(t, (&Model{ModelName: "native-listed", Status: 1}).Insert())
+
+	mapping := `{"alias-listed":"upstream-real"}`
+	channel := &Channel{
+		Name: "explicit-alias-insert", Key: "k", Models: "alias-listed,native-listed", Group: "default",
+		Status: common.ChannelStatusEnabled, ModelMapping: &mapping,
+	}
+	require.NoError(t, channel.Insert())
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	suppressed := suppressedSetOf(stored)
+	assert.NotContains(t, suppressed, "alias-listed", "an explicit alias mapping is a deliberate supply relation")
+	assert.Contains(t, suppressed, "native-listed", "a same-name model without a mapping is still suppressed")
+
+	// 副本同样带显式映射，Insert 后同名的别名不能被停供。
+	clone := *stored
+	clone.Id = 0
+	clone.Name = "explicit-alias-copy"
+	require.NoError(t, clone.Insert())
+	copied, err := GetChannelById(clone.Id, false)
+	require.NoError(t, err)
+	assert.NotContains(t, suppressedSetOf(copied), "alias-listed", "a copy of an explicitly bound channel keeps its supply")
+}
+
+// [FORK] 回归：编辑渠道时新增的名字若同时配了显式别名映射，按显式供给处理，不停供。
+func TestChannelUpdateKeepsNewlyAddedExplicitAliasSupplies(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&Model{}, &Option{}))
+	require.NoError(t, (&Model{ModelName: "update-alias-listed", Status: 1}).Insert())
+	require.NoError(t, (&Model{ModelName: "update-native-listed", Status: 1}).Insert())
+
+	channel := &Channel{Name: "update-alias", Key: "k", Models: "kept", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	edited, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	edited.Models = "kept,update-alias-listed,update-native-listed"
+	mapping := `{"update-alias-listed":"upstream-real"}`
+	edited.ModelMapping = &mapping
+	require.NoError(t, edited.Update())
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	suppressed := suppressedSetOf(stored)
+	assert.NotContains(t, suppressed, "update-alias-listed", "an explicitly mapped name is not an accidental same-name supply")
+	assert.Contains(t, suppressed, "update-native-listed")
+}
+
+// [FORK] 回归：PUT /api/channel 系路径不再整列丢弃请求里的 other_info，但停供清单只能由
+// 本 fork 的写路径改，请求里的同名键不生效。
+func TestChannelUpdateMergesRequestedOtherInfo(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{
+		Name: "merge-other-info", Key: "k", Models: "ddd", Group: "default",
+		Status: common.ChannelStatusEnabled, OtherInfo: `{"status_reason":"quota","keep":"old"}`,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "ddd")
+	}))
+
+	edited := &Channel{
+		Id: channel.Id, Name: "merge-other-info-renamed",
+		OtherInfo: `{"status_reason":"manual","added":1,"suppressed_models":{"other":true}}`,
+	}
+	require.NoError(t, edited.Update())
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	info := stored.GetOtherInfo()
+	assert.Equal(t, "manual", info["status_reason"], "request keys are applied")
+	assert.EqualValues(t, 1, info["added"])
+	assert.Equal(t, "old", info["keep"], "keys absent from the request survive")
+	suppressed, ok := info[SuppressedModelsKey].(map[string]any)
+	require.True(t, ok, "the stored suppression list must survive")
+	assert.Equal(t, map[string]any{"ddd": true}, suppressed, "the request cannot add or replace suppression entries")
+}
+
 // [FORK] 新建渠道：与已有平台模型同名的上游模型自动进停供清单，渠道的 models 不变。
 // 供应关系只应由上架页显式绑定建立，新渠道不因同名而自动加入。
 func TestChannelInsertSuppressesListedModels(t *testing.T) {
