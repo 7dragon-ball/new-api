@@ -672,7 +672,10 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	err = DB.Model(channel).Omit("key").Updates(channel).Error
+	// [FORK] other_info 只由本 fork 的停供写路径与 UpdateChannelOtherInfo 维护。请求体里的
+	// 这份是客户端保存前的快照（整包回传的详情对象、外部脚本回写），写下去会抹掉期间
+	// 写入的停供清单，而停供没有 CAS 自愈路径。下面只把它当作写库基底，绝不写这一列。
+	err = DB.Model(channel).Omit("key", "other_info").Updates(channel).Error
 	if err != nil {
 		return err
 	}

@@ -285,3 +285,31 @@ func TestRestoreOnJSONNullOtherInfo(t *testing.T) {
 		return RestoreModelTx(tx, channel, "ddd")
 	}))
 }
+
+// [FORK] 回归：一次携带旧 other_info 的渠道保存不得抹掉已写入的停供清单。
+// 外部脚本 / 前端整包回传详情对象时，请求里的 other_info 是保存前的快照；
+// 停供清单是服务端状态，只能由本 fork 的写路径改。
+func TestChannelUpdateKeepsStoredSuppressionWhenRequestOtherInfoIsStale(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := &Channel{
+		Name: "stale-other-info", Key: "k", Models: "ddd", Group: "default",
+		Status: common.ChannelStatusEnabled, OtherInfo: `{"status_reason":"quota"}`,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "ddd")
+	}))
+
+	// 请求体里带的是写入停供之前的快照。
+	edited := &Channel{
+		Id: channel.Id, Name: channel.Name, Key: channel.Key, Models: "ddd", Group: "default",
+		Status: common.ChannelStatusEnabled, OtherInfo: `{"status_reason":"quota"}`,
+	}
+	require.NoError(t, edited.Update())
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Contains(t, suppressedSetOf(stored), "ddd", "a save with a stale other_info must not drop the suppression")
+	assert.Equal(t, "quota", stored.GetOtherInfo()["status_reason"])
+}
