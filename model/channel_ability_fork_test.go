@@ -389,3 +389,91 @@ func TestAddAbilityKeepsMappingWhenRelationExistsWithoutUpstream(t *testing.T) {
 	require.NoError(t, common.UnmarshalJsonStr(stored.GetModelMapping(), &mapping))
 	assert.Equal(t, "test1", mapping["pm-1"], "empty upstream_model must not touch the mapping")
 }
+
+// [FORK] 回归：停供标记在模型被「渠道接入」移出 channels.models 后不会自动清理。
+// 上架页重新添加这条关系时走新建分支，必须同样清掉残留标记，否则接口回 200、
+// 选路却永远不派给这个渠道（缓存与 DB 两条路径都被过滤）。
+func TestAddAbilityClearsStaleSuppressionWhenModelWasRemovedFromChannel(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	previousMemoryCache := common.MemoryCacheEnabled
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousMemoryCache })
+
+	channel := &Channel{Name: "ability-readd", Key: "k", Models: "kept-model", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+	// 残留状态：该模型曾经停供，随后在渠道接入里被从 models 移除。
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return SuppressModelTx(tx, channel, "readded-model")
+	}))
+
+	require.NoError(t, AddAbility("readded-model", channel.Id, "default", "", 1))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Contains(t, stored.GetModels(), "readded-model")
+	assert.NotContains(t, suppressedSetOf(stored), "readded-model", "re-adding a relation clears the stale suppression")
+
+	common.MemoryCacheEnabled = true
+	InitChannelCache()
+	picked, err := GetRandomSatisfiedChannel("default", "readded-model", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, picked, "the cache path must route the re-added relation")
+	assert.Equal(t, channel.Id, picked.Id)
+
+	common.MemoryCacheEnabled = false
+	picked, err = GetRandomSatisfiedChannel("default", "readded-model", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, picked, "the DB path must route the re-added relation")
+	assert.Equal(t, channel.Id, picked.Id)
+}
+
+// [FORK] 幂等分支：调用方显式选了「直连同名」上游时，旧别名映射必须删掉，
+// 否则接口回 200 而请求继续被路由到旧目标。
+func TestAddAbilityExplicitSameNameUpstreamClearsAliasMapping(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	mappingJSON := `{"pm-1":"test1"}`
+	channel := &Channel{
+		Name: "ability-direct-same", Key: "k", Models: "pm-1,test1", Group: "default",
+		Status: common.ChannelStatusEnabled, ModelMapping: &mappingJSON,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	require.NoError(t, AddAbility("pm-1", channel.Id, "default", "pm-1", 1))
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	var mapping map[string]string
+	raw := stored.GetModelMapping()
+	if raw != "" {
+		require.NoError(t, common.UnmarshalJsonStr(raw, &mapping))
+	}
+	_, kept := mapping["pm-1"]
+	assert.False(t, kept, "an explicit same-name upstream removes the alias key")
+	assert.Contains(t, stored.GetModels(), "pm-1")
+}
+
+// [FORK] 回归：channels.models 已有该模型但 abilities 行缺失（重建中间态）时，
+// 幂等分支不能只回 200。缓存关闭时选路只读 abilities，必须补齐那一行。
+func TestAddAbilityRebuildsMissingAbilityRow(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	previousMemoryCache := common.MemoryCacheEnabled
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousMemoryCache })
+	common.MemoryCacheEnabled = false
+
+	channel := &Channel{Name: "ability-orphan-row", Key: "k", Models: "orphan-target", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(channel).Error)
+
+	require.NoError(t, AddAbility("orphan-target", channel.Id, "default", "", 4))
+
+	var row Ability
+	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", "default", "orphan-target", channel.Id).First(&row).Error)
+	require.NotNil(t, row.Priority)
+	assert.Equal(t, int64(4), *row.Priority, "a rebuilt row has no stored priority, so the request wins")
+	assert.True(t, row.Enabled)
+
+	picked, err := GetChannel("default", "orphan-target", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, picked, "the DB path must route once abilities are rebuilt")
+	assert.Equal(t, channel.Id, picked.Id)
+}

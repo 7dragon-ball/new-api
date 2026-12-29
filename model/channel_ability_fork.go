@@ -46,11 +46,12 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 		//     那是「没设置」而不是一个档位，按请求值落库才能让绑定后显示界面 1 而不是
 		//     被读侧归一成 999（最不优先）。
 		if channelHasAbilityModel(channel, resolvedModel) {
-			// 调用方显式给了不同的上游名 = 要改别名目标（新建态重绑时新建面板的
-			// savedRows 恒为空，供应表无从绕开「先删后增」）。静默保留旧映射会让
-			// 用户选了 A 刷新后仍是 B，接口还回 200。空值不动映射：那是「直连同名」，
-			// 可能正是管理员在渠道接入里配好的路由。
-			if upstreamModel != "" && upstreamModel != resolvedModel {
+			// 显式给了上游名就照调用方的选择写：不同 = 改别名目标（新建态重绑时新建面板的
+			// savedRows 恒为空，供应表无从绕开「先删后增」）；相同 = 直连同名，由
+			// applyAbilityChannelModel 删掉旧别名键。静默保留旧映射会让用户选了 A 刷新
+			// 后仍是 B，接口还回 200。空值才表示「不动映射」，那可能正是管理员在渠道接入
+			// 里配好的路由。
+			if upstreamModel != "" {
 				if err := applyAbilityChannelModel(tx, channel, resolvedModel, upstreamModel, true); err != nil {
 					return err
 				}
@@ -61,7 +62,14 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 			var stored Ability
 			err := abilityRowQuery(tx, rawGroup, resolvedModel, channelId).First(&stored).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
+				// channels.models 有这个名字、abilities 行却不在（重建中间态，例如 Insert 的
+				// AddAbilities 失败）。缓存关闭时选路只读 abilities，直接回 200 会让接口说成功
+				// 而请求永远选不到这个渠道，所以补齐整列再按同一优先级规则收尾。
+				if err := channel.UpdateAbilities(tx); err != nil {
+					return err
+				}
+				stored = Ability{}
+				err = abilityRowQuery(tx, rawGroup, resolvedModel, channelId).First(&stored).Error
 			}
 			if err != nil {
 				return err
@@ -72,6 +80,12 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 			return abilityRowQuery(tx, rawGroup, resolvedModel, channelId).Update("priority", priority).Error
 		}
 		if err := applyAbilityChannelModel(tx, channel, resolvedModel, upstreamModel, true); err != nil {
+			return err
+		}
+		// 停供清单在模型被移出 channels.models 时不会自动清理，新建关系必须在这里
+		// 清一次，否则「曾停供 → 渠道接入移除模型 → 上架页重新绑定」会回 200 但选路
+		// 永远过滤掉这个渠道。
+		if err := RestoreModelTx(tx, channel, resolvedModel); err != nil {
 			return err
 		}
 		if err := channel.UpdateAbilities(tx); err != nil {
