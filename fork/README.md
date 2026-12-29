@@ -1549,11 +1549,15 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
 - **读取侧口径**：只认「键 → `true`」的对象形态，其余（数组 / 标量 / 缺键 / 非法 JSON）一律视为
   无停供——宁可多供，不可因脏数据停掉整条供给。名字两侧都 `strings.TrimSpace`：`channels.models`
   是逗号串，`GetModels()` 只 trim 两端、不 trim 每个元素（`" a, b"` 会拆出 `" b"`）。
-- **写入口**（五个）：① `AddAbility` 关系已存在时清标记（重新绑定即恢复供给）；②
+- **写入口**（七个）：① `AddAbility` 关系已存在时清标记（重新绑定即恢复供给）；②
   `DeleteAbility` 对原生同名只写标记；③ `DeleteModelMetadata` 对原生同名只写标记（别名照旧从
   `models` 摘除）；④ `Channel.Insert` / `BatchInsertChannels` 把本次新增的名字里命中平台模型
   元数据（含前缀 / 后缀 / 包含规则，`MatchesName`）的写进清单；⑤ `Channel.Update` 只处理相对
-  旧 `models` 新增的名字（已有名字可能正是显式绑定写进去的，再保存一次渠道不能把它们重新停掉）。
+  旧 `models` 新增的名字（已有名字可能正是显式绑定写进去的，再保存一次渠道不能把它们重新停掉）；
+  ⑥ `EditChannelByTag`（按 tag 批量改模型清单）与⑦上游模型自动同步 / 手动应用——这两条不经过
+  `Channel.Update()`，都走 `SuppressAddedListedModelsTx(tx, channelId, oldModels)`：在写 `models`
+  的同一事务里加锁重读该行、用库里的 `other_info` 作基底。旧清单的来源不同（tag 编辑在更新前按 id
+  快照，上游同步在事务内读库），所以助手只收 `channelId` + 旧清单，不在里面猜新旧关系。
 - **写 `other_info` 必须在持有渠道行锁的事务里**：现成的 `UpdateChannelOtherInfo` 内部用全局 DB
   重新读该行，与三个写入口已 `lockForUpdate` 住的同一行会自锁。锁已串行化并发写入，所以直接写
   列、不做 CAS；`Channel.Update()` 不是天然的锁持有者，所以它另外在事务里加锁重读一次
@@ -1589,6 +1593,10 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   `TestDeleteModelMetadataSuppressesNativeAndKeepsOtherInfo` 变红；`Channel.Update` 的旧 `models`
   换成当前 `models` → `TestChannelUpdateSuppressesOnlyNewlyAddedListedModels` 变红；去掉
   `filterAbilitiesByConstraints` 的停供过滤 → `TestGetChannelSkipsSuppressedModel` 变红。
+- 两条「不经过 `Channel.Update()`」的写路径各有回归：`TestEditChannelByTagSuppressesNewlyAddedListedModels`
+  与 `TestApplyUpstreamModelUpdatesSuppressesNewlyAddedListedModels`；去掉 `EditChannelByTag` 事务里的
+  `SuppressAddedListedModelsTx`、或把 `updateChannelUpstreamModelSettings` 的停供写入去掉，两条各自变红
+  （都实际跑过、跑完复原）。
 - **未跑**：MySQL / PostgreSQL。`TestModelDeletionDatabaseMatrix` 的 mysql / postgres 子用例需要
   `TEST_MYSQL_DSN` / `TEST_POSTGRES_DSN`，本次只有 sqlite 子用例执行（本分支不改 schema，只写
   `other_info` 文本列与 `models` 文本列）。
@@ -1677,7 +1685,7 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `model/channel_cache.go` | 新增 `priorityLookupCache` 的构建与发布、`GetRandomSatisfiedChannel` 的优先级改读 `abilities.priority`；候选表构建跳过停供项（见「二十五」，6 处 `[FORK]`） | **高**，逐请求热路径 |
 | `router/api-router.go` | 五处插路由：`/api/department/`、`PUT /api/user/:id/department`、`GET /api/data/departments`、`POST /api/user/batch/reset_password`、`GET /api/models/tags` | 中，定制都插在同一文件 |
 | `model/ability.go` | `UpdateAbilities` 在 `DELETE` 前记下现有 abilities 行的 priority，重建时按 `group|model`（换 group 时退化到 `model`）还原，并用 `Channel.PreviousPriority` 让改渠道级 priority 生效（见「九」）；`filterAbilitiesByConstraints` 过滤停供项，让缓存关闭时的 DB 选路与缓存路径同口径（见「二十五」，4 处 `[FORK]`） | 中，8 个调用点的高频路径 |
-| `model/channel.go` | `Channel` 加非持久化字段 `PreviousPriority`，`Update()` / `EditChannelByTag` 在写 `channels` 行前把旧 priority 填进去，tag 编辑带 priority 时改走重建（见「九」）；`Insert` / `Update` / `BatchInsertChannels` 给本次新增的同名上游模型写停供清单（见「二十五」，8 处 `[FORK]`） | 中，渠道编辑主路径 |
+| `model/channel.go` | `Channel` 加非持久化字段 `PreviousPriority`，`Update()` / `EditChannelByTag` 在写 `channels` 行前把旧 priority 填进去，tag 编辑带 priority 时改走重建（见「九」）；`Insert` / `Update` / `BatchInsertChannels` 给本次新增的同名上游模型写停供清单，`EditChannelByTag` 在写 `models` 的同一事务里补写（见「二十五」，10 处 `[FORK]`） | 中，渠道编辑主路径 |
 | `model/model_meta.go` | `DeleteModelMetadata` 区分别名 / 原生同名：别名摘 `models`，原生同名只写停供且仍计入 `UpdatedChannels`（见「二十五」，6 处 `[FORK]`） | 中，删模型事务 |
 | `model/channel_plugin_credential.go` | 定时测试重新启用渠道时恢复候选表，跳过停供项（见「二十五」，1 处 `[FORK]`） | 低，单条循环 |
 | `controller/audit.go` | 审计 action 英文模板 map 加 6 项（含 `user.phone_update` 自助改号） | 低 |
@@ -1786,10 +1794,10 @@ CR 修复补了 `ACCESS_TOKEN_TTL_MINUTES` 的上限保护与配置文档同步�
 | `model/channel_priority_fork.go` | 单条优先级写接口：1–999 校验、两条 `common.Message` 错误、`UpdateAbilityPriority` |
 | `controller/channel_priority_fork.go` | `PUT /api/channel/ability/priority` handler，写后 `InitChannelCache()` |
 | `model/channel_ability_fork.go` | 增删单条供应关系：以 `channels.models` 为权威写列、同步 `model_mapping`、重建 abilities；关系已存在时幂等成功并清停供 |
-| `model/ability_suppression_fork.go` | 停供清单读写（`other_info.suppressed_models`）：`SuppressModelTx` / `RestoreModelTx` / `suppressedSetOf` / `isModelSuppressed`，以及渠道新增同名模型时写停供的两个入口（见「二十五」） |
+| `model/ability_suppression_fork.go` | 停供清单读写（`other_info.suppressed_models`）：`SuppressModelTx` / `RestoreModelTx` / `suppressedSetOf` / `isModelSuppressed`，以及「新增同名模型就写停供」的三个入口（建渠道 / 编辑渠道 / 直接写 `models` 的写路径）（见「二十五」） |
 | `controller/channel_ability_fork.go` | `POST` / `DELETE /api/channel/ability` handler，写后 `InitChannelCache()` |
 | `model/channel_ability_fork_test.go`、`controller/channel_ability_fork_test.go` | 增删关系、映射同步、重复新增幂等、写后可选路 |
-| `model/ability_suppression_fork_test.go` | 停供清单：形态矩阵（对象 / 数组 / 标量 / 非法 JSON）、写读幂等、`other_info` 保留与脏值、缓存路径与 DB 路径的选路过滤、删平台模型与建/改渠道的写入口（见「二十五」） |
+| `model/ability_suppression_fork_test.go` | 停供清单：形态矩阵（对象 / 数组 / 标量 / 非法 JSON）、写读幂等、`other_info` 保留与脏值、缓存路径与 DB 路径的选路过滤、删平台模型、建/改渠道与按 tag 批量改模型清单的写入口（见「二十五」） |
 | `controller/channel_test_fork.go` | `POST /api/channel/test` handler：按凭据构造临时渠道、复用 `testChannel()`、错误脱敏 |
 | `controller/channel_test_fork_test.go` | handler 级用例：入参 400、空秘钥放行、上游失败不回 HTTP 错、密钥不回显、多行 key 口径、`endpoint_type`/`stream` 透传 |
 | `controller/user_batch_password_reset_fork_test.go` | controller 包测试（含锁内二次授权与整批回滚） |

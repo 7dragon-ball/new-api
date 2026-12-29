@@ -257,6 +257,32 @@ func TestChannelUpdateSuppressesOnlyNewlyAddedListedModels(t *testing.T) {
 	assert.NotContains(t, suppressedSetOf(stored), "kept", "an unchanged name is not re-suppressed")
 }
 
+// [FORK] 回归：按 tag 批量改模型清单不走 Channel.Update()，新增的同名模型同样要进停供
+// 清单，否则「批量编辑」会把一条从未被绑定过的渠道变成已有平台模型的供给来源。
+func TestEditChannelByTagSuppressesNewlyAddedListedModels(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&Model{}))
+	require.NoError(t, DB.Create(&Model{ModelName: "batch-listed", Status: 1}).Error)
+
+	for _, name := range []string{"batch-tag-1", "batch-tag-2"} {
+		channel := &Channel{Name: name, Key: "k", Models: "kept", Group: "default", Status: common.ChannelStatusEnabled, Tag: common.GetPointer("fork-tag-suppress")}
+		require.NoError(t, DB.Create(channel).Error)
+		require.NoError(t, channel.AddAbilities(nil))
+	}
+
+	models := "kept,batch-listed"
+	require.NoError(t, EditChannelByTag("fork-tag-suppress", nil, nil, &models, nil, nil, nil, nil, nil))
+
+	channels, err := GetChannelsByTag("fork-tag-suppress", false, false)
+	require.NoError(t, err)
+	require.Len(t, channels, 2)
+	for _, channel := range channels {
+		assert.Equal(t, "kept,batch-listed", channel.Models, "models are written as requested")
+		assert.Contains(t, suppressedSetOf(channel), "batch-listed", channel.Name)
+		assert.NotContains(t, suppressedSetOf(channel), "kept", "an unchanged name is not re-suppressed")
+	}
+}
+
 // [FORK] other_info 是合法 JSON 字面量 null 时，GetOtherInfo() 返回 nil map（不报错），
 // 直接赋值会 panic。写入必须把 nil 换成空 map —— 这是必然踩到的形态：该列可被
 // 直连 / 脚本直接写成 "null"。

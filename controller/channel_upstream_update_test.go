@@ -361,6 +361,32 @@ func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
 	require.Equal(t, "gpt-4.1,o3", reloaded.Models)
 }
 
+// [FORK] 回归：上游模型同步 / 手动应用直接写 channels.models，新增的同名模型必须与
+// models 同一次写入落停供——否则「同步一下上游清单」就凭空多出一条运营未绑定的供给关系。
+func TestApplyUpstreamModelUpdatesSuppressesNewlyAddedListedModels(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.Model{ModelName: "sync-listed", Status: 1}).Error)
+
+	channel := &model.Channel{Name: "upstream-suppress", Key: "k", Models: "kept", Group: "default", Status: common.ChannelStatusEnabled}
+	settings := channel.GetOtherSettings()
+	settings.UpstreamModelUpdateLastDetectedModels = []string{"kept", "sync-listed"}
+	channel.SetOtherSettings(settings)
+	require.NoError(t, db.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	added, _, _, _, modelsChanged, err := applyChannelUpstreamModelUpdates(channel, []string{"kept", "sync-listed"}, nil, nil)
+	require.NoError(t, err)
+	require.True(t, modelsChanged)
+	require.Equal(t, []string{"kept", "sync-listed"}, added)
+
+	stored, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kept", "sync-listed"}, stored.GetModels())
+	suppressed, ok := stored.GetOtherInfo()["suppressed_models"].(map[string]any)
+	require.True(t, ok, "the newly added listed model must be suppressed")
+	assert.Equal(t, map[string]any{"sync-listed": true}, suppressed, "only the newly added name is suppressed")
+}
+
 func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {

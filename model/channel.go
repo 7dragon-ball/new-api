@@ -1085,19 +1085,43 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 
 	// [FORK] 重建 abilities 要区分「沿袭渠道级 priority 的行」与「单条覆盖的行」，判断依据
 	// 是编辑前的 channels.priority。按 tag 的批量更新会一次改掉多条渠道、各自的旧值不同，
-	// 所以先按 id 把旧值读出来。
+	// 所以先按 id 把旧值读出来。改 models 时还要在同一轮读取里拿到旧清单——这条路径不走
+	// Channel.Update()，新增的同名上游模型必须自己补写停供。
 	var previousPriorities map[int]int64
-	if priority != nil {
+	var previousModels map[int][]string
+	modelsChanged := models != nil && *models != ""
+	if priority != nil || modelsChanged {
 		existing, err := GetChannelsByTag(tag, false, false)
 		if err != nil {
 			return err
 		}
-		previousPriorities = make(map[int]int64, len(existing))
+		if priority != nil {
+			previousPriorities = make(map[int]int64, len(existing))
+		}
+		if modelsChanged {
+			previousModels = make(map[int][]string, len(existing))
+		}
 		for _, channel := range existing {
-			previousPriorities[channel.Id] = channel.GetPriority()
+			if priority != nil {
+				previousPriorities[channel.Id] = channel.GetPriority()
+			}
+			if modelsChanged {
+				previousModels[channel.Id] = channel.GetModels()
+			}
 		}
 	}
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error; err != nil {
+			return err
+		}
+		// [FORK] 停供写入与渠道行写入同事务：只改一半会让接口报错而渠道已经在供货。
+		for channelId, oldModels := range previousModels {
+			if err := SuppressAddedListedModelsTx(tx, channelId, oldModels); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}

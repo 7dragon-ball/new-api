@@ -30,6 +30,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 const (
@@ -590,10 +591,23 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 	updates := map[string]any{
 		"settings": channel.OtherSettings,
 	}
-	if updateModels {
-		updates["models"] = channel.Models
+	if !updateModels {
+		return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
 	}
-	return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	updates["models"] = channel.Models
+	// [FORK] 同步 / 手动应用新增的上游模型同样不能自动成为已有平台模型的供给来源。
+	// 旧清单只能从库里读（channels.models 是逗号串，调用方手里已经没有它），
+	// 且停供必须与 models 同事务，否则接口回 200 而选路已经在多派单。
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		var stored model.Channel
+		if err := tx.Select("id", "models").First(&stored, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error; err != nil {
+			return err
+		}
+		return model.SuppressAddedListedModelsTx(tx, channel.Id, stored.GetModels())
+	})
 }
 
 func checkAndPersistChannelUpstreamModelUpdates(

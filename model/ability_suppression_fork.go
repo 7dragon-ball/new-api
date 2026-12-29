@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 
@@ -164,6 +165,21 @@ func suppressListedModelsTx(tx *gorm.DB, channel *Channel, addedModelNames []str
 // [FORK] 新建渠道 / 批量新建时算「本次新增」就是全部模型。
 func SuppressListedModelsOnInsert(tx *gorm.DB, channel *Channel) error {
 	return suppressListedModelsTx(tx, channel, channel.GetModels())
+}
+
+// [FORK] 直接写 channels.models、不走 Channel.Update() 的写路径（按 tag 批量改模型清单、
+// 上游模型同步 / 手动应用）用这个入口。调用方必须在同一事务里、写完 models 之后调用：
+// 这里加锁重读渠道行，用库里的 other_info 作基底，否则会覆盖并发写入的其它键。
+func SuppressAddedListedModelsTx(tx *gorm.DB, channelId int, previousModels []string) error {
+	var locked Channel
+	err := lockForUpdate(tx).Select("id", "models", "other_info").First(&locked, "id = ?", channelId).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return SuppressListedModelsOnUpdate(tx, &locked, previousModels)
 }
 
 // [FORK] 编辑渠道时只处理相对旧清单新增的名字。
