@@ -421,3 +421,34 @@ func TestChannelUpdateKeepsStoredSuppressionWhenRequestOtherInfoIsStale(t *testi
 	assert.Contains(t, suppressedSetOf(stored), "ddd", "a save with a stale other_info must not drop the suppression")
 	assert.Equal(t, "quota", stored.GetOtherInfo()["status_reason"])
 }
+
+// [FORK] 回归：渠道编辑一律只回传要改的字段，status 更是被 UpdateChannel 整个拒收，
+// 所以重建 abilities 必须读库里生效的行。读请求体会把该渠道的供应关系全部写成
+// enabled=false（status 零值）、并把沿袭渠道级的 priority 清零。
+func TestChannelUpdateKeepsAbilityStateOnPartialPayload(t *testing.T) {
+	useScheduledChannelDatabase(t)
+
+	priority := int64(3)
+	channel := &Channel{
+		Name: "partial-update", Key: "k", Models: "m1", Group: "default",
+		Status: common.ChannelStatusEnabled, Priority: &priority,
+	}
+	require.NoError(t, DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+
+	// 前端只改名字时的请求体：既没有 status，也没有 models / group / priority。
+	require.NoError(t, (&Channel{Id: channel.Id, Name: "partial-update-renamed"}).Update())
+
+	var abilities []Ability
+	require.NoError(t, DB.Where("channel_id = ?", channel.Id).Find(&abilities).Error)
+	require.Len(t, abilities, 1, "abilities must not be dropped by a partial payload")
+	assert.Equal(t, "m1", abilities[0].Model)
+	assert.True(t, abilities[0].Enabled, "a channel edit must not disable the channel's supply relations")
+	require.NotNil(t, abilities[0].Priority)
+	assert.Equal(t, priority, *abilities[0].Priority, "a channel edit must not reset the ability priority")
+
+	stored, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "partial-update-renamed", stored.Name)
+	assert.Equal(t, "m1", stored.Models)
+}

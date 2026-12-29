@@ -135,7 +135,10 @@ func isModelSuppressed(suppressed map[string]struct{}, modelName string) bool {
 // 「碰巧同名」就自动成为已有平台模型的供给来源，运营看到的供应表会平白多出这个渠道，
 // 而它从未被选中过。只处理**本次新增**的名字——已有名字可能正是显式绑定写进去的，
 // 再次保存渠道不能把它们重新停掉。
-func suppressListedModelsTx(tx *gorm.DB, channel *Channel, addedModelNames []string) error {
+//
+// rules 由调用方预加载：批量建渠道时整批只需读一次 models 表。nil 表示库里没有平台
+// 模型（单测库没迁移该表），此时没有名字会命中匹配规则。
+func suppressListedModelsTx(tx *gorm.DB, channel *Channel, addedModelNames []string, rules []Model) error {
 	names := make(map[string]struct{}, len(addedModelNames))
 	for _, name := range addedModelNames {
 		if trimmed := strings.TrimSpace(name); trimmed != "" {
@@ -145,23 +148,14 @@ func suppressListedModelsTx(tx *gorm.DB, channel *Channel, addedModelNames []str
 	if len(names) == 0 {
 		return nil
 	}
-	// 单测的 SQLite 只迁移 Channel / Ability 等少数表；生产库一定有 models。缺表时按
-	// 「没有平台模型」处理，不能让渠道写入因此失败。
-	if !tx.Migrator().HasTable(&Model{}) {
-		return nil
-	}
-	var records []Model
-	if err := tx.Select("model_name", "name_rule").Find(&records).Error; err != nil {
-		return err
-	}
 	ordered := make([]string, 0, len(names))
 	for name := range names {
 		ordered = append(ordered, name)
 	}
 	sort.Strings(ordered)
 	for _, name := range ordered {
-		for i := range records {
-			if records[i].MatchesName(name) {
+		for i := range rules {
+			if rules[i].MatchesName(name) {
 				if err := SuppressModelTx(tx, channel, name); err != nil {
 					return err
 				}
@@ -172,9 +166,31 @@ func suppressListedModelsTx(tx *gorm.DB, channel *Channel, addedModelNames []str
 	return nil
 }
 
+// [FORK] 一次读出全部平台模型匹配规则。批量建渠道时逐渠道各读一遍等于把 models 表
+// 全扫 N 次。
+//
+// 单测的 SQLite 只迁移 Channel / Ability 等少数表；生产库一定有 models。缺表时按
+// 「没有平台模型」处理，不能让渠道写入因此失败。
+func loadModelRules(tx *gorm.DB) ([]Model, error) {
+	if !tx.Migrator().HasTable(&Model{}) {
+		return nil, nil
+	}
+	var records []Model
+	err := tx.Select("model_name", "name_rule").Find(&records).Error
+	return records, err
+}
+
 // [FORK] 新建渠道 / 批量新建时算「本次新增」就是全部模型。
 func SuppressListedModelsOnInsert(tx *gorm.DB, channel *Channel) error {
-	return suppressListedModelsTx(tx, channel, channel.GetModels())
+	models := channel.GetModels()
+	if len(models) == 0 {
+		return nil
+	}
+	rules, err := loadModelRules(tx)
+	if err != nil {
+		return err
+	}
+	return suppressListedModelsTx(tx, channel, models, rules)
 }
 
 // [FORK] 直接写 channels.models、不走 Channel.Update() 的写路径（按 tag 批量改模型清单）
@@ -221,11 +237,20 @@ func SuppressListedModelsOnUpdate(tx *gorm.DB, channel *Channel, previousModels 
 	for _, name := range previousModels {
 		existing[strings.TrimSpace(name)] = struct{}{}
 	}
+	// 差集按旧清单算完再进 suppressListedModelsTx，没有新增就不读匹配规则：
+	// 这是平常保存渠道的路径，不该为它扫一遍 models 表。
 	added := make([]string, 0, len(previousModels))
 	for _, name := range channel.GetModels() {
 		if _, ok := existing[strings.TrimSpace(name)]; !ok {
 			added = append(added, name)
 		}
 	}
-	return suppressListedModelsTx(tx, channel, added)
+	if len(added) == 0 {
+		return nil
+	}
+	rules, err := loadModelRules(tx)
+	if err != nil {
+		return err
+	}
+	return suppressListedModelsTx(tx, channel, added, rules)
 }

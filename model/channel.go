@@ -521,6 +521,13 @@ func BatchInsertChannels(channels []Channel) error {
 		}
 	}()
 
+	// [FORK] 停供匹配规则整个批次读一次：逐渠道各读一遍等于把 models 表全扫 N 次。
+	rules, err := loadModelRules(tx)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+
 	// Keep each chunk backed by channels so generated IDs reach the caller.
 	for chunk := range slices.Chunk(channels, 50) {
 		if err := tx.Create(&chunk).Error; err != nil {
@@ -533,7 +540,7 @@ func BatchInsertChannels(channels []Channel) error {
 				return err
 			}
 			// [FORK] 新渠道的同名上游模型不自动成为供给来源
-			if err := SuppressListedModelsOnInsert(tx, &channel_); err != nil {
+			if err := suppressListedModelsTx(tx, &channel_, channel_.GetModels(), rules); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -672,6 +679,7 @@ func (channel *Channel) Update() error {
 	}
 	// [FORK] 渠道行写入与停供写入同事务：停供事务失败时渠道已经带着新 models 对外供货，
 	// 接口却报错，运营重试只会让「已经在供货」的状态更难察觉。
+	var effective Channel
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		// [FORK] 旧 models / 旧 priority / other_info 必须在行锁内读：停供差集用旧 models，
 		// 事务外的快照会把并发绑定进来的同名模型误判成「本次新增」写进停供清单，接口回 200
@@ -690,13 +698,22 @@ func (channel *Channel) Update() error {
 		// 的停供写路径与 UpdateChannelOtherInfo 维护，请求体里的是保存前的快照（整包回传的
 		// 详情对象、外部脚本回写），写下去会抹掉期间写入的停供清单，而停供没有 CAS 自愈路径。
 		// 所以上面的 Updates 略过这一列，基底用锁内读到的值。
-		return SuppressListedModelsOnUpdate(tx, channel, locked.GetModels())
+		if err := SuppressListedModelsOnUpdate(tx, channel, locked.GetModels()); err != nil {
+			return err
+		}
+		// [FORK] 重建 abilities 必须读库里生效的行，不能读请求体：UpdateChannel 拒收 status，
+		// 于是请求体里那个恒为零值（Enabled 全写 false）；models / group / priority / weight /
+		// tag 在部分更新里缺省（外面只回传要改的字段）。Updates 会跳过这些零值，只有回读
+		// 才能拿到真正生效的那一行。
+		return tx.Select("id", "models", "group", "status", "priority", "weight", "tag").
+			First(&effective, "id = ?", channel.Id).Error
 	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	return channel.UpdateAbilities(nil)
+	effective.PreviousPriority = channel.PreviousPriority
+	return effective.UpdateAbilities(nil)
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
