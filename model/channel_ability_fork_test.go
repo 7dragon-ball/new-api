@@ -480,22 +480,26 @@ func TestAddAbilityExplicitSameNameUpstreamClearsAliasMapping(t *testing.T) {
 
 // [FORK] 回归：channels.models 已有该模型但 abilities 行缺失（重建中间态）时，
 // 幂等分支不能只回 200。缓存关闭时选路只读 abilities，必须补齐那一行。
+// 补建出来的行优先永远是 UpdateAbilities 写的 channels.priority，不是历史上设置过的
+// 单条值：渠道 priority 非 0 时也必须按请求值落库并如实回显。
 func TestAddAbilityRebuildsMissingAbilityRow(t *testing.T) {
 	useScheduledChannelDatabase(t)
 	previousMemoryCache := common.MemoryCacheEnabled
 	t.Cleanup(func() { common.MemoryCacheEnabled = previousMemoryCache })
 	common.MemoryCacheEnabled = false
 
-	channel := &Channel{Name: "ability-orphan-row", Key: "k", Models: "orphan-target", Group: "default", Status: common.ChannelStatusEnabled}
+	channelPriority := int64(5)
+	channel := &Channel{Name: "ability-orphan-row", Key: "k", Models: "orphan-target", Group: "default", Status: common.ChannelStatusEnabled, Priority: &channelPriority}
 	require.NoError(t, DB.Create(channel).Error)
 
-	_, err := AddAbility("orphan-target", channel.Id, "default", "", 4)
+	binding, err := AddAbility("orphan-target", channel.Id, "default", "", 4)
 	require.NoError(t, err)
+	assert.Equal(t, int64(4), binding.Priority, "a rebuilt row reports the requested priority")
 
 	var row Ability
 	require.NoError(t, DB.Where(commonGroupCol+" = ? AND model = ? AND channel_id = ?", "default", "orphan-target", channel.Id).First(&row).Error)
 	require.NotNil(t, row.Priority)
-	assert.Equal(t, int64(4), *row.Priority, "a rebuilt row has no stored priority, so the request wins")
+	assert.Equal(t, int64(4), *row.Priority, "a rebuilt row has no stored priority of its own, so the request wins")
 	assert.True(t, row.Enabled)
 
 	picked, err := GetChannel("default", "orphan-target", 0, nil)

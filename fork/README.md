@@ -540,7 +540,9 @@ proof 只能用在签发时确认的那一批账号上。逐目标沿用 `canMan
   （行缺失时仍写停供或摘模型），所以 DELETE 不会对一条仍在选路的关系回 404。
 - **重复新增是幂等 200，不是 400**：前端靠 200 走完 `applyWriteDone` + reset，否则那条「新增行」
   永远清不掉。幂等分支顺手清掉停供标记，但**不覆盖库里已有的 priority**（请求值来自界面默认 1）；
-  只有库里 priority 从未设置过（`0` / `NULL`）时才按请求值落库。删除不存在的行返回 404。
+  只有库里 priority 从未设置过（`0` / `NULL`）时才按请求值落库。abilities 行缺失、由本次
+  `UpdateAbilities` 补建出来的行也按「从未设置过」处理——它的值只是 `channels.priority` 的拷贝，
+  渠道级值非 0 时若当成已有值保留，请求里的 priority 会被静默忽略、接口回显与请求不一致。
 - **响应回显库里实际生效的值**（`model.AbilityBinding`）：幂等分支不写 priority、`upstream_model`
   缺省时也不动 `model_mapping`，所以 `priority` 取该 abilities 行的真实值（库里是 3 时再传 999 仍
   回 3），`upstream_model` 取「映射目标，否则直连同名」。照抄请求值会让调用方把界面显示成 999、
@@ -1601,6 +1603,8 @@ GOWORK=off go build ./... && GOWORK=off go vet ./model ./controller ./middleware
   与 `TestApplyUpstreamModelUpdatesSuppressesNewlyAddedListedModels`；去掉 `EditChannelByTag` 事务里的
   `SuppressAddedListedModelsTx`、或把 `updateChannelUpstreamModelSettings` 的停供写入去掉，两条各自变红
   （都实际跑过、跑完复原）。
+- 补建 abilities 行的 priority 规则由 `TestAddAbilityRebuildsMissingAbilityRow` 覆盖（渠道 priority 非 0
+  + abilities 行缺失 + 请求另一值）：去掉 `rebuilt` 条件时回显变成 `channels.priority`，用例变红。
 - **未跑**：MySQL / PostgreSQL。`TestModelDeletionDatabaseMatrix` 的 mysql / postgres 子用例需要
   `TEST_MYSQL_DSN` / `TEST_POSTGRES_DSN`，本次只有 sqlite 子用例执行（本分支不改 schema，只写
   `other_info` 文本列与 `models` 文本列）。

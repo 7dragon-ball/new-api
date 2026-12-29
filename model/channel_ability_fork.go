@@ -50,9 +50,9 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 		//  1. 前端靠 200 走完 applyWriteDone + reset，否则那条「新增行」永远清不掉；
 		//  2. 顺手清掉停供标记，让「重新绑定」真的恢复供给；
 		//  3. 一般不写 priority —— 请求里的值来自界面默认 1，写下去会覆盖库里的真实优先级、
-		//     改变派单顺序。唯一的例外是库里的优先级从未设置过（0 / NULL，渠道默认值），
-		//     那是「没设置」而不是一个档位，按请求值落库才能让绑定后显示界面 1 而不是
-		//     被读侧归一成 999（最不优先）。
+		//     改变派单顺序。例外一：库里的优先级从未设置过（0 / NULL，渠道默认值），那是
+		//     「没设置」而不是一个档位，按请求值落库才能让绑定后显示界面 1 而不是被读侧
+		//     归一成 999（最不优先）；例外二：abilities 行缺失、本次刚补建出来的那行，见下。
 		if channelHasAbilityModel(channel, resolvedModel) {
 			// 显式给了上游名就照调用方的选择写：不同 = 改别名目标（新建态重绑时新建面板的
 			// savedRows 恒为空，供应表无从绕开「先删后增」）；相同 = 直连同名，由
@@ -69,7 +69,10 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 			}
 			var stored Ability
 			err := abilityRowQuery(tx, rawGroup, resolvedModel, channelId).First(&stored).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
+			// 这一行是本次 UpdateAbilities 刚重建出来的：它拿的是 channels.priority，
+			// 不是历史上设置过的单条优先级，所以不能当成「已有优先级」保留。
+			rebuilt := errors.Is(err, gorm.ErrRecordNotFound)
+			if rebuilt {
 				// channels.models 有这个名字、abilities 行却不在（重建中间态，例如 Insert 的
 				// AddAbilities 失败）。缓存关闭时选路只读 abilities，直接回 200 会让接口说成功
 				// 而请求永远选不到这个渠道，所以补齐整列再按同一优先级规则收尾。
@@ -82,7 +85,7 @@ func AddAbility(modelName string, channelId int, group string, upstreamModel str
 			if err != nil {
 				return err
 			}
-			if stored.Priority != nil && *stored.Priority > 0 {
+			if !rebuilt && stored.Priority != nil && *stored.Priority > 0 {
 				binding.Priority = *stored.Priority
 			} else {
 				if err := abilityRowQuery(tx, rawGroup, resolvedModel, channelId).Update("priority", priority).Error; err != nil {
